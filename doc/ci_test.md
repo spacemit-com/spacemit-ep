@@ -212,7 +212,9 @@ python3 test/ci_test/common/report.py \
 
 在 [Build EP](../.github/workflows/build.yml) 的 **Run workflow** 中选择已审核的分支，
 勾选 `k3_smoke`。本次运行跳过 SDK 构建，仅在带有 `self-hosted`、`linux`、
-`riscv64` 和 `spacemit-k3` 标签的 Runner 上检查架构与设备树，日志会列出可用 CPU 数。
+`riscv64` 和 `spacemit-k3` 标签的 Runner 上检查架构与设备树。日志列出可用 CPU 数、
+是否检测到 systemd 系统服务的 cgroup，以及过滤序列号等标识后的 `lscpu` 和
+`cat /proc/cpuinfo` 输出。前台运行也可以通过检查。
 任务不检出代码，不执行模型。普通 PR、主线推送和未勾选该选项的手动运行仍执行原有构建。
 
 ## GitLab CI 接入

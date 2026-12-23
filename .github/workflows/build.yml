@@ -44,6 +44,24 @@ jobs:
           cores=$(nproc)
           echo "K3 detected with $cores available CPUs"
 
+      - name: Report runner service and CPU details
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if grep -Eq '/system\.slice/[^/]+\.service(/|$)' /proc/self/cgroup; then
+            echo "Detected a systemd system service cgroup"
+          else
+            echo "No systemd system service cgroup detected"
+          fi
+
+          topology=$(lscpu)
+          cpuinfo=$(cat /proc/cpuinfo)
+          [[ -n "$topology" && -n "$cpuinfo" ]]
+          # Keep device identifiers out of public Actions logs.
+          printf '%s\n' '--- lscpu ---' "$topology" '--- cat /proc/cpuinfo ---' "$cpuinfo" |
+            awk -F: 'tolower($1) !~ /serial|uuid|(machine|device|chip|soc|unique)[ _-]*id/'
+
   build:
     name: Build EP (${{ matrix.platform }})
     if: ${{ !inputs.k3_smoke }}
