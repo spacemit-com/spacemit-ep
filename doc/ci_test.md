@@ -208,6 +208,13 @@ python3 test/ci_test/common/report.py \
 恢复不重跑模型，未完成项标记 ERROR，已有 SKIP 和运行错误保留；报告策略会重新读取
 原始证据，不能通过恢复把缺日志或已有导出错误的运行变成成功。
 
+## GitHub Actions 检查 K3 Runner
+
+在 [Build EP](../.github/workflows/build.yml) 的 **Run workflow** 中选择已审核的分支，
+勾选 `k3_smoke`。本次运行跳过 SDK 构建，仅在带有 `self-hosted`、`linux`、
+`riscv64` 和 `spacemit-k3` 标签的 Runner 上检查架构与设备树，日志会列出可用 CPU 数。
+任务不检出代码，不执行模型。普通 PR、主线推送和未勾选该选项的手动运行仍执行原有构建。
+
 ## GitLab CI 接入
 
 任务定义见 [ci-build-package-test.yml](../.gitlab/ci-build-package-test.yml)。

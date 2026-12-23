@@ -6,17 +6,47 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      k3_smoke:
+        description: Run only the K3 runner smoke test (skip SDK builds)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.k3_smoke && 'k3-smoke' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  k3-smoke:
+    name: K3 runner smoke test
+    if: github.event_name == 'workflow_dispatch' && inputs.k3_smoke
+    permissions: {}
+    runs-on: [self-hosted, linux, riscv64, spacemit-k3]
+    timeout-minutes: 5
+    steps:
+      - name: Verify RISC-V architecture and K3 device tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          echo "Architecture: $arch"
+          [[ "$arch" == riscv64 ]]
+
+          compatible=$(tr '\0' '\n' < /proc/device-tree/compatible)
+          if ! grep -Eq '^spacemit,k3(-|$)' <<< "$compatible" ||
+             grep -Eq '^spacemit,k1(-|$)' <<< "$compatible"; then
+            echo "Expected a SpacemiT K3 device tree" >&2
+            exit 1
+          fi
+          cores=$(nproc)
+          echo "K3 detected with $cores available CPUs"
+
   build:
     name: Build EP (${{ matrix.platform }})
+    if: ${{ !inputs.k3_smoke }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
