@@ -380,8 +380,9 @@ class Conv2dIm2colMmt4dOp
 };
 
 
-// Existing nine prepared Conv operands followed by read-only residual, its
-// scale/zp and final scale/zp. Produces an independent SSA output tensor.
+// Existing nine prepared Conv operands followed by read-only residual, and
+// (for INT8) its scale/zp and final scale/zp (null for FP16/FP32). Produces an
+// independent SSA output tensor.
 class Conv2dIm2colMmt4dWithBinaryOp
     : public pir::
           Op<Conv2dIm2colMmt4dWithBinaryOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
@@ -403,7 +404,29 @@ class Conv2dIm2colMmt4dWithBinaryOp
                                     const pir::AttributeMap &       attributes,
                                     pir::Type                       result_type);
 
+    int64_t              mb() const;
+    int64_t              nb() const;
+    int64_t              kb() const;
+    int64_t              epilogue() const;
+    std::string          data_format() const;
+    std::vector<int64_t> strides() const;
+    std::vector<int64_t> paddings() const;
+    std::vector<int64_t> dilations() const;
+    std::vector<int64_t> kernel_size() const;
+    int64_t              group() const;
+    bool                 perm_inner() const;
+    int64_t              output_channels() const;
+    std::string          precision() const;
+    std::string          binary_type() const;
+
+    pir::Value scale() const { return operand_source(6); }
+    pir::Value col_sum() const { return operand_source(7); }
+    pir::Value out_zp() const { return operand_source(8); }
     pir::Value residual() const { return operand_source(kResidual); }
+    pir::Value residual_scale() const { return operand_source(kResidualScale); }
+    pir::Value residual_zero() const { return operand_source(kResidualZero); }
+    pir::Value output_scale() const { return operand_source(kOutputScale); }
+    pir::Value output_zero() const { return operand_source(kOutputZero); }
 
     bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
 };
@@ -1596,6 +1619,52 @@ class MatmulMmt4dConstantOp
     bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
 };
 
+// Existing nine prepared constant-RHS MatMul operands followed by read-only
+// residual (exact same shape, no broadcast) and (for INT8) its scale/zp and
+// final scale/zp (null for FP16/FP32). Produces an independent SSA output.
+class MatmulMmt4dConstantWithBinaryOp
+    : public pir::
+          Op<MatmulMmt4dConstantWithBinaryOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
+  public:
+    using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
+
+    static const char * name() { return "pd_op.matmul_mmt4d_constant_with_binary"; }
+
+    static constexpr uint32_t attributes_num = 9;
+    static const char *       attributes_name[attributes_num];
+    static constexpr uint32_t kResidual = 9, kResidualScale = 10, kResidualZero = 11;
+    static constexpr uint32_t kOutputScale = 12, kOutputZero = 13, kOperandCount = 14;
+
+    static void Build(pir::Builder &                  builder,
+                      pir::OperationArgument &        argument,
+                      const std::vector<pir::Value> & operands,
+                      const pir::AttributeMap &       attributes,
+                      pir::Type                       result_type);
+
+    int64_t     mb() const;
+    int64_t     nb() const;
+    int64_t     kb() const;
+    int64_t     epilogue() const;
+    bool        transB() const;
+    bool        perm_inner() const;
+    std::string precision() const;
+    std::string binary_type() const;
+
+    pir::Value scale() const { return operand_source(6); }
+    pir::Value col_sum() const { return operand_source(7); }
+    pir::Value out_zp() const { return operand_source(8); }
+    pir::Value residual() const { return operand_source(kResidual); }
+    pir::Value residual_scale() const { return operand_source(kResidualScale); }
+    pir::Value residual_zero() const { return operand_source(kResidualZero); }
+    pir::Value output_scale() const { return operand_source(kOutputScale); }
+    pir::Value output_zero() const { return operand_source(kOutputZero); }
+
+    bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
+};
+
 // mmt4d for a matmul whose rhs is a RUNTIME value (attention's QK^T / PV), as
 // opposed to MatmulMmt4dConstantOp whose rhs is a pre-packed weight. It carries
 // the SAME operand and result contract as pd_op.matmul -- the op exists to mark
@@ -2041,6 +2110,21 @@ inline std::vector<AxisRole> OutputRolesImpl<MatmulMmt4dConstantOp>(pir::Operati
     return roles;
 }
 
+template <>
+inline std::vector<AxisRole> OutputRolesImpl<MatmulMmt4dConstantWithBinaryOp>(pir::Operation * op) {
+    const auto type = op->result(0).type().dyn_cast<DenseTensorType>();
+    PADDLE_ENFORCE_NOT_NULL(
+        type, ::common::errors::InvalidArgument("matmul_mmt4d_constant_with_binary result must be dense"));
+    const int64_t rank = static_cast<int64_t>(type.dims().size());
+    PADDLE_ENFORCE_GE(
+        rank, 2,
+        ::common::errors::InvalidArgument("matmul_mmt4d_constant_with_binary result must have at least two axes"));
+    std::vector<AxisRole> roles(static_cast<std::size_t>(rank), AxisRole::kBatch);
+    roles[static_cast<std::size_t>(rank) - 2] = AxisRole::kSpatial;
+    roles[static_cast<std::size_t>(rank) - 1] = AxisRole::kChannel;
+    return roles;
+}
+
 // SE module scales each channel by a learned factor (GAP -> FC -> Activation0 -> FC ->
 // Activation1 -> broadcast mul): it preserves the input's spatial and batch layout,
 // so its output-axis roles mirror a conv/pool output (channel last in NHWC).
@@ -2114,6 +2198,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dMmt4dPackWeightOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dDirectPackWeightOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dDirectPackWeightOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulMmt4dConstantOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulMmt4dConstantWithBinaryOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulMmt4dPackWeightOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SEModuleOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::CopyOp)

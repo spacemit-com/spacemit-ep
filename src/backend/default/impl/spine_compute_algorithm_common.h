@@ -55,7 +55,7 @@ inline ConvKernelConfig AlgorithmConfigForShape(const OperatorItem & item, const
     if (item.HasAttribute("logical_weight_shape")) {
         const auto weight = item.GetIntsAttribute("logical_weight_shape");
         const auto kind   = item.OpType();
-        if (kind == "pd_op.matmul_mmt4d_constant") {
+        if (kind == "pd_op.matmul_mmt4d_constant" || kind == "pd_op.matmul_mmt4d_constant_with_binary") {
             const auto trans_b = item.GetBoolAttribute("transB");
             if (weight.size() != 2 || input.shape.size() < 2 ||
                 input.shape[input.shape.size() - (item.GetBoolAttribute("transA") ? 2 : 1)] !=
@@ -190,12 +190,11 @@ class AlgorithmEpilogue {
         half_bias_ = (flags & (1u << sk::spe_epilogue_type::HP_ADD_BIAS)) != 0;
         half_scale_ =
             (flags & ((1u << sk::spe_epilogue_type::HP_DEQUANT) | (1u << sk::spe_epilogue_type::HP_REQUANT))) != 0;
-        residual_add = item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary";
-        SPINE_EXPECT((flags & (1u << sk::spe_epilogue_type::InplaceADD)) == 0,
-                     "native algorithm epilogue must not set InplaceADD");
+        residual_add = item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary" ||
+                       item.OpType() == "pd_op.matmul_mmt4d_constant_with_binary";
         if (residual_add) {
             SPINE_EXPECT(inputs.size() == 14 && item.GetStringAttribute("binary_type") == "add",
-                         "native Conv Add has an invalid operand contract");
+                         "native MMT4D Add has an invalid operand contract");
         }
         const int64_t per_group = Multiply(CeilDivide(channels / groups, nb), nb);
         padded_channels         = Multiply(groups, per_group);
@@ -338,7 +337,7 @@ class AlgorithmEpilogue {
         ep.parameters.MinMaxClip.f_max_value = max;
         ep.parameters.MinMaxClip.min_value   = static_cast<int32_t>(std::clamp(min, -128.0f, 127.0f));
         ep.parameters.MinMaxClip.max_value   = static_cast<int32_t>(std::clamp(max, -128.0f, 127.0f));
-        if (residual_add) {
+        if (residual_add && inputs.size() >= 14 && detail::BufferData(inputs[10])) {
             ep.parameters.InplaceAddOrMul.rhs_scale      = Scalar(inputs, 10, 1);
             ep.parameters.InplaceAddOrMul.rhs_zero_point = static_cast<int32_t>(Scalar(inputs, 11, 0));
             ep.parameters.InplaceAddOrMul.out_scale      = 1.0f / Scalar(inputs, 12, 1);

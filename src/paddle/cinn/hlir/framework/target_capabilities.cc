@@ -40,11 +40,13 @@ bool SupportsMatrixTile(const TargetCapabilities & caps, const InnerTile & tile,
 }
 
 bool SupportsMatrixAddTile(const TargetCapabilities & caps, const InnerTile & tile, int dtype, int out,
-                           uint64_t epilogue) {
+                           bool matmul, uint64_t epilogue) {
     const auto target = caps.KernelTarget();
     const int bytes = dtype == static_cast<int>(backends::SpeKernelDType::kInt8) ? 1 :
                       dtype == static_cast<int>(backends::SpeKernelDType::kFloat16) ? 2 : 4;
-    return backends::SupportsSpeConv2dMmt4dPackWeight(dtype, tile.nb, tile.kb, tile.perm_inner, false) &&
+    const bool rhs = matmul ? backends::SupportsSpePack(target, bytes, tile.nb, tile.kb, tile.perm_inner, false) :
+                              backends::SupportsSpeConv2dMmt4dPackWeight(dtype, tile.nb, tile.kb, tile.perm_inner, false);
+    return rhs &&
            backends::SupportsSpePack(target, bytes, tile.mb, tile.kb, false, false) &&
            backends::SupportsSpeMmt4dAdd(target, dtype, out, tile.mb, tile.nb, tile.kb, tile.perm_inner, epilogue);
 }
@@ -53,7 +55,7 @@ bool SupportsMatrixAddTile(const TargetCapabilities & caps, const InnerTile & ti
 double TargetCapabilities::ComputeFlopsPerSecond(const ::pir::Operation & op) const {
     if (op.name() == "pd_op.conv2d_transpose_mmt4d") {
         const auto family = op.attribute<::pir::StrAttribute>("matrix_kernel");
-        if (family && family.AsString() == "spe_mmt4d_quantize") {
+        if (family && family.AsString() == "spe_mmt4d_quantize_v2") {
             const auto mb = op.attribute<::pir::Int64Attribute>("mb").data();
             const auto nb = op.attribute<::pir::Int64Attribute>("nb").data();
             const auto kb = op.attribute<::pir::Int64Attribute>("kb").data();
@@ -65,28 +67,35 @@ double TargetCapabilities::ComputeFlopsPerSecond(const ::pir::Operation & op) co
                        per_core_flops_per_sec;
         }
         const int dtype = backends::SpeKernelDTypeId("_spe_fp16_");
-        if (family && family.AsString() == "spe_mmt4d" &&
-            backends::SelectSpeMmt4dNs(KernelTarget(), dtype, dtype, dtype, 16, 32, 8, EPILOGUE_TYPE_NONE).arch ==
-                backends::SpeKernelArch::kIme2) {
-            return per_core_fp16_matrix_flops_per_sec;
-        }
-        if (family && family.AsString() == "spe_mmt4d_transb") {
-            const auto type = op.num_operands() && op.operand_source(0) ?
-                                  op.operand_source(0).type().dyn_cast<::pir::DenseTensorType>() :
-                                  ::pir::DenseTensorType{};
-            const auto mb = op.HasAttribute("mb") ? op.attribute<::pir::Int64Attribute>("mb").data() : 8;
-            const auto nb = op.HasAttribute("nb") ? op.attribute<::pir::Int64Attribute>("nb").data() : 16;
-            const auto kb = op.HasAttribute("kb") ? op.attribute<::pir::Int64Attribute>("kb").data() : 8;
-            if (type && type.dtype().isa<::pir::Float16Type>() &&
-                backends::SelectSpeMmt4dTransbNs(KernelTarget(), dtype, dtype, dtype, mb, nb, kb, EPILOGUE_TYPE_NONE)
-                        .arch == backends::SpeKernelArch::kRvv) {
+        const bool perm_inner = op.HasAttribute("perm_inner") &&
+                                op.attribute<::pir::BoolAttribute>("perm_inner").data();
+        if (family && family.AsString() == "spe_mmt4d_v2") {
+            if (!perm_inner &&
+                backends::SelectSpeMmt4dNs(KernelTarget(), dtype, dtype, dtype, 16, 32, 8, false, EPILOGUE_TYPE_NONE)
+                        .arch == backends::SpeKernelArch::kIme2) {
                 return per_core_fp16_matrix_flops_per_sec;
+            }
+            if (perm_inner) {
+                const auto type = op.num_operands() && op.operand_source(0) ?
+                                      op.operand_source(0).type().dyn_cast<::pir::DenseTensorType>() :
+                                      ::pir::DenseTensorType{};
+                const auto mb = op.HasAttribute("mb") ? op.attribute<::pir::Int64Attribute>("mb").data() : 8;
+                const auto nb = op.HasAttribute("nb") ? op.attribute<::pir::Int64Attribute>("nb").data() : 16;
+                const auto kb = op.HasAttribute("kb") ? op.attribute<::pir::Int64Attribute>("kb").data() : 8;
+                if (type && type.dtype().isa<::pir::Float16Type>() &&
+                    backends::SelectSpeMmt4dNs(KernelTarget(), dtype, dtype, dtype, mb, nb, kb, true,
+                                               EPILOGUE_TYPE_NONE)
+                            .arch == backends::SpeKernelArch::kRvv) {
+                    return per_core_fp16_matrix_flops_per_sec;
+                }
             }
         }
         return per_core_flops_per_sec;
     }
     const bool matrix = op.name() == "pd_op.conv2d_direct" || op.name() == "pd_op.conv2d_im2col_mmt4d" ||
-                        op.name() == "pd_op.matmul_mmt4d_constant";
+                        op.name() == "pd_op.conv2d_im2col_mmt4d_with_binary" ||
+                        op.name() == "pd_op.matmul_mmt4d_constant" ||
+                        op.name() == "pd_op.matmul_mmt4d_constant_with_binary";
     const auto type = op.num_operands() && op.operand_source(0) ?
                           op.operand_source(0).type().dyn_cast<::pir::DenseTensorType>() :
                           ::pir::DenseTensorType{};
@@ -123,7 +132,7 @@ ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(const TargetCapabilities & cap
         const auto matrix = backends::SelectSpeMmt4dQuantizeNs(
             target, in, in, out, ime1_tile.mb, ime1_tile.nb, ime1_tile.kb, EPILOGUE_TYPE_NONE);
         const auto tile = matrix.arch == SpeKernelArch::kIme1 ? ime1_tile : InnerTile{ 16, 32, 16, false };
-        return checked({ tile, "spe_mmt4d_quantize", true });
+        return checked({ tile, "spe_mmt4d_quantize_v2", true });
     }
 
     const bool half = dtype.isa<::pir::Float16Type>();
@@ -132,17 +141,17 @@ ConvTransposeMmt4dConfig DecideConvTransposeMmt4d(const TargetCapabilities & cap
     // Both floating dtypes have an RVV transb kernel at VLEN256.
     const int floating_dtype = static_cast<int>(half ? SpeKernelDType::kFloat16 : SpeKernelDType::kFloat32);
     const InnerTile rvv_tile{ 8, 16, 8, true };
-    const auto matrix = backends::SelectSpeMmt4dTransbNs(
-        target, floating_dtype, floating_dtype, floating_dtype, rvv_tile.mb, rvv_tile.nb, rvv_tile.kb,
+    const auto matrix = backends::SelectSpeMmt4dNs(
+        target, floating_dtype, floating_dtype, floating_dtype, rvv_tile.mb, rvv_tile.nb, rvv_tile.kb, true,
         EPILOGUE_TYPE_NONE);
     if (matrix.arch == SpeKernelArch::kRvv) {
-        return checked({ rvv_tile, "spe_mmt4d_transb", false });
+        return checked({ rvv_tile, "spe_mmt4d_v2", false });
     }
     if (half) {
         // The wide FP16 layout serves both the IME2 kernel and its scalar fallback.
-        return checked({ { 16, 32, 8, false }, "spe_mmt4d", true });
+        return checked({ { 16, 32, 8, false }, "spe_mmt4d_v2", true });
     }
-    return checked({ { 8, 32, 8, true }, "spe_mmt4d_transb", false });
+    return checked({ { 8, 32, 8, true }, "spe_mmt4d_v2", false });
 }
 
 int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reduction_extent, int64_t columns) {
@@ -155,27 +164,79 @@ int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reducti
     return std::min(columns, float_capacity / column_elements);
 }
 
+std::optional<InnerTile> DecideMmt4dAddTile(const TargetCapabilities & caps,
+                                            ::pir::Type                dtype,
+                                            int64_t                    input_channels,
+                                            bool                       matmul,
+                                            bool                       hp_scale_safe,
+                                            bool                       disable_float16_epilogue) {
+    const int64_t vlen_bits = caps.VlenBits();
+    const int     kind      = DenseKernelDType(dtype);
+    if (dtype.isa<::pir::Int8Type>()) {
+        const bool wide = caps.HasIme2() && vlen_bits == 1024;
+        if (!wide && !(caps.HasIme1() && vlen_bits == 256)) return {};
+        const bool want_hp = !disable_float16_epilogue && wide &&
+                             (matmul ? hp_scale_safe
+                                     : (input_channels > 0 && input_channels <= kHpMaxInputChannels && hp_scale_safe));
+        const auto candidate = [&](bool use_hp) -> std::optional<InnerTile> {
+            InnerTile tile = wide ? InnerTile{ use_hp ? 32 : 16, 32, 16, false } : InnerTile{ 8, 16, 8, false };
+            tile.hp_epilogue = use_hp;
+            const auto epilogue = use_hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT
+                                         : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+            if (SupportsMatrixAddTile(caps, tile, kind, kind, matmul, epilogue)) return tile;
+            return {};
+        };
+        if (want_hp) {
+            if (auto tile = candidate(true)) return tile;
+        }
+        return candidate(false);
+    }
+    if (dtype.isa<::pir::Float16Type>()) {
+        InnerTile base;
+        bool      wide = false;
+        if (caps.HasIme2() && vlen_bits == 1024) {
+            base = { 16, 32, 8, false };
+            wide = true;
+        } else if (caps.HasRvv() && vlen_bits == 256) {
+            base = { 8, 16, 8, true };
+        } else {
+            return {};
+        }
+        const bool want_hp =
+            !disable_float16_epilogue && wide && !matmul && input_channels > 0 && input_channels <= kHpMaxInputChannels;
+        const auto candidate = [&](bool use_hp) -> std::optional<InnerTile> {
+            InnerTile tile   = base;
+            tile.hp_epilogue = use_hp;
+            const auto epilogue = use_hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+            if (SupportsMatrixAddTile(caps, tile, kind, kind, matmul, epilogue)) return tile;
+            return {};
+        };
+        if (want_hp) {
+            if (auto tile = candidate(true)) return tile;
+        }
+        return candidate(false);
+    }
+    if (dtype.isa<::pir::Float32Type>()) {
+        InnerTile tile;
+        if (caps.HasRvv() && vlen_bits == 1024) {
+            tile = { 8, 32, 8, true };
+        } else if (caps.HasRvv() && vlen_bits == 256) {
+            tile = { 8, 16, 8, true };
+        } else {
+            return {};
+        }
+        if (SupportsMatrixAddTile(caps, tile, kind, kind, matmul, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)) return tile;
+        return {};
+    }
+    return {};
+}
+
 std::optional<InnerTile> DecideConvAddTile(const TargetCapabilities & caps,
                                            int64_t                    input_channels,
                                            bool                       hp_scale_safe,
                                            bool                       disable_float16_epilogue) {
-    const bool hp = !disable_float16_epilogue && input_channels > 0 && input_channels <= kHpMaxInputChannels &&
-                    hp_scale_safe;
-    const int dtype = static_cast<int>(backends::SpeKernelDType::kInt8);
-    const bool wide = caps.HasIme2() && caps.VlenBits() == 1024;
-    if (!wide && !(caps.HasIme1() && caps.VlenBits() == 256)) return {};
-    const auto candidate = [&](bool use_hp) -> std::optional<InnerTile> {
-        InnerTile tile = wide ? InnerTile{ use_hp ? 32 : 16, 32, 16 } : InnerTile{ 8, 16, 8 };
-        tile.hp_epilogue = use_hp;
-        const auto epilogue = use_hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT :
-                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
-        if (SupportsMatrixAddTile(caps, tile, dtype, dtype, epilogue)) return tile;
-        return {};
-    };
-    if (hp) {
-        if (auto tile = candidate(true)) return tile;
-    }
-    return candidate(false);
+    return DecideMmt4dAddTile(caps, ::pir::Int8Type::get(::pir::IrContext::Instance()), input_channels,
+                              /*matmul=*/false, hp_scale_safe, disable_float16_epilogue);
 }
 
 InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation * op, Mmt4dAlgorithm algorithm,

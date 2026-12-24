@@ -130,7 +130,7 @@ template <typename T> Kernels ResolveAttentionKernels(uint64_t arch, int64_t vec
     namespace inventory = cinn::backends;
     const int  fp16     = static_cast<int>(inventory::SpeKernelDType::kFloat16);
     const bool ime2     = std::is_same_v<T, _spe_fp16_> &&
-                      inventory::SelectSpeMmt4dNs(arch, fp16, fp16, fp16, 16, 32, 8, EPILOGUE_TYPE_NONE).arch ==
+                      inventory::SelectSpeMmt4dNs(arch, fp16, fp16, fp16, 16, 32, 8, false, EPILOGUE_TYPE_NONE).arch ==
                           inventory::SpeKernelArch::kIme2;
     const auto complete = [](const Kernels & k) {
         return k.gemm && k.pack_a && k.pack_k && k.pack_v && k.copy && k.softmax && k.scale;

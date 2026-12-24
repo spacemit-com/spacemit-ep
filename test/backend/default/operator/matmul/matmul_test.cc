@@ -1356,5 +1356,210 @@ TEST(OperatorEinsumContraction, PreservesUnmatchedThreeOperandEquationAndInfersS
                   (std::vector<symbol::DimExpr>{ image[0], text[1], image[2], image[3] }));
     }
 }
+
+TEST(OperatorMatmul, ConstantMatmulAddFusionClipBeforeAddAllDtypesAndDynamic) {
+    using namespace core::dtype;
+
+    // 1. FP32 & FP16 constant-RHS MatMul + (Relu) + Add with and without bias.
+    for (const auto dtype : { kFloat32, kFloat16 }) {
+        for (const bool with_bias : { false, true }) {
+            for (const bool with_relu : { false, true }) {
+                SCOPED_TRACE(std::string(dtype == kFloat32 ? "f32" : "f16") + "_bias" + std::to_string(with_bias) +
+                             "_relu" + std::to_string(with_relu));
+                const int64_t B = 2, M = 9, K = 19, N = 35;
+                GraphBuilder  builder("const_mm_add_float");
+                TensorMap     initializers;
+                builder.AddInput("x", { B, M, K }, dtype);
+                builder.AddInput("res", { B, M, N }, dtype);
+                std::vector<double> w_vals(K * N), b_vals(N);
+                for (int64_t i = 0; i < K * N; ++i) {
+                    w_vals[i] = static_cast<double>(((i * 5) % 11) - 5) * 0.0625;
+                }
+                for (int64_t n = 0; n < N; ++n) {
+                    b_vals[n] = (n % 2 == 0) ? -0.5 : 0.25;
+                }
+                AddInitializer(builder, initializers, "w", dtype, { K, N }, w_vals);
+                std::string cur = "mm_out";
+                builder.AddTensor(cur, { B, M, N }, dtype);
+                builder.AddNode("mm", "MatMul", { "x", "w" }, { cur });
+                if (with_bias) {
+                    AddInitializer(builder, initializers, "b", dtype, { N }, b_vals);
+                    builder.AddTensor("b_out", { B, M, N }, dtype);
+                    builder.AddNode("add_b", "Add", { cur, "b" }, { "b_out" });
+                    cur = "b_out";
+                }
+                if (with_relu) {
+                    builder.AddTensor("r_out", { B, M, N }, dtype);
+                    builder.AddNode("relu", "Relu", { cur }, { "r_out" });
+                    cur = "r_out";
+                }
+                builder.AddOutput("y", { B, M, N }, dtype);
+                builder.AddNode("add_res", "Add", { cur, "res" }, { "y" });
+
+                std::vector<double> x_vals(B * M * K), res_vals(B * M * N);
+                for (int64_t i = 0; i < static_cast<int64_t>(x_vals.size()); ++i) {
+                    x_vals[i] = static_cast<double>(((i * 7) % 13) - 6) * 0.125;
+                }
+                for (int64_t i = 0; i < static_cast<int64_t>(res_vals.size()); ++i) {
+                    res_vals[i] = (i % 3 == 0) ? -1.5 : static_cast<double>(((i * 3) % 9) - 4) * 0.25;
+                }
+                auto                tx = MakeTensor(dtype, { B, M, K }, x_vals);
+                auto                tr = MakeTensor(dtype, { B, M, N }, res_vals);
+                const auto          dx = Values(tx), dr = Values(tr), dw = Values(initializers.at("w"));
+                const auto          db = with_bias ? Values(initializers.at("b")) : std::vector<double>(N, 0.0);
+                std::vector<double> expected(B * M * N, 0.0);
+                for (int64_t row = 0; row < B * M; ++row) {
+                    for (int64_t n = 0; n < N; ++n) {
+                        double acc = db[n];
+                        for (int64_t k = 0; k < K; ++k) {
+                            acc += dx[row * K + k] * dw[k * N + n];
+                        }
+                        if (with_relu) {
+                            acc = std::max(0.0, acc);
+                        }
+                        expected[row * N + n] = acc + dr[row * N + n];
+                    }
+                }
+                const auto out = RunGraph(builder.Build(),
+                                          {
+                                              { "x",   std::move(tx) },
+                                              { "res", std::move(tr) }
+                },
+                                          initializers, 2, "matmul_mmt4d_constant_with_binary");
+                ExpectTensorNear(out.at("y"), dtype, { B, M, N }, expected, dtype == kFloat32 ? 1e-4 : 5e-2);
+            }
+        }
+    }
+
+    // 2. INT8 constant-RHS MatMul + Add (both HP and non-HP fallback via output scale).
+    for (const double y_scale : { 0.25, 32.0 }) {
+        const int64_t B = 1, M = 10, K = 20, N = 35;
+        GraphBuilder  builder("const_mm_add_int8");
+        TensorMap     initializers;
+        builder.AddInput("x", { B, M, K }, kInt8);
+        builder.AddInput("res", { B, M, N }, kInt8);
+        std::vector<double> w_vals(K * N);
+        for (int64_t i = 0; i < K * N; ++i) {
+            w_vals[i] = static_cast<double>(((i * 5) % 9) - 4);
+        }
+        AddInitializer(builder, initializers, "w", kInt8, { K, N }, w_vals);
+        AddInitializer(builder, initializers, "xs", kFloat32, {}, { 0.125 });
+        AddInitializer(builder, initializers, "xz", kInt8, {}, { 3 });
+        AddInitializer(builder, initializers, "ws", kFloat32, {}, { 0.25 });
+        AddInitializer(builder, initializers, "wz", kInt8, {}, { 0 });
+        AddInitializer(builder, initializers, "ms", kFloat32, {}, { 0.5 });
+        AddInitializer(builder, initializers, "mz", kInt8, {}, { -2 });
+        AddInitializer(builder, initializers, "rs", kFloat32, {}, { 0.125 });
+        AddInitializer(builder, initializers, "rz", kInt8, {}, { 4 });
+        AddInitializer(builder, initializers, "ys", kFloat32, {}, { y_scale });
+        AddInitializer(builder, initializers, "yz", kInt8, {}, { -5 });
+        builder.AddTensor("xdq", { B, M, K }, kFloat32);
+        builder.AddTensor("wdq", { K, N }, kFloat32);
+        builder.AddTensor("mr", { B, M, N }, kFloat32);
+        builder.AddTensor("mq", { B, M, N }, kInt8);
+        builder.AddTensor("md", { B, M, N }, kFloat32);
+        builder.AddTensor("rd", { B, M, N }, kFloat32);
+        builder.AddTensor("sum", { B, M, N }, kFloat32);
+        builder.AddOutput("y", { B, M, N }, kInt8);
+        builder.AddNode("dx", "DequantizeLinear", { "x", "xs", "xz" }, { "xdq" });
+        builder.AddNode("dw", "DequantizeLinear", { "w", "ws", "wz" }, { "wdq" });
+        builder.AddNode("mm", "MatMul", { "xdq", "wdq" }, { "mr" });
+        builder.AddNode("qm", "QuantizeLinear", { "mr", "ms", "mz" }, { "mq" });
+        builder.AddNode("dm", "DequantizeLinear", { "mq", "ms", "mz" }, { "md" });
+        builder.AddNode("dr", "DequantizeLinear", { "res", "rs", "rz" }, { "rd" });
+        builder.AddNode("add", "Add", { "md", "rd" }, { "sum" });
+        builder.AddNode("qy", "QuantizeLinear", { "sum", "ys", "yz" }, { "y" });
+
+        std::vector<double> x_vals(B * M * K), r_vals(B * M * N);
+        for (int64_t i = 0; i < static_cast<int64_t>(x_vals.size()); ++i) {
+            x_vals[i] = static_cast<double>(((i * 7) % 19) - 9);
+        }
+        for (int64_t i = 0; i < static_cast<int64_t>(r_vals.size()); ++i) {
+            r_vals[i] = static_cast<double>(((i * 3) % 21) - 10);
+        }
+        auto                tx = MakeTensor(kInt8, { B, M, K }, x_vals);
+        auto                tr = MakeTensor(kInt8, { B, M, N }, r_vals);
+        const auto          dx = Values(tx), dr = Values(tr), dw = Values(initializers.at("w"));
+        const double        clip_lo = (-128.0 - (-2.0)) * 0.5;
+        const double        clip_hi = (127.0 - (-2.0)) * 0.5;
+        std::vector<double> expected(B * M * N, 0.0);
+        for (int64_t row = 0; row < B * M; ++row) {
+            for (int64_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int64_t k = 0; k < K; ++k) {
+                    acc += (dx[row * K + k] - 3.0) * 0.125 * dw[k * N + n] * 0.25;
+                }
+                acc                   = std::clamp(acc, clip_lo, clip_hi);
+                const double res_f    = (dr[row * N + n] - 4.0) * 0.125;
+                const double q        = std::nearbyint((acc + res_f) / y_scale + (-5.0));
+                expected[row * N + n] = std::clamp(q, -128.0, 127.0);
+            }
+        }
+        const auto out = RunGraph(builder.Build(),
+                                  {
+                                      { "x",   std::move(tx) },
+                                      { "res", std::move(tr) }
+        },
+                                  initializers, 2, "matmul_mmt4d_constant_int8_with_binary");
+        ExpectTensorNear(out.at("y"), kInt8, { B, M, N }, expected, 1.0);
+    }
+
+    // 3. Dynamic [B, S, 16] skip-connection MatMul + Relu + Add across two runtime shapes.
+    {
+        const int64_t D = 16;
+        GraphBuilder  builder("dyn_const_mm_add");
+        TensorMap     initializers;
+        const Dims    dyn{ core::kSpineDynamicDim, core::kSpineDynamicDim, D };
+        builder.AddInput("x", dyn, kFloat32);
+        std::vector<double> w_vals(D * D);
+        for (int64_t i = 0; i < D * D; ++i) {
+            w_vals[i] = static_cast<double>(((i * 3) % 7) - 3) * 0.125;
+        }
+        AddInitializer(builder, initializers, "w", kFloat32, { D, D }, w_vals);
+        builder.AddTensor("m_out", dyn, kFloat32);
+        builder.AddTensor("r_out", dyn, kFloat32);
+        builder.AddOutput("y", dyn, kFloat32);
+        builder.AddNode("mm", "MatMul", { "x", "w" }, { "m_out" });
+        builder.AddNode("relu", "Relu", { "m_out" }, { "r_out" });
+        builder.AddNode("add", "Add", { "r_out", "x" }, { "y" });
+
+        std::vector<Dims> shapes{
+            { 1, 5, D },
+            { 2, 9, D }
+        };
+        std::vector<TensorMap>           frames;
+        std::vector<std::vector<double>> refs;
+        const auto                       dw = Values(initializers.at("w"));
+        for (const auto & s : shapes) {
+            const int64_t       M = s[0] * s[1];
+            std::vector<double> xv(M * D);
+            for (int64_t i = 0; i < M * D; ++i) {
+                xv[i] = static_cast<double>(((i * 5 + M) % 11) - 5) * 0.25;
+            }
+            auto                tx = MakeTensor(kFloat32, s, xv);
+            const auto          dx = Values(tx);
+            std::vector<double> expected(M * D, 0.0);
+            for (int64_t m = 0; m < M; ++m) {
+                for (int64_t n = 0; n < D; ++n) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < D; ++k) {
+                        acc += dx[m * D + k] * dw[k * D + n];
+                    }
+                    expected[m * D + n] = std::max(0.0, acc) + dx[m * D + n];
+                }
+            }
+            frames.push_back({
+                { "x", std::move(tx) }
+            });
+            refs.push_back(std::move(expected));
+        }
+        const auto results =
+            RunGraphSequence(builder.Build(), frames, initializers, 2, "matmul_mmt4d_constant_with_binary");
+        ASSERT_EQ(results.size(), shapes.size());
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            ExpectTensorNear(results[i].at("y"), kFloat32, shapes[i], refs[i], 1e-4);
+        }
+    }
+}
 }  // namespace
 }  // namespace spacemit::test

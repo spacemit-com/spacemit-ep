@@ -315,7 +315,7 @@ INT8 lowering 将编码值域的边界加载至 `MinMaxClip.min_value/max_value`
 激活融合不改变准备、缩放、校正和调度。
 
 
-`perm_inner=true` 时（fp32 RVV，`mb=8/nb=32/kb=8`），右操作数的内部块从 `[nb,kb]` 转置为 `[kb,nb]`，mmt4d 走 **`spe_mmt4d_transb`**（转置读取右操作数），否则走 `spe_mmt4d`。
+`perm_inner=true` 时（fp32 RVV `mb=8/nb=32/kb=8` 或 K1 `mb=8/nb=16/kb=8`），右操作数的内部块从 `[nb,kb]` 转置为 `[kb,nb]`（`Tile2D_T<nb,kb>`），所有 mmt4d 路径已全面统一为 v2 内核 **`spe_mmt4d_v2`** / **`spe_mmt4d_quantize_v2`**（融合残差相加走 **`spe_mmt4d_add_v2`** / **`spe_mmt4d_add_quantize_v2`**），打包走 **`spe_pack_v2`** / **`spe_im2col_pack_2d_v2`**。
 `DecideInnerTileMMT4D` 是 `mb/nb/kb`、打包置换和 `InnerTile.hp_epilogue` 的唯一决策点。
 普通和扩展卷积都使用打包或扩展前的原始卷积输入通道数。
 对于 INT8，特化阶段还按照与 Default 共用的数值策略，使用原始逐组滤波器的归约维 K 证明每个常量再量化缩放因子安全。
@@ -1354,9 +1354,9 @@ Default 还允许动态量化的 I8 左操作数和对称 I8 常量权重使用 
 M/N 尾块使用 `MakeOutputAxisBlock` 的有效长度。`mb/nb/kb` 来自特化。
 输入和输出分别按绑定视图的完整逻辑坐标、字节偏移和行步幅寻址，输出 N 轴必须连续。
 
-操作数布局与卷积族统一为 `(lhs, packed_rhs, bias, min, max, pad)`，后接量化槽位。
-线性矩阵乘法没有空间窗口，填充值使用共用零向量。内核仍为 `spe_pack` 和 `spe_mmt4d[_transb]`。
-偏置、上下界与量化准备保持原有 ABI。
+操作数布局与卷积族统一为 `(lhs, packed_rhs, bias, min, max, pad)`，后接量化槽位（`pd_op.matmul_mmt4d_constant_with_binary` 另接 `residual, res_scale?, res_zp?, out_scale?, out_zp?`）。
+线性矩阵乘法没有空间窗口，填充值使用共用零向量。内核统一为 `spe_pack_v2` 和 `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2`（带残差相加时为 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2`）。
+偏置、上下界与量化准备保持原有 ABI。残差张量通过 SPMD 1:1 映射至全部输出轴，不进入常量准备列表。
 
 搜索与 lowering 共用调度。保留每个批次轴的 output_axis，M/N 固定块大小分别为 `mb/nb`。
 左操作数打包依赖批次和 M，计算依赖批次、M 和 N。一次左操作数打包占用的暂存空间计入 TCM，参数准备保持外提。

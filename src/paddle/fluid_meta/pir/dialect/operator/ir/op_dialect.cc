@@ -75,6 +75,7 @@ void RegisterOperatorDialect() {
         dialect->RegisterOp<Conv1dDirectPackWeightOp>();
         dialect->RegisterOp<Conv2dDirectPackWeightOp>();
         dialect->RegisterOp<MatmulMmt4dConstantOp>();
+        dialect->RegisterOp<MatmulMmt4dConstantWithBinaryOp>();
         dialect->RegisterOp<MatmulMmt4dOp>();
         dialect->RegisterOp<MatmulMmt4dPackWeightOp>();
         dialect->RegisterOp<SEModuleOp>();

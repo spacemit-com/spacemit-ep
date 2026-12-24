@@ -108,7 +108,7 @@ struct InnerTile {
 // the schedule checks geometry and aligned scratch capacity separately.
 struct ConvTransposeMmt4dConfig {
     InnerTile tile{8, 32, 8, true};
-    std::string matrix_kernel{"spe_mmt4d_transb"};
+    std::string matrix_kernel{"spe_mmt4d_v2"};
     bool pack_pad_row{false};
 };
 
@@ -132,8 +132,19 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, ::pir::Operation
                                Mmt4dAlgorithm algorithm = Mmt4dAlgorithm::kStandard,
                                bool int8_hp_scale_safe = false, bool disable_float16_epilogue = false);
 
-// Both targets check HP eligibility against the final Add encoding and input channel count.
-// Both keep the fused Add with an FP32 epilogue when HP is ineligible.
+// Select blocking and HP mode for fused MMT4D + residual Add (pointwise Conv2D
+// or constant-RHS MatMul) across INT8, FP16, and FP32. HP enablement matches
+// unfused DecideInnerTileMMT4D: INT8 Conv requires IC<=256 and hp_scale_safe,
+// INT8 MatMul requires hp_scale_safe, FP16 Conv requires IC<=256, and FP16
+// MatMul/FP32 retain ordinary epilogues.
+std::optional<InnerTile> DecideMmt4dAddTile(const TargetCapabilities & caps,
+                                            ::pir::Type                dtype,
+                                            int64_t                    input_channels,
+                                            bool                       matmul,
+                                            bool                       hp_scale_safe,
+                                            bool                       disable_float16_epilogue);
+
+// Legacy INT8 pointwise Conv + Add entry point forwarding to DecideMmt4dAddTile.
 std::optional<InnerTile> DecideConvAddTile(const TargetCapabilities & caps,
                                            int64_t                    input_channels,
                                            bool                       hp_scale_safe,

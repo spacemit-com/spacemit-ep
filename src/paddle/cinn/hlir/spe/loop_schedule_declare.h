@@ -154,14 +154,30 @@ struct Conv2dIm2colMmt4dDecl {
 // (omitting `temp_im2col`). Shared by DeclareConv2dIm2colMmt4dSchedule and
 // ConvMmt4dTempBufferInterface so static level-B accounting and loop-schedule
 // facts cannot drift apart.
+inline bool IsUnitPointwiseConv2dIm2colMmt4d(const ::pir::Operation & op) {
+    if (const auto conv = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>()) {
+        const auto kernel     = conv.kernel_size();
+        const auto strides    = conv.strides();
+        const auto paddings   = conv.paddings();
+        const bool no_padding = paddings.size() == 4 &&
+                                std::all_of(paddings.begin(), paddings.end(), [](int64_t pad) { return pad == 0; });
+        return kernel.size() == 2 && strides.size() == 2 && kernel[0] == 1 && kernel[1] == 1 && strides[0] == 1 &&
+               strides[1] == 1 && no_padding;
+    }
+    if (const auto conv = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>()) {
+        const auto kernel     = conv.kernel_size();
+        const auto strides    = conv.strides();
+        const auto paddings   = conv.paddings();
+        const bool no_padding = paddings.size() == 4 &&
+                                std::all_of(paddings.begin(), paddings.end(), [](int64_t pad) { return pad == 0; });
+        return kernel.size() == 2 && strides.size() == 2 && kernel[0] == 1 && kernel[1] == 1 && strides[0] == 1 &&
+               strides[1] == 1 && no_padding;
+    }
+    return false;
+}
+
 inline bool IsUnitPointwiseConv2dIm2colMmt4d(const ::paddle::dialect::Conv2dIm2colMmt4dOp & conv) {
-    const auto kernel     = conv.kernel_size();
-    const auto strides    = conv.strides();
-    const auto paddings   = conv.paddings();
-    const bool no_padding = paddings.size() == 4 &&
-                            std::all_of(paddings.begin(), paddings.end(), [](int64_t pad) { return pad == 0; });
-    return kernel.size() == 2 && strides.size() == 2 && kernel[0] == 1 && kernel[1] == 1 && strides[0] == 1 &&
-           strides[1] == 1 && no_padding;
+    return IsUnitPointwiseConv2dIm2colMmt4d(*conv.operation());
 }
 
 // `input_channels` is the op's input channel count (ic) — the lowering reads it
@@ -203,18 +219,35 @@ inline bool IsUnitPointwiseConv2dIm2colMmt4d(const ::paddle::dialect::Conv2dIm2c
 /// has no oh/wi axis for WidenLoopScheduleForOutputHalo to touch, so the
 /// consumer halo must be folded into the materialized gate and footprints HERE
 /// (the four-axis problems are widened post-hoc and ignore these).
-Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::Conv2dIm2colMmt4dOp & conv,
-                                                       int64_t                                        input_channels,
-                                                       const std::vector<ir::Expr> &                  extent,
-                                                       const std::vector<int64_t> &                    nominal_extent,
-                                                       int64_t                                        elem_bytes,
-                                                       std::size_t                                    tcm_capacity,
+Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::pir::Operation &      conv_op,
+                                                       int64_t                       input_channels,
+                                                       const std::vector<ir::Expr> & extent,
+                                                       const std::vector<int64_t> &  nominal_extent,
+                                                       int64_t                       elem_bytes,
+                                                       std::size_t                   tcm_capacity,
                                                        int64_t staged_constant_bytes   = 0,
                                                        bool    weight_prepared         = false,
                                                        bool    feature_in_tcm          = false,
                                                        std::optional<bool> a_materialized_replay = std::nullopt,
                                                        const std::vector<int64_t> * output_halo_before = nullptr,
                                                        const std::vector<int64_t> * output_halo_after  = nullptr);
+
+inline Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::Conv2dIm2colMmt4dOp & conv,
+                                                              int64_t                                        input_channels,
+                                                              const std::vector<ir::Expr> &                  extent,
+                                                              const std::vector<int64_t> &                   nominal_extent,
+                                                              int64_t                                        elem_bytes,
+                                                              std::size_t                                    tcm_capacity,
+                                                              int64_t staged_constant_bytes   = 0,
+                                                              bool    weight_prepared         = false,
+                                                              bool    feature_in_tcm          = false,
+                                                              std::optional<bool> a_materialized_replay = std::nullopt,
+                                                              const std::vector<int64_t> * output_halo_before = nullptr,
+                                                              const std::vector<int64_t> * output_halo_after  = nullptr) {
+    return DeclareConv2dIm2colMmt4dSchedule(*conv.operation(), input_channels, extent, nominal_extent, elem_bytes,
+                                            tcm_capacity, staged_constant_bytes, weight_prepared, feature_in_tcm,
+                                            a_materialized_replay, output_halo_before, output_halo_after);
+}
 
 // ============================================================================
 // Conv2d expanded im2col + mmt4d
@@ -434,16 +467,30 @@ struct MatmulMmt4dConstantDecl {
 // `K` is the lhs reduce extent (lhs shape[1]); `kc` is the packed rhs K-block
 // count (rhs shape[1]). The lowering reads both from the bound operand logical domains, the
 // search off the operand static shapes.
-MatmulMmt4dConstantDecl DeclareMatmulMmt4dConstantSchedule(const ::paddle::dialect::MatmulMmt4dConstantOp & mm,
-                                                           int64_t                                          K,
-                                                           int64_t                                          kc,
-                                                           int64_t                                          full_n,
-                                                           const std::vector<ir::Expr> &                    extent,
-                                                           int64_t                                          elem_bytes,
-                                                           std::size_t               tcm_capacity,
-                                                           bool                      stage_rhs      = false,
-                                                           bool                      feature_in_tcm = false,
-                                                           backends::SpeKernelTarget target_arch    = 0);
+MatmulMmt4dConstantDecl DeclareMatmulMmt4dConstantSchedule(const ::pir::Operation &      mm_op,
+                                                           int64_t                       K,
+                                                           int64_t                       kc,
+                                                           int64_t                       full_n,
+                                                           const std::vector<ir::Expr> & extent,
+                                                           int64_t                       elem_bytes,
+                                                           std::size_t                   tcm_capacity,
+                                                           bool                          stage_rhs      = false,
+                                                           bool                          feature_in_tcm = false,
+                                                           backends::SpeKernelTarget     target_arch    = 0);
+
+inline MatmulMmt4dConstantDecl DeclareMatmulMmt4dConstantSchedule(const ::paddle::dialect::MatmulMmt4dConstantOp & mm,
+                                                                  int64_t                                          K,
+                                                                  int64_t                                          kc,
+                                                                  int64_t                                          full_n,
+                                                                  const std::vector<ir::Expr> &                    extent,
+                                                                  int64_t                                          elem_bytes,
+                                                                  std::size_t               tcm_capacity,
+                                                                  bool                      stage_rhs      = false,
+                                                                  bool                      feature_in_tcm = false,
+                                                                  backends::SpeKernelTarget target_arch    = 0) {
+    return DeclareMatmulMmt4dConstantSchedule(*mm.operation(), K, kc, full_n, extent, elem_bytes, tcm_capacity,
+                                              stage_rhs, feature_in_tcm, target_arch);
+}
 
 // Matmul mmt4d with a RUNTIME rhs (attention). Unlike the constant form, whose
 // packed weight is hoisted into module_init, BOTH operands are packed inside the

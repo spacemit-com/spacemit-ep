@@ -158,6 +158,7 @@ std::unordered_map<std::string, OperatorSpec> BuiltinOperators() {
         { "pd_op.conv2d_gdw",                         { &SingleOutput<CreateAlgorithmGdwDispatch>, LayoutRule::kChannelsLast }       },
         { "pd_op.matmul_mmt4d",                       { &SingleOutput<CreateMatmulMmt4dDispatch> }                                   },
         { "pd_op.matmul_mmt4d_constant",              { &SingleOutput<CreateMatmulMmt4dConstantDispatch> }                           },
+        { "pd_op.matmul_mmt4d_constant_with_binary",  { &SingleOutput<CreateMatmulMmt4dConstantDispatch> }                           },
         { "pd_op.pool1d_max",                         { &SameTypeOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }     },
         { "pd_op.pool1d_avg",                         { &SameTypeOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }     },
         { "pd_op.pool3d_max",                         { &SameTypeOutput<CreatePoolNdWindowDispatch>, LayoutRule::kChannelsLast }     },

@@ -239,9 +239,9 @@ std::vector<InitSpeCall> CollectInitSpeCalls(const ir::_LoweredFunc_ * init_func
         if (const auto * call = expr.As<ir::Call>()) {
             const bool pure_helper =
                 call->attrs.count("spe.kernel") == 0 &&
-                (call->name == "spe_array" || call->name == "spe_row_ptr" || call->name == "spe_pad_zero" ||
-                 call->name == "spe_pad_null" || call->name == "spe_fill_value" || call->name == "spe_unary_config" ||
-                 call->name == "make_epilogue" || call->name == "epilogue_update");
+                (call->name == "spe_array" || call->name == "spe_packed_view" || call->name == "spe_row_ptr" ||
+                 call->name == "spe_pad_zero" || call->name == "spe_pad_null" || call->name == "spe_fill_value" ||
+                 call->name == "spe_unary_config" || call->name == "make_epilogue" || call->name == "epilogue_update");
             PADDLE_ENFORCE_EQ(
                 pure_helper, true,
                 ::common::errors::InvalidArgument("spine_init contains an unsupported nested call {}", call->name));
@@ -854,44 +854,44 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
     int64_t    max_pack_k  = 1;
     const auto pack_teller = [](const ir::Expr * x) {
         const auto * call = x->As<ir::Call>();
-        return call != nullptr && call->name == "spe_pack";
+        return call != nullptr && call->name == "spe_pack_v2";
     };
     const auto absorb_pack_k = [&](const std::set<ir::Expr> & nodes) {
         for (const auto & node : nodes) {
             const auto * call = node.As<ir::Call>();
             PADDLE_ENFORCE_NE(call, nullptr,
-                              ::common::errors::InvalidArgument("spe_pack collector hit a non-Call node"));
-            PADDLE_ENFORCE_GT(call->read_args.size(), 6UL,
-                              ::common::errors::InvalidArgument("spe_pack call has too few read_args"));
-            const auto * in_size = call->read_args[6].As<ir::Call>();
-            PADDLE_ENFORCE_NE(in_size, nullptr, ::common::errors::InvalidArgument("spe_pack in_size is not an array"));
+                              ::common::errors::InvalidArgument("spe_pack_v2 collector hit a non-Call node"));
+            PADDLE_ENFORCE_GT(call->read_args.size(), 4UL,
+                              ::common::errors::InvalidArgument("spe_pack_v2 call has too few read_args"));
+            const auto * in_size = call->read_args[4].As<ir::Call>();
+            PADDLE_ENFORCE_NE(in_size, nullptr, ::common::errors::InvalidArgument("spe_pack_v2 in_size is not an array"));
             PADDLE_ENFORCE_EQ(in_size->name, std::string("spe_array"),
-                              ::common::errors::InvalidArgument("spe_pack in_size is not a spe_array"));
+                              ::common::errors::InvalidArgument("spe_pack_v2 in_size is not a spe_array"));
             PADDLE_ENFORCE_GT(in_size->read_args.size(), 1UL,
-                              ::common::errors::InvalidArgument("spe_pack in_size is missing the K extent"));
+                              ::common::errors::InvalidArgument("spe_pack_v2 in_size is missing the K extent"));
             const auto * k = in_size->read_args[1].As<ir::IntImm>();
             int64_t capacity = k ? k->value : 0;
             if (!k) {
-                PADDLE_ENFORCE_GT(call->read_args.size(), 7UL,
-                                  ::common::errors::InvalidArgument("spe_pack is missing output capacity"));
-                const auto * out_size = call->read_args[7].As<ir::Call>();
-                PADDLE_ENFORCE_EQ(out_size && out_size->name == "spe_array" && out_size->read_args.size() == 4, true,
-                                  ::common::errors::InvalidArgument("spe_pack output capacity must be a four-element array"));
+                PADDLE_ENFORCE_GT(call->read_args.size(), 5UL,
+                                  ::common::errors::InvalidArgument("spe_pack_v2 is missing output capacity"));
+                const auto * out_size = call->read_args[5].As<ir::Call>();
+                PADDLE_ENFORCE_EQ(out_size && out_size->name == "spe_array" && out_size->read_args.size() == 2, true,
+                                  ::common::errors::InvalidArgument("spe_pack_v2 output capacity must be a two-element array"));
                 const auto outer_attr = call->attrs.find("spe.perm_outer");
                 const auto block_attr = call->attrs.find("spe.kb");
                 PADDLE_ENFORCE_EQ(outer_attr != call->attrs.end() && block_attr != call->attrs.end(), true,
-                                  ::common::errors::InvalidArgument("dynamic spe_pack extent requires explicit block geometry"));
+                                  ::common::errors::InvalidArgument("dynamic spe_pack_v2 extent requires explicit block geometry"));
                 const auto outer = std::get<int>(outer_attr->second);
                 const auto block = std::get<int>(block_attr->second);
                 PADDLE_ENFORCE_EQ((outer == 0 || outer == 1) && block > 0, true,
-                                  ::common::errors::InvalidArgument("invalid spe_pack block geometry"));
+                                  ::common::errors::InvalidArgument("invalid spe_pack_v2 block geometry"));
                 const auto * count = out_size->read_args[outer ? 0 : 1].As<ir::IntImm>();
                 PADDLE_ENFORCE_EQ(count && count->value > 0 && count->value <= std::numeric_limits<int64_t>::max() / block, true,
-                                  ::common::errors::InvalidArgument("spe_pack second-axis capacity must be static, positive and nonoverflowing"));
+                                  ::common::errors::InvalidArgument("spe_pack_v2 second-axis capacity must be static, positive and nonoverflowing"));
                 capacity = count->value * block;
             }
             PADDLE_ENFORCE_EQ(capacity > 0 && static_cast<uint64_t>(capacity) <= std::numeric_limits<size_t>::max() / sizeof(uint16_t), true,
-                              ::common::errors::InvalidArgument("spe_pack pad byte capacity overflows"));
+                              ::common::errors::InvalidArgument("spe_pack_v2 pad byte capacity overflows"));
             max_pack_k = std::max(max_pack_k, capacity);
         }
     };
@@ -1041,7 +1041,8 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
         "#include <array>\n#include <cmath>\n#include <cstddef>\n#include <cstdint>\n#include <cstdlib>\n#include "
         "<cstring>\n"
         "#include <type_traits>\n#include <limits>\n#include <vector>\n"
-        "#include \"spe_kernel_data_types.h\"\n#include \"spe_kernel_op_types.h\"\n#include \"spert.hpp\"\n"
+        "#include \"spe_kernel_data_types.h\"\n#include \"spe_kernel_op_types.h\"\n#include \"spe_kernel_decl.h\"\n"
+        "#include \"spert.hpp\"\n"
         "#include \"spacemit_epc_core.h\"\n"
         "using namespace mlir::speir::spekernel;\n\n";
     // Kernel declarations are emitted on demand (see spe_kernel_emitc_prologue):
@@ -1582,6 +1583,19 @@ void CodeGenCSpine::Visit(const ir::Call * op) {
         } else if (as_pointer || as_decay) {
             str_ += ".data()";
         }
+        return;
+    }
+    if (op->name == "spe_packed_view") {
+        const auto view_it = op->attrs.find("spe.view_type");
+        PADDLE_ENFORCE_EQ(op->read_args.size() == 2UL && view_it != op->attrs.end() &&
+                              std::holds_alternative<std::string>(view_it->second),
+                          true,
+                          ::common::errors::InvalidArgument("spe_packed_view expects (ptr, offset) and spe.view_type"));
+        str_ += "mlir::speir::spekernel::memref_view<" + std::get<std::string>(view_it->second) + ">(";
+        IrPrinter::Visit(op->read_args[0]);
+        str_ += ", ";
+        IrPrinter::Visit(op->read_args[1]);
+        str_ += ")";
         return;
     }
     if (op->name == "spe_row_ptr") {

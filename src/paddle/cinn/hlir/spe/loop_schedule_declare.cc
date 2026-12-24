@@ -299,38 +299,45 @@ Conv2dTransposeMmt4dDecl DeclareConv2dTransposeMmt4dSchedule(
     return decl;
 }
 
-Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::Conv2dIm2colMmt4dOp & conv,
-                                                       int64_t                                        input_channels,
-                                                       const std::vector<ir::Expr> &                  tile_extent,
-                                                       const std::vector<int64_t> &                    nominal_extent,
-                                                       int64_t                                        elem_bytes,
-                                                       std::size_t                                    tcm_capacity,
+Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::pir::Operation &      conv_op,
+                                                       int64_t                       input_channels,
+                                                       const std::vector<ir::Expr> & tile_extent,
+                                                       const std::vector<int64_t> &  nominal_extent,
+                                                       int64_t                       elem_bytes,
+                                                       std::size_t                   tcm_capacity,
                                                        int64_t staged_constant_bytes,
                                                        bool    weight_prepared,
                                                        bool    feature_in_tcm,
                                                        std::optional<bool> a_materialized_replay,
                                                        const std::vector<int64_t> * output_halo_before,
                                                        const std::vector<int64_t> * output_halo_after) {
+    const auto conv     = conv_op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>();
+    const auto conv_bin = conv_op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>();
+    PADDLE_ENFORCE_EQ(static_cast<bool>(conv) || static_cast<bool>(conv_bin), true,
+                      ::common::errors::InvalidArgument(
+                          "DeclareConv2dIm2colMmt4dSchedule requires Conv2dIm2colMmt4dOp or WithBinary"));
     PADDLE_ENFORCE_EQ(nominal_extent.size(), tile_extent.size(),
                       ::common::errors::InvalidArgument("schedule nominal/active extent rank mismatch"));
     for (const auto size : nominal_extent) {
         PADDLE_ENFORCE_GT(size, 0, ::common::errors::InvalidArgument("schedule nominal capacity must be positive"));
     }
 
-    const int64_t mb         = conv.mb();
-    const int64_t nb         = conv.nb();
-    const int64_t kb         = conv.kb();
-    const bool    perm_inner = conv.perm_inner();
-    const auto    kernel     = conv.kernel_size();
+    const int64_t mb         = conv ? conv.mb() : conv_bin.mb();
+    const int64_t nb         = conv ? conv.nb() : conv_bin.nb();
+    const int64_t kb         = conv ? conv.kb() : conv_bin.kb();
+    const bool    perm_inner = conv ? conv.perm_inner() : conv_bin.perm_inner();
+    const auto    kernel     = conv ? conv.kernel_size() : conv_bin.kernel_size();
+    const auto    format     = conv ? conv.data_format() : conv_bin.data_format();
+    const int64_t oc_attr    = conv ? conv.output_channels() : conv_bin.output_channels();
     const int64_t kh         = kernel[0];
     const int64_t kw         = kernel[1];
 
-    const LayoutAxes ax = LayoutAxes::From(conv.data_format());
+    const LayoutAxes ax = LayoutAxes::From(format);
     const int64_t    ic = input_channels;
     const int64_t    K  = kh * kw * ic;
     // One group is the whole problem (see ProblemChannelExtent).
     const std::vector<ir::Expr> extent =
-        ProblemChannelExtent(tile_extent, ax.c, ConvGroupProblemChannels(conv.operation()));
+        ProblemChannelExtent(tile_extent, ax.c, ConvGroupProblemChannels(&conv_op));
     const int64_t kc = CeilDiv(K, kb);
 
 
@@ -347,14 +354,14 @@ Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::
     // still one contiguous channel run -- the group's own -- read from the
     // group's channel origin (see conv_group.h and NormalizeInvocationWindow's
     // channel offset).
-    const bool is_1x1_s1 = IsUnitPointwiseConv2dIm2colMmt4d(conv);
+    const bool is_1x1_s1 = IsUnitPointwiseConv2dIm2colMmt4d(conv_op);
     const bool stage_rhs = !perm_inner;
 
     // Whole-weight prologue staging (capacity rule).
     const int64_t oc_ext_const      = ConstExtent(extent, ax.c);
     const int64_t nc_full           = oc_ext_const > 0 ? CeilDiv(oc_ext_const, nb) : 0;
     const int64_t weight_full_numel = oc_ext_const > 0 ? kc * nc_full * nb * kb : 0;
-    const auto    bias_operand      = conv.operation()->operand_source(2);
+    const auto    bias_operand      = conv_op.operand_source(2);
     const int64_t bias_elem_bytes   = TensorElemBytes(bias_operand);
     // Kernel parameter safety follows the logical extent of the PROBLEM this
     // schedule is declared for: a grouped conv's epilogue reads the group's
@@ -362,9 +369,9 @@ Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::
     // the full tensor (which is a multiple of nb on every real grouped model,
     // so pricing the tensor would silently declare NO bias staging while the
     // lowering, correctly, still needs one).
-    const int64_t logical_oc        = ConvGroupProblemChannels(conv.operation()) > 0
-                                          ? ConvGroupProblemChannels(conv.operation())
-                                          : conv.output_channels();
+    const int64_t logical_oc        = ConvGroupProblemChannels(&conv_op) > 0
+                                          ? ConvGroupProblemChannels(&conv_op)
+                                          : oc_attr;
     const int64_t bias_pad_bytes    = BiasPadBytes(logical_oc, nb, bias_operand);
     const int64_t min_feature_bytes = (is_1x1_s1 ? kc * mb * kb : (mb * K + kc * mb * kb)) * elem_bytes;
     // The prepared residency is the STAGED CONSTANT SET (weight + bias + whole
@@ -472,7 +479,7 @@ Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::
             // ow_nominal * in_iw_stride). The im2col gather and the direct-conv
             // pack bounds-check per axis and do not need this.
             int64_t in_w = -1;
-            if (const auto in_val = conv.operation()->operand_source(0)) {
+            if (const auto in_val = conv_op.operand_source(0)) {
                 if (const auto in_tensor = in_val.type().dyn_cast<::pir::DenseTensorType>()) {
                     if (static_cast<std::size_t>(ax.w) < static_cast<std::size_t>(in_tensor.dims().size())) {
                         in_w = in_tensor.dims()[ax.w];
@@ -666,8 +673,8 @@ Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::
                     { "mmt4d_weight_tcm", kc * nb * kb * elem_bytes, { kc * nb * kb * elem_bytes }, { ocb } });
             }
         }
-        return { DeclareDenseSchedule(std::move(facts2d), std::move(axes2d), std::move(footprints2d), conv.operation(), nb,
-                                      weight_prepared, ConvGroupProblemChannels(conv.operation())),
+        return { DeclareDenseSchedule(std::move(facts2d), std::move(axes2d), std::move(footprints2d), &conv_op, nb,
+                                      weight_prepared, ConvGroupProblemChannels(&conv_op)),
                  is_1x1_s1, stage_rhs, weight_full_fits, weight_full_numel, nc_full,
                  /*a_materialized=*/true };
     }
@@ -824,8 +831,8 @@ Conv2dIm2colMmt4dDecl DeclareConv2dIm2colMmt4dSchedule(const ::paddle::dialect::
         }
     }
 
-    return { DeclareDenseSchedule(std::move(facts), solve_axes, std::move(footprints), conv.operation(), nb,
-                                  weight_prepared, ConvGroupProblemChannels(conv.operation())),
+    return { DeclareDenseSchedule(std::move(facts), solve_axes, std::move(footprints), &conv_op, nb,
+                                  weight_prepared, ConvGroupProblemChannels(&conv_op)),
              is_1x1_s1, stage_rhs, weight_full_fits, weight_full_numel, nc_full };
 }
 
@@ -1692,21 +1699,29 @@ WindowPoolDecl DeclareWindowPoolSchedule(int64_t                       mb,
     return { DeclareLoopSchedule(direct_facts, solve_axes, {}) };
 }
 
-MatmulMmt4dConstantDecl DeclareMatmulMmt4dConstantSchedule(const ::paddle::dialect::MatmulMmt4dConstantOp & mm,
-                                                           int64_t                                          K,
-                                                           int64_t                                          kc,
-                                                           int64_t                                          full_n,
-                                                           const std::vector<ir::Expr> &                    extent,
-                                                           int64_t                                          elem_bytes,
-                                                           std::size_t               tcm_capacity,
-                                                           bool                      stage_rhs,
-                                                           bool                      feature_in_tcm,
-                                                           backends::SpeKernelTarget target_arch) {
+MatmulMmt4dConstantDecl DeclareMatmulMmt4dConstantSchedule(const ::pir::Operation &      mm_op,
+                                                           int64_t                       K,
+                                                           int64_t                       kc,
+                                                           int64_t                       full_n,
+                                                           const std::vector<ir::Expr> & extent,
+                                                           int64_t                       elem_bytes,
+                                                           std::size_t                   tcm_capacity,
+                                                           bool                          stage_rhs,
+                                                           bool                          feature_in_tcm,
+                                                           backends::SpeKernelTarget     target_arch) {
     (void) tcm_capacity;  // Candidate existence is independent of the solve budget.
-    PADDLE_ENFORCE_EQ(!stage_rhs || !mm.perm_inner(), true,
+    const auto mm     = mm_op.dyn_cast<::paddle::dialect::MatmulMmt4dConstantOp>();
+    const auto mm_bin = mm_op.dyn_cast<::paddle::dialect::MatmulMmt4dConstantWithBinaryOp>();
+    PADDLE_ENFORCE_EQ(static_cast<bool>(mm) || static_cast<bool>(mm_bin), true,
+                      ::common::errors::InvalidArgument(
+                          "DeclareMatmulMmt4dConstantSchedule requires MatmulMmt4dConstantOp or WithBinary"));
+    const bool perm_inner = mm ? mm.perm_inner() : mm_bin.perm_inner();
+    PADDLE_ENFORCE_EQ(!stage_rhs || !perm_inner, true,
                       ::common::errors::InvalidArgument("permuted constant MatMul retains direct RHS reads"));
-    const int64_t         mb = mm.mb(), nb = mm.nb(), kb = mm.kb();
-    const auto            bias       = mm.operation()->operand_source(2);
+    const int64_t         mb = mm ? mm.mb() : mm_bin.mb();
+    const int64_t         nb = mm ? mm.nb() : mm_bin.nb();
+    const int64_t         kb = mm ? mm.kb() : mm_bin.kb();
+    const auto            bias       = mm_op.operand_source(2);
     const int64_t         bias_bytes = TensorElemBytes(bias);
     const int64_t         bias_pad   = BiasPadBytes(full_n, nb, bias);
     ir::Var mi("mi"), ni("ni");
@@ -1805,7 +1820,7 @@ MatmulMmt4dConstantDecl DeclareMatmulMmt4dConstantSchedule(const ::paddle::diale
     compute.compute_scale_axes = compute.compute_tail_clipped_axes = { mi, ni };
     facts.push_back(std::move(compute));
     auto problem =
-        DeclareDenseSchedule(std::move(facts), std::move(axes), std::move(footprints), mm.operation(), nb, false);
+        DeclareDenseSchedule(std::move(facts), std::move(axes), std::move(footprints), &mm_op, nb, false);
     // Dense quantization appends scale/correction slots. Set all matrix reads
     // after that extension so no parameter can inherit the packed-A slot.
     for (auto & call : problem.calls) {

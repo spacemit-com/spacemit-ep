@@ -613,7 +613,7 @@ std::vector<AxisRole> MatmulSignatureRoles(int64_t rank) {
 
 bool IsConstantMatmul(const Operation * op) {
     const auto name = OpNameView(*op);
-    if (name == "pd_op.matmul_mmt4d_constant") return true;
+    if (name == "pd_op.matmul_mmt4d_constant" || name == "pd_op.matmul_mmt4d_constant_with_binary") return true;
     if (name != "pd_op.matmul") return false;
     return IsModuleInitOp(op->operand_source(1).defining_op());
 }
@@ -1099,6 +1099,8 @@ AxisRoleRuleMap BuildAxisRoleRuleRegistry() {
         {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardPermuteSingleAxis, &BackwardPermuteSingleAxis,
          &ProjectionPermuteSingleAxis});
     add("pd_op.matmul_mmt4d_constant",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardConstantMatmul, &BackwardConstantMatmul, nullptr});
+    add("pd_op.matmul_mmt4d_constant_with_binary",
         {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardConstantMatmul, &BackwardConstantMatmul, nullptr});
 
     // Runtime / dual-mode matrix multiplications

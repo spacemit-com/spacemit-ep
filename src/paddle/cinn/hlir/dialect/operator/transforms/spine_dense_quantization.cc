@@ -40,8 +40,9 @@ bool IsOne(::pir::Value value, const ::pir::TensorDataContext & constants) {
 }
 
 bool QuantizedAlgorithm(::pir::Operation * op) {
-    if (!op || op->num_operands() != 9 || op->num_results() != 1 || op->name().rfind("pd_op.conv", 0) != 0 ||
-        !op->operand_source(0) || !::pir::ValueDtype(op->result(0)).isa<::pir::Int8Type>()) {
+    if (!op || op->num_operands() != 9 || op->num_results() != 1 ||
+        (op->name().rfind("pd_op.conv", 0) != 0 && !op->isa<MatmulMmt4dConstantOp>()) || !op->operand_source(0) ||
+        !::pir::ValueDtype(op->result(0)).isa<::pir::Int8Type>()) {
         return false;
     }
     const auto precision = op->attribute<::pir::StrAttribute>("precision");
@@ -134,6 +135,80 @@ std::optional<QuantizedDenseRecipe> ReadQuantizedConvRecipe(::pir::Operation *  
     if (recipe.channels <= 0 || weight_shape.size() != 4 || weight_shape[0] != recipe.channels || !recipe.bias ||
         !::pir::ValueDtype(recipe.bias).isa<::pir::Float32Type>() ||
         ::pir::ValueDims(recipe.bias) != std::vector<int64_t>{ recipe.channels } ||
+        !Scalar(recipe.feature_scale, ::pir::Float32Type::get(op->ir_context())) ||
+        !Scalar(recipe.feature_zero, ::pir::Int8Type::get(op->ir_context()))) {
+        return {};
+    }
+    return recipe;
+}
+
+std::optional<QuantizedDenseRecipe> ReadQuantizedMatmulRecipe(::pir::Operation *                 op,
+                                                              const ::pir::TensorDataContext & constants) {
+    const auto encoding = ReadDenseOutputEncoding(op, constants);
+    if (!encoding || !op->isa<MatmulMmt4dConstantOp>()) {
+        return {};
+    }
+    auto * pack = op->operand_source(1).defining_op();
+    if (!pack || !pack->isa<MatmulMmt4dPackWeightOp>() || pack->num_operands() != 1 || pack->num_results() != 1 ||
+        pack->result(0) != op->operand_source(1) || ::pir::IntAttr(pack, "nb") != ::pir::IntAttr(op, "nb") ||
+        ::pir::IntAttr(pack, "kb") != ::pir::IntAttr(op, "kb") || !constants.IsInitializer(pack->operand_source(0))) {
+        return {};
+    }
+    const auto mm           = op->dyn_cast<MatmulMmt4dConstantOp>();
+    const auto weight_shape = ::pir::ValueDims(pack->operand_source(0));
+    if (weight_shape.size() != 2) {
+        return {};
+    }
+    const int64_t channels = weight_shape[mm.transB() ? 0 : 1];
+    if (channels <= 0) {
+        return {};
+    }
+    QuantizedDenseRecipe recipe;
+    recipe.packed_weight  = op->operand_source(1);
+    recipe.logical_weight = pack->operand_source(0);
+    recipe.output_scale   = encoding->scale;
+    recipe.output_zero    = encoding->zero_point;
+    recipe.channels       = channels;
+    recipe.weight_format  = "nc_kc_nb_kb";
+    if (auto * hp = HpPreparation(op)) {
+        if (::pir::IntAttr(hp, "channels") != recipe.channels ||
+            hp->attribute<::pir::StrAttribute>("weight_format").AsString() != recipe.weight_format) {
+            return {};
+        }
+        recipe.bias          = hp->operand_source(1);
+        recipe.feature_scale = hp->operand_source(2);
+        recipe.weight_scale  = hp->operand_source(3);
+        recipe.feature_zero  = hp->operand_source(5);
+    } else {
+        auto * scale = op->operand_source(6).defining_op();
+        auto * sum   = op->operand_source(7) ? op->operand_source(7).defining_op() : nullptr;
+        if (!sum || !sum->isa<ColSumOp>() || sum->num_operands() != 2 ||
+            sum->operand_source(0) != recipe.packed_weight ||
+            sum->attribute<::pir::StrAttribute>("weight_format").AsString() != recipe.weight_format ||
+            ::pir::IntAttr(scale, "channels") != recipe.channels) {
+            return {};
+        }
+        recipe.feature_scale = scale->operand_source(0);
+        recipe.weight_scale  = scale->operand_source(1);
+        recipe.feature_zero  = sum->operand_source(1);
+        if (!op->operand_source(2)) {
+            recipe.bias = ::pir::Value{};
+        } else {
+            auto * bias = op->operand_source(2).defining_op();
+            if (bias && bias->isa<ColScaleOp>() && bias->num_operands() == 3 &&
+                bias->operand_source(2) == recipe.output_scale && IsOne(bias->operand_source(0), constants) &&
+                ::pir::IntAttr(bias, "channels") == recipe.channels) {
+                recipe.bias = bias->operand_source(1);
+            } else if (const auto literal = ReadAssignValueSplat(op->operand_source(2));
+                       literal && literal->to<double>() == 0.0) {
+                recipe.bias = op->operand_source(2);
+            } else {
+                return {};
+            }
+        }
+    }
+    if ((recipe.bias && (!::pir::ValueDtype(recipe.bias).isa<::pir::Float32Type>() ||
+                         ::pir::ValueDims(recipe.bias) != std::vector<int64_t>{ recipe.channels })) ||
         !Scalar(recipe.feature_scale, ::pir::Float32Type::get(op->ir_context())) ||
         !Scalar(recipe.feature_zero, ::pir::Int8Type::get(op->ir_context()))) {
         return {};

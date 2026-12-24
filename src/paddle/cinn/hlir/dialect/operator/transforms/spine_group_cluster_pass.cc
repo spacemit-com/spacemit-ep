@@ -1049,9 +1049,11 @@ void RunGroupCluster(::pir::Program *                      program,
                         // dialect prefix ("pd_op.conv2d_dw" -> "conv2d_dw").
                         std::optional<cinn::hlir::spe::FeatureSource> feature_source;
                         const std::string & op_name = cinn::hlir::framework::pir::CompatibleInfo::OpName(*plan.source_op);
-                        if (op_name == "conv2d_transpose_mmt4d" || op_name == "conv2d_im2col_mmt4d" || op_name == "conv2d_direct" || op_name == "conv2d_dw" ||
-                            op_name == "conv2d_gdw" || op_name == "pool2d_avg" || op_name == "pool2d_max" ||
-                            op_name == "permute_single_axis" || op_name == "matmul_mmt4d_constant" ||
+                        if (op_name == "conv2d_transpose_mmt4d" || op_name == "conv2d_im2col_mmt4d" ||
+                            op_name == "conv2d_im2col_mmt4d_with_binary" || op_name == "conv2d_direct" ||
+                            op_name == "conv2d_dw" || op_name == "conv2d_gdw" || op_name == "pool2d_avg" ||
+                            op_name == "pool2d_max" || op_name == "permute_single_axis" ||
+                            op_name == "matmul_mmt4d_constant" || op_name == "matmul_mmt4d_constant_with_binary" ||
                             op_name == "layer_norm") {
                             const auto  feature  = plan.source_op->operand_source(0);
                             Operation * producer = feature.defining_op();

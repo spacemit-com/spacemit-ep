@@ -349,7 +349,7 @@ std::unique_ptr<Dispatch> DenseDispatch(const Item &                            
     auto       create = CreateConvMmt4dDispatch;
     if (kind == "pd_op.matmul_mmt4d") {
         create = CreateMatmulMmt4dDispatch;
-    } else if (kind == "pd_op.matmul_mmt4d_constant") {
+    } else if (kind == "pd_op.matmul_mmt4d_constant" || kind == "pd_op.matmul_mmt4d_constant_with_binary") {
         create = CreateMatmulMmt4dConstantDispatch;
     } else if (kind == "pd_op.conv1d_direct") {
         create = CreateConv1dDirectDispatch;
@@ -371,7 +371,8 @@ const Item & DenseItem(const framework::SpineGraphExecutor & executor) {
         const auto & item = native.OperatorAt(i);
         const auto   kind = item.OpType();
         if ((kind.find("pd_op.conv") == 0 && kind.find("pack_weight") == std::string::npos) ||
-            kind == "pd_op.matmul_mmt4d" || kind == "pd_op.matmul_mmt4d_constant") {
+            kind == "pd_op.matmul_mmt4d" || kind == "pd_op.matmul_mmt4d_constant" ||
+            kind == "pd_op.matmul_mmt4d_constant_with_binary") {
             return item;
         }
     }

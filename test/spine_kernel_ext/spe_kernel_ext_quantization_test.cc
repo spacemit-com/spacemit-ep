@@ -14,6 +14,7 @@
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_cxx_helper.h"
+#include "spe_kernel_cxx_v2.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
 #include "spert_arch_info.h"
@@ -728,12 +729,21 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
             continue;
         }
 #endif
-        const size_t flags    = hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT :
-                                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
-        const auto   artifact = cinn::backends::SelectSpeMmt4dQuantizeNs(arch, i8, i8, i8, mb, nb, kb, flags);
+        const size_t flags =
+            hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        const auto artifact = cinn::backends::SelectSpeMmt4dAddQuantizeNs(arch, i8, i8, i8, mb, nb, kb, flags);
         EXPECT_EQ(artifact.scope, cinn::backends::SpeKernelScope::kSpeKernel);
-        const auto kernel = sk::get_spe_mmt4d_quantize_function(arch, typeid(int8_t), typeid(int8_t), typeid(int8_t),
-                                                                { mb, nb, kb }, false, flags);
+        using namespace mlir::speir;
+        const auto kernel =
+            mb == 8  ? sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                  ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                  PackedPtr<int8_t, Tile2D<1, 1>>>(arch, flags) :
+            mb == 16 ? sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                                  ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                  PackedPtr<int8_t, Tile2D<1, 1>>>(arch, flags) :
+                       sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                  ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                  PackedPtr<int8_t, Tile2D<1, 1>>>(arch, flags);
         ASSERT_TRUE(kernel);
         for (int64_t m : { 1, 8, 9, 12, 15, 16, 17, 31, 32, 33 }) {
             // Each eight-byte segment boundary must retain row/column order.
@@ -801,7 +811,7 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
                     ep.parameters.InplaceAddOrMul.out_zero_point   = -8;
                     const auto execute                             = [&] {
                         kernel(a.data(), 0, { kc * mb * kb, mb * kb }, b.data(), 0, { kc * nb * kb, nb * kb }, out, 0,
-                                                           { mb * pitch, pitch }, m, n, k, 0, 0, &ep);
+                                                           { mb * pitch, pitch }, out, 0, { mb * pitch, pitch }, m, n, k, 0, 0, &ep);
                     };
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { execute(); });
@@ -831,21 +841,27 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
 }
 
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-TEST(QuantizedKernelTest, OrdinaryImeInplaceAddRoundsTheCombinedScaleAtHalfway) {
+TEST(QuantizedKernelTest, OrdinaryImeAddV2RoundsTheCombinedScaleAtHalfway) {
     namespace sk = mlir::speir::spekernel;
+    using namespace mlir::speir;
     cinn::backends::InitSpeKernelContext();
     const auto       backend = spert::backend_info(spert::default_backend());
     SpineArchInfoDef info{};
     SpineCoreInfo::GetSpineCoreArchInfo(info, SpineCoreArchID(backend.core_arch_id));
     const int  mb = backend.vlen == 32 ? 8 : 16, nb = 2 * mb, kb = mb;
     const int  i8    = cinn::backends::SpeKernelDTypeId("int8_t");
-    const auto flags = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
-    if (cinn::backends::SelectSpeMmt4dQuantizeNs(info.value, i8, i8, i8, mb, nb, kb, flags).arch ==
+    const auto flags = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+    if (cinn::backends::SelectSpeMmt4dAddQuantizeNs(info.value, i8, i8, i8, mb, nb, kb, flags).arch ==
         cinn::backends::SpeKernelArch::kScalar) {
-        GTEST_SKIP() << "Requires a native IME ordinary inplace Add";
+        GTEST_SKIP() << "Requires a native IME ordinary mmt4d_add_quantize_v2";
     }
-    const auto kernel = sk::get_spe_mmt4d_quantize_function(info.value, typeid(int8_t), typeid(int8_t), typeid(int8_t),
-                                                            { mb, nb, kb }, false, flags);
+    const auto kernel =
+        mb == 8 ? sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                             ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                             PackedPtr<int8_t, Tile2D<1, 1>>>(info.value, flags) :
+                  sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                             ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                             PackedPtr<int8_t, Tile2D<1, 1>>>(info.value, flags);
     ASSERT_TRUE(kernel);
     std::vector<int8_t>              lhs(mb * kb), rhs(nb * kb);
     std::vector<float>               scale(nb, .01f);
@@ -864,8 +880,8 @@ TEST(QuantizedKernelTest, OrdinaryImeInplaceAddRoundsTheCombinedScaleAtHalfway) 
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
-        kernel(lhs.data(), 0, { mb * kb, mb * kb }, rhs.data(), 0, { nb * kb, nb * kb }, &residual, 0, { mb, 1 }, 1, 1,
-               1, 0, 0, &ep);
+        kernel(lhs.data(), 0, { mb * kb, mb * kb }, rhs.data(), 0, { nb * kb, nb * kb }, &residual, 0, { mb, 1 },
+               &residual, 0, { mb, 1 }, 1, 1, 1, 0, 0, &ep);
     });
     ASSERT_EQ(future.sync(), spert::Status::Ok);
     // The two FP32 FMAs yield exactly 1.5. Scaling after the real-domain sum yields one ULP below.

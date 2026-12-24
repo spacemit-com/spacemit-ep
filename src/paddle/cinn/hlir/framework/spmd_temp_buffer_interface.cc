@@ -97,11 +97,12 @@ bool IsConstantProducer(const ::pir::Value & operand) {
 }
 
 // The specialized conv families share the operand contract
-// [feature, weight, bias, min, max, pad, scale, col_sum, out_zp].
-// Epilogue scalars are loaded into fields directly. Unlike channel vectors,
-// they never allocate a TCM prepare buffer or contribute to its capacity.
+// [feature, weight, bias, min, max, pad, scale, col_sum, out_zp] followed on
+// *_with_binary by [residual, res_scale, res_zp, out_scale, out_zp].
+// Epilogue scalars and runtime residual operands never allocate a TCM prepare
+// buffer or contribute to level-A constant capacity.
 bool IsConvEpilogueScalar(std::size_t index) {
-    return index == 3 || index == 4 || index == 8;
+    return index == 3 || index == 4 || index == 8 || index >= 9;
 }
 
 // Level-A prepare candidates shared by the conv-family interfaces: every
@@ -134,6 +135,8 @@ std::vector<SpmdPrepareCandidate> ConvPrepareCandidates(const std::string &     
     int64_t bias_nb = 0;
     if (const auto conv = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>()) {
         bias_nb = conv.nb();
+    } else if (const auto conv_bin = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>()) {
+        bias_nb = conv_bin.nb();
     } else if (const auto expand = op.dyn_cast<::paddle::dialect::Conv2dExpandIm2colMmt4dOp>()) {
         bias_nb = expand.nb();
     } else if (const auto direct = op.dyn_cast<::paddle::dialect::Conv2dDirectOp>()) {
@@ -301,19 +304,24 @@ class ConvMmt4dTempBufferInterface : public SpmdTempBufferInterface {
     SpmdTempBufferBudget GetBudget(const std::vector<int64_t> & output_tile_sizes,
                                    const ::pir::Operation &     op) const override {
         SpmdTempBufferBudget budget;
-        const auto           conv = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>();
-        PADDLE_ENFORCE_NOT_NULL(conv,
-                                ::common::errors::InvalidArgument("im2col-mmt4d budget needs a Conv2dIm2colMmt4dOp"));
+        const auto           conv     = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>();
+        const auto           conv_bin = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>();
+        PADDLE_ENFORCE_EQ(
+            static_cast<bool>(conv) || static_cast<bool>(conv_bin), true,
+            ::common::errors::InvalidArgument("im2col-mmt4d budget needs a Conv2dIm2colMmt4dOp or WithBinary"));
 
-        const int64_t mb = conv.mb();
-        const int64_t kb = conv.kb();
-        const auto    kernel = conv.kernel_size();
+        const int64_t mb         = conv ? conv.mb() : conv_bin.mb();
+        const int64_t nb         = conv ? conv.nb() : conv_bin.nb();
+        const int64_t kb         = conv ? conv.kb() : conv_bin.kb();
+        const bool    perm_inner = conv ? conv.perm_inner() : conv_bin.perm_inner();
+        const auto    kernel     = conv ? conv.kernel_size() : conv_bin.kernel_size();
+        const auto    format     = conv ? conv.data_format() : conv_bin.data_format();
         PADDLE_ENFORCE_EQ(kernel.size(), 2U,
                           ::common::errors::InvalidArgument("conv2d_im2col_mmt4d needs a 2D kernel"));
 
         const int64_t kh = kernel[0];
         const int64_t kw = kernel[1];
-        const int64_t c_axis = cinn::hlir::spe::LayoutAxes::From(conv.data_format()).c;
+        const int64_t c_axis = cinn::hlir::spe::LayoutAxes::From(format).c;
 
         const auto    in_shape = GetValueShape(op.operand_source(0));
         PADDLE_ENFORCE_GT(in_shape.size(), static_cast<size_t>(c_axis),
@@ -336,10 +344,10 @@ class ConvMmt4dTempBufferInterface : public SpmdTempBufferInterface {
         // nothing. Omitting the weight_tcm term let the cluster planner fuse
         // 1x1 convs past the shared-buffer limit and fail at dispatch with an
         // over-budget scratch.
-        const bool is_1x1_s1 = cinn::hlir::spe::IsUnitPointwiseConv2dIm2colMmt4d(conv);
+        const bool is_1x1_s1 = cinn::hlir::spe::IsUnitPointwiseConv2dIm2colMmt4d(op);
         int64_t temp_buffer = (is_1x1_s1 ? kc * mb * kb : (mb * K + kc * mb * kb)) * elem_bytes;
-        if (!conv.perm_inner()) {
-            temp_buffer += kc * conv.nb() * kb * elem_bytes;
+        if (!perm_inner) {
+            temp_buffer += kc * nb * kb * elem_bytes;
         }
         budget.temp_buffer_size = temp_buffer;
 
@@ -352,7 +360,7 @@ class ConvMmt4dTempBufferInterface : public SpmdTempBufferInterface {
         // physical layout never allocates — a large-K conv (e.g. 512-channel
         // 3x3, one ocb block alone ≈ 576KB) then exceeds the 384KB budget on
         // every strategy and the single-op group dies as "does not fit".
-        if (conv.perm_inner()) {
+        if (perm_inner) {
             budget.constant_buffer_size = 0;
             return budget;
         }
@@ -607,7 +615,7 @@ struct SpmdTempBufferInterfaceRegistrar {
                "resize2d", "depth_to_space",
                // matmul: level B lives in its declarer (both forms declare their
                // packed operands as schedule footprints, not as a temp budget)
-               "matmul_mmt4d_constant", "matmul_mmt4d", "matmul",
+               "matmul_mmt4d_constant", "matmul_mmt4d_constant_with_binary", "matmul_mmt4d", "matmul",
                // data movement / atomic boundaries: full-tensor, no staging
                "permute_single_axis", "reshape", "flatten", "squeeze", "unsqueeze", "split", "concat", "slice",
                // Gather / GatherElements copy output stripes directly from their boundary source, no staging
@@ -621,6 +629,8 @@ struct SpmdTempBufferInterfaceRegistrar {
         RegisterSpmdTempBufferInterface("conv2d_direct", std::make_unique<ConvDirectTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_transpose_mmt4d", std::make_unique<ConvTransposeTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_im2col_mmt4d", std::make_unique<ConvMmt4dTempBufferInterface>());
+        RegisterSpmdTempBufferInterface("conv2d_im2col_mmt4d_with_binary",
+                                        std::make_unique<ConvMmt4dTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_expand_im2col_mmt4d",
                                         std::make_unique<ConvExpandIm2colMmt4dTempBufferInterface>());
         RegisterSpmdTempBufferInterface("se_module", std::make_unique<SEModuleTempBufferInterface>());

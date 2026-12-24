@@ -18,6 +18,7 @@
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/operation.h"
 #include "paddle/pir/include/core/value.h"
+#include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 
 namespace spacemit::framework { class SpineNode; }
 
@@ -46,6 +47,21 @@ inline void CopySourceProvenance(::pir::Value from, ::pir::Value to) {
     }
 }
 
+inline void CopySymbolicShape(::pir::Value from, ::pir::Value to) {
+    if (!from || !to || from == to) {
+        return;
+    }
+    auto * op      = from.defining_op() ? from.defining_op() : to.defining_op();
+    auto * program = op ? op->GetParentProgram() : nullptr;
+    if (program == nullptr) {
+        return;
+    }
+    auto & shape_analysis = ::pir::ShapeAnalysisManager::Instance().Get(program);
+    if (shape_analysis.TryGetShapeOrDataForValue(from) != nullptr) {
+        shape_analysis.ShareShapeOrData(from, to);
+    }
+}
+
 /// Replace all uses of `from` with `to` and re-point any graph output that
 /// referenced `from`. `outputs` is the optimizer's graph-output list (may be
 /// nullptr when the pass runs without one); `Value::ReplaceAllUsesWith` only
@@ -56,6 +72,7 @@ inline void ReplaceValueAndOutputs(::pir::Value            from,
                                    ::pir::Value            to,
                                    std::vector<::pir::Value> * outputs) {
     CopySourceProvenance(from, to);
+    CopySymbolicShape(from, to);
     from.ReplaceAllUsesWith(to);
     if (outputs != nullptr) {
         for (auto & v : *outputs) {

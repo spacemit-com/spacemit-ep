@@ -313,6 +313,47 @@ ir::Expr MakeSpeArrayPointer(std::vector<ir::Expr> elements, std::string element
                           { { "spe.array_element_type", std::move(element_type) }, { "spe.array_decay", true } });
 }
 
+ir::Expr MakeSpePackedView(ir::Expr ptr, ir::Expr byte_offset, std::string view_type) {
+    PADDLE_ENFORCE_EQ(ptr.defined(), true,
+                      ::common::errors::InvalidArgument("SPE packed view pointer is undefined"));
+    PADDLE_ENFORCE_EQ(byte_offset.defined(), true,
+                      ::common::errors::InvalidArgument("SPE packed view byte offset is undefined"));
+    PADDLE_ENFORCE_EQ(!view_type.empty(), true,
+                      ::common::errors::InvalidArgument("SPE packed view type must not be empty"));
+    return ir::Call::Make(common::Void(), "spe_packed_view", { std::move(ptr), std::move(byte_offset) }, {},
+                          ir::CallType::CINN, ir::FunctionRef(), 0, { { "spe.view_type", std::move(view_type) } });
+}
+
+std::string SpePackInViewType(int64_t elem_bytes) {
+    return "mlir::speir::ConstPackedPtr<std::array<std::byte, " + std::to_string(elem_bytes) +
+           ">, mlir::speir::Tile2D<1, 1>>";
+}
+
+std::string SpePackOutViewType(int64_t elem_bytes, int64_t mb, int64_t kb, bool perm_inner, bool perm_outer) {
+    return "mlir::speir::PackedPtr<std::array<std::byte, " + std::to_string(elem_bytes) + ">, mlir::speir::" +
+           std::string(perm_inner ? "Tile2D_T" : "Tile2D") + "<" + std::to_string(mb) + ", " + std::to_string(kb) +
+           ">, mlir::speir::" + std::string(perm_outer ? "ColMajor" : "RowMajor") + ">";
+}
+
+std::string SpeMmt4dLhsViewType(const std::string & dtype, int64_t mb, int64_t kb) {
+    return "mlir::speir::ConstPackedPtr<" + dtype + ", mlir::speir::Tile2D<" + std::to_string(mb) + ", " +
+           std::to_string(kb) + ">>";
+}
+
+std::string SpeMmt4dRhsViewType(const std::string & dtype, int64_t nb, int64_t kb, bool perm_inner) {
+    return "mlir::speir::ConstPackedPtr<" + dtype + ", mlir::speir::" +
+           std::string(perm_inner ? "Tile2D_T" : "Tile2D") + "<" + std::to_string(nb) + ", " + std::to_string(kb) +
+           ">>";
+}
+
+std::string SpeMmt4dOutViewType(const std::string & dtype) {
+    return "mlir::speir::PackedPtr<" + dtype + ", mlir::speir::Tile2D<1, 1>>";
+}
+
+std::string SpeMmt4dResidualViewType(const std::string & dtype) {
+    return "mlir::speir::ConstPackedPtr<" + dtype + ", mlir::speir::Tile2D<1, 1>>";
+}
+
 ir::Expr MakeSpePadZero() {
     return ir::Call::Make(common::Void(), "spe_pad_zero", {}, {}, ir::CallType::CINN);
 }
@@ -849,6 +890,31 @@ bool AcceptsYoloDecodeSectionStorage(const ::pir::Operation &     /*op*/,
     return HasContiguousSuffix(shape, strides_elements, 1);
 }
 
+bool AcceptsConvWithBinarySectionStorage(const ::pir::Operation &     /*op*/,
+                                         uint32_t                     slot,
+                                         bool                         /*output*/,
+                                         const std::vector<int64_t> & shape,
+                                         const std::vector<int64_t> & strides_elements) {
+    if (slot != ::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp::kResidual) {
+        return true;
+    }
+    return shape.size() == 4 && strides_elements.size() == 4 && strides_elements[3] == 1 &&
+           (shape[1] <= 1 || strides_elements[1] == shape[2] * strides_elements[2]) &&
+           HasNonOverlappingPositiveStrides(shape, strides_elements);
+}
+
+bool AcceptsMatmulWithBinarySectionStorage(const ::pir::Operation &     /*op*/,
+                                           uint32_t                     slot,
+                                           bool                         /*output*/,
+                                           const std::vector<int64_t> & shape,
+                                           const std::vector<int64_t> & strides_elements) {
+    if (slot != ::paddle::dialect::MatmulMmt4dConstantWithBinaryOp::kResidual) {
+        return true;
+    }
+    return shape.size() >= 2 && strides_elements.size() == shape.size() && strides_elements.back() == 1 &&
+           HasNonOverlappingPositiveStrides(shape, strides_elements);
+}
+
 std::unordered_map<std::string_view, SectionStorageEntry> BuildSectionStorageRegistry() {
     std::unordered_map<std::string_view, SectionStorageEntry> registry;
     registry.reserve(16);
@@ -866,6 +932,8 @@ std::unordered_map<std::string_view, SectionStorageEntry> BuildSectionStorageReg
     add("pd_op.rotary_embedding", &AcceptsRotaryEmbeddingSectionStorage);
     add("pd_op.permute_expand_single_axis", &AcceptsPermuteExpandSectionStorage);
     add(::paddle::dialect::PermuteSingleAxisOp::name(), &AcceptsPermuteSingleAxisSectionStorage);
+    add(::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp::name(), &AcceptsConvWithBinarySectionStorage);
+    add(::paddle::dialect::MatmulMmt4dConstantWithBinaryOp::name(), &AcceptsMatmulWithBinarySectionStorage);
     add("pd_op.mean", &AcceptsReductionSectionStorage);
     add("pd_op.sum", &AcceptsReductionSectionStorage);
     add("pd_op.softmax", &AcceptsSoftmaxSectionStorage);
@@ -913,6 +981,7 @@ LowerDispatchMap BuildSingleOutputLowerRegistry() {
     add_typed(::paddle::dialect::Conv2dTransposeMmt4dOp(nullptr), &LowerConv2dTransposeMmt4d);
     add_typed(::paddle::dialect::Conv2dTransposeMmt4dPackWeightOp(nullptr), &LowerConv2dTransposePackWeight);
     add_typed(::paddle::dialect::Conv2dIm2colMmt4dOp(nullptr), &LowerConv2dIm2colMmt4d);
+    add_typed(::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp(nullptr), &LowerConv2dIm2colMmt4d);
     add_typed(::paddle::dialect::Conv2dExpandIm2colMmt4dOp(nullptr), &LowerConv2dExpandIm2colMmt4d);
     add_typed(::paddle::dialect::Conv2dDirectOp(nullptr), &LowerConv2dDirect);
     add_typed(::paddle::dialect::Conv2dDwOp(nullptr), &LowerDwConv);
@@ -964,6 +1033,7 @@ LowerDispatchMap BuildSingleOutputLowerRegistry() {
 
     // Matrix and fused SE ops
     add_typed(::paddle::dialect::MatmulMmt4dConstantOp(nullptr), &LowerMatmulMmt4dConstant);
+    add_typed(::paddle::dialect::MatmulMmt4dConstantWithBinaryOp(nullptr), &LowerMatmulMmt4dConstant);
     add_named("pd_op.matmul_mmt4d", &LowerMatmulMmt4d);
     add_typed(::paddle::dialect::SEModuleOp(nullptr), &LowerSEModule);
 

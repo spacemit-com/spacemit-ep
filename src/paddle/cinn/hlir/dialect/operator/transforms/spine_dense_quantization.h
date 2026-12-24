@@ -28,6 +28,9 @@ struct QuantizedDenseRecipe {
 std::optional<QuantizedDenseRecipe> ReadQuantizedConvRecipe(::pir::Operation *                 op,
                                                             const ::pir::TensorDataContext & constants);
 
+std::optional<QuantizedDenseRecipe> ReadQuantizedMatmulRecipe(::pir::Operation *                 op,
+                                                              const ::pir::TensorDataContext & constants);
+
 struct PreparedDenseParameters {
     ::pir::Value bias, scale, correction, output_zero;
 };

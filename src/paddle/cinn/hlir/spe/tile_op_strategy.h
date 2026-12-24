@@ -286,6 +286,16 @@ ir::Expr MakeSpeArray(std::vector<ir::Expr> elements, std::string element_type =
 /// an array OF pointers.
 ir::Expr MakeSpeArrayPointer(std::vector<ir::Expr> elements, std::string element_type = "int64_t");
 
+/// Build a v2 packed memref view (`memref_view<view_type>(ptr, byte_offset)`).
+ir::Expr MakeSpePackedView(ir::Expr ptr, ir::Expr byte_offset, std::string view_type);
+
+std::string SpePackInViewType(int64_t elem_bytes);
+std::string SpePackOutViewType(int64_t elem_bytes, int64_t mb, int64_t kb, bool perm_inner, bool perm_outer);
+std::string SpeMmt4dLhsViewType(const std::string & dtype, int64_t mb, int64_t kb);
+std::string SpeMmt4dRhsViewType(const std::string & dtype, int64_t nb, int64_t kb, bool perm_inner);
+std::string SpeMmt4dOutViewType(const std::string & dtype);
+std::string SpeMmt4dResidualViewType(const std::string & dtype);
+
 // --- v2 window row table (design: pool2d-dwconv-row-table-abi §7) -------------
 
 /// A window op's effective receptive-field geometry. `kh*kw` is the TAP count

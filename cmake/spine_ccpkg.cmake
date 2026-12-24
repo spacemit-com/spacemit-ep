@@ -4,6 +4,7 @@ set(_spine_ccpkg_headers
     ${SPINE_TENSOR_TYPES_HEADERS}
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
+    ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_decl.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h)
 file(MAKE_DIRECTORY "${SPINE_CCPKG_BUILD_DIR}/include")

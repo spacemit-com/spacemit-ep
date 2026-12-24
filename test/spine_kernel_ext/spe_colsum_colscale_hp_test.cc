@@ -9,6 +9,7 @@
 
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx.h"
+#include "spe_kernel_cxx_v2.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
 
@@ -16,13 +17,12 @@ namespace {
 namespace scalar = mlir::speir::spekernel_ext::scalar;
 
 TEST(SpeColsumColscaleHpTest, ScalarDenseConsumersPreserveFractionalHalfBias) {
+    using namespace mlir::speir;
     using namespace mlir::speir::spekernel;
-    const std::array kernels{
-        &mlir::speir::spekernel::scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m32n32k16, false,
-                                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>,
-        &mlir::speir::spekernel::scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m32n32k16, false,
-                                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>
-    };
+    using Lhs = ConstPackedPtr<int8_t, Tile2D<32, 16>>;
+    using Rhs = ConstPackedPtr<int8_t, Tile2D<32, 16>>;
+    using Out = PackedPtr<int8_t, Tile2D<1, 1>>;
+    using Res = ConstPackedPtr<int8_t, Tile2D<1, 1>>;
     // Zero dot products isolate the prepared fractional bias from packing and
     // accumulation. Integer promotion of the host half class would erase it.
     std::array<int8_t, 32 * 16> lhs{}, rhs{};
@@ -40,15 +40,25 @@ TEST(SpeColsumColscaleHpTest, ScalarDenseConsumersPreserveFractionalHalfBias) {
     params.parameters.MinMaxClip.f_max_value           = 127.f;
     params.parameters.InplaceAddOrMul.rhs_scale        = 1.f;
     params.parameters.InplaceAddOrMul.out_scale        = 1.f;
-    for (size_t inplace = 0; inplace < kernels.size(); ++inplace) {
+    for (bool with_add : { false, true }) {
         for (bool has_bias : { false, true }) {
-            SCOPED_TRACE(::testing::Message() << "inplace=" << inplace << " bias=" << has_bias);
+            SCOPED_TRACE(::testing::Message() << "with_add=" << with_add << " bias=" << has_bias);
+            std::array<int8_t, 64> residual{ 2, -2 };
             std::array<int8_t, 64> output{ 2, -2 };
             params.parameters.AddBias.bias          = has_bias ? reinterpret_cast<float *>(bias.data()) : nullptr;
             params.parameters.AddBias.bias_stride_0 = has_bias ? 32 * sizeof(_spe_fp16_) : 0;
-            kernels[inplace](lhs.data(), 0, { 512, 512 }, rhs.data(), 0, { 512, 512 }, output.data(), 0, { 64, 2 }, 1,
-                             2, 16, 0, 0, &params);
-            const int expected = (inplace ? 2 : 0) + (has_bias ? 1 : 0);
+            if (!with_add) {
+                mlir::speir::spekernel::scalar::spe_mmt4d_quantize_v2<Lhs, Rhs, Out,
+                                                                      EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                    Lhs(lhs.data()), { 512, 512 }, Rhs(rhs.data()), { 512, 512 }, Out(output.data()), { 64, 2 }, 1, 2,
+                    16, 0, 0, &params);
+            } else {
+                mlir::speir::spekernel::scalar::spe_mmt4d_add_quantize_v2<Lhs, Rhs, Out,
+                                                                          EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                    Lhs(lhs.data()), { 512, 512 }, Rhs(rhs.data()), { 512, 512 }, Res(residual.data()), { 64, 2 },
+                    Out(output.data()), { 64, 2 }, 1, 2, 16, 0, 0, &params);
+            }
+            const int expected = (with_add ? 2 : 0) + (has_bias ? 1 : 0);
             EXPECT_EQ(output[0], expected);
             EXPECT_EQ(output[1], -expected);
         }

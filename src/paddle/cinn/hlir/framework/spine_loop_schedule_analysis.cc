@@ -183,9 +183,12 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
         }
         return result;
     }
-    if (const auto conv = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>()) {
+    if (op.isa<::paddle::dialect::Conv2dIm2colMmt4dOp>() || op.isa<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>()) {
         const auto in_shape = ValueShape(op.operand_source(0));
-        const auto ax       = spe::LayoutAxes::From(conv.data_format());
+        const auto format   = op.isa<::paddle::dialect::Conv2dIm2colMmt4dOp>()
+                                  ? op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>().data_format()
+                                  : op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>().data_format();
+        const auto ax       = spe::LayoutAxes::From(format);
         const int  c_axis   = ax.c;
         if (in_shape.size() <= static_cast<std::size_t>(c_axis)) {
             return std::nullopt;
@@ -208,13 +211,13 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
         const bool    feature_in_tcm = feature_source == spe::FeatureSource::kTcmScratch;
         const int64_t group_ic       = in_shape[c_axis] / ReadOperationConvGroup(op);
         auto          decl           = spe::DeclareConv2dIm2colMmt4dSchedule(
-            conv, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
+            op, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
             /*weight_prepared=*/false, feature_in_tcm, /*a_materialized_replay=*/false, output_halo_before,
             output_halo_after);
         bool prepared = false;
         if (decl.stage_rhs && decl.weight_full_fits) {
             decl = spe::DeclareConv2dIm2colMmt4dSchedule(
-                conv, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
+                op, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity, staged,
                 /*weight_prepared=*/true, feature_in_tcm, /*a_materialized_replay=*/false, output_halo_before,
                 output_halo_after);
             prepared = true;
@@ -236,7 +239,7 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
                (static_cast<std::size_t>(ax.w) < in_shape.size() && nominal_extent[ax.w] == in_shape[ax.w]))));
         if (can_materialize) {
             result.alternatives.push_back(spe::DeclareConv2dIm2colMmt4dSchedule(
-                                              conv, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity,
+                                              op, group_ic, extent, nominal_extent, elem_bytes, prepare_capacity,
                                               staged, prepared, feature_in_tcm, /*a_materialized_replay=*/true,
                                               output_halo_before, output_halo_after)
                                               .problem);
@@ -446,21 +449,30 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
         if (op.operand_source(2)) result.scheduled_read_operands.push_back(2);
         return result;
     }
-    if (const auto mm = op.dyn_cast<::paddle::dialect::MatmulMmt4dConstantOp>()) {
+    if (op.isa<::paddle::dialect::MatmulMmt4dConstantOp>() ||
+        op.isa<::paddle::dialect::MatmulMmt4dConstantWithBinaryOp>()) {
         const auto lhs_shape = ValueShape(op.operand_source(0));  // [M, K]
         const auto rhs_shape = ValueShape(op.operand_source(1));  // [nc, kc, nb, kb]
-        const auto       out_shape = ValueShape(op.result(0));
+        const auto out_shape = ValueShape(op.result(0));
         const int64_t K      = lhs_shape.size() > 1 ? lhs_shape.back() : 0;
         const int64_t kc     = rhs_shape.size() > 1 ? rhs_shape[1] : 0;
-        const int64_t    full_n    = out_shape.size() > 1 ? out_shape.back() : 0;
+        const int64_t full_n = out_shape.size() > 1 ? out_shape.back() : 0;
+        const bool    perm_inner =
+            op.isa<::paddle::dialect::MatmulMmt4dConstantOp>()
+                ? op.dyn_cast<::paddle::dialect::MatmulMmt4dConstantOp>().perm_inner()
+                : op.dyn_cast<::paddle::dialect::MatmulMmt4dConstantWithBinaryOp>().perm_inner();
+        const std::string precision =
+            op.isa<::paddle::dialect::MatmulMmt4dConstantOp>()
+                ? op.dyn_cast<::paddle::dialect::MatmulMmt4dConstantOp>().precision()
+                : op.dyn_cast<::paddle::dialect::MatmulMmt4dConstantWithBinaryOp>().precision();
         DeclaredSchedule result{ spe::DeclareMatmulMmt4dConstantSchedule(
-                                     mm, K, kc, full_n, extent, elem_bytes, prepare_capacity, false,
+                                     op, K, kc, full_n, extent, elem_bytes, prepare_capacity, false,
                                      feature_source == spe::FeatureSource::kTcmScratch, target_arch)
                                      .problem,
                                  {} };
-        if (!mm.perm_inner()) {
+        if (!perm_inner) {
             result.alternatives.push_back(
-                spe::DeclareMatmulMmt4dConstantSchedule(mm, K, kc, full_n, extent, elem_bytes, prepare_capacity, true,
+                spe::DeclareMatmulMmt4dConstantSchedule(op, K, kc, full_n, extent, elem_bytes, prepare_capacity, true,
                                                         feature_source == spe::FeatureSource::kTcmScratch, target_arch)
                     .problem);
         }
@@ -468,7 +480,7 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
         if (op.operand_source(2)) {
             result.scheduled_read_operands.push_back(2);
         }
-        if (mm.precision() == "int8") {
+        if (precision == "int8") {
             result.scheduled_read_operands.push_back(6);
             result.scheduled_read_operands.push_back(7);
         }
@@ -596,9 +608,12 @@ SpinePreparePlan DerivePreparePlan(const ::pir::Operation & op, const OperationT
     if (elem_bytes <= 0) {
         return prepare;
     }
-    if (const auto conv = op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>()) {
+    if (op.isa<::paddle::dialect::Conv2dIm2colMmt4dOp>() || op.isa<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>()) {
         const auto in_shape = ValueShape(op.operand_source(0));
-        const int  c_axis   = spe::LayoutAxes::From(conv.data_format()).c;
+        const auto format   = op.isa<::paddle::dialect::Conv2dIm2colMmt4dOp>()
+                                  ? op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>().data_format()
+                                  : op.dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>().data_format();
+        const int  c_axis   = spe::LayoutAxes::From(format).c;
         if (in_shape.size() <= static_cast<std::size_t>(c_axis)) {
             return prepare;
         }
@@ -607,7 +622,7 @@ SpinePreparePlan DerivePreparePlan(const ::pir::Operation & op, const OperationT
             staged += candidate.resident_bytes;
         }
         const auto decl = spe::DeclareConv2dIm2colMmt4dSchedule(
-            conv, in_shape[c_axis] / ReadOperationConvGroup(op), extent, nominal_extent, elem_bytes, tcm_capacity,
+            op, in_shape[c_axis] / ReadOperationConvGroup(op), extent, nominal_extent, elem_bytes, tcm_capacity,
             staged);
         prepare.prepared = decl.stage_rhs && decl.weight_full_fits;
         return prepare;

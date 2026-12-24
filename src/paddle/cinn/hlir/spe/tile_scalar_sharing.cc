@@ -58,7 +58,7 @@ const std::string * EpilogueRoot(const ir::Call & call) {
     if (!name || name->empty() || call.call_type != ir::CallType::CINN || !call.write_args.empty()) return nullptr;
     if (call.name == "make_epilogue") {
         const auto * dtype = StringAttr(call, "spe.dtype");
-        return call.read_args.empty() && dtype && *dtype == "float" ? name : nullptr;
+        return call.read_args.empty() && dtype && (*dtype == "float" || *dtype == "_spe_fp16_") ? name : nullptr;
     }
     if (call.name != "epilogue_update" || call.read_args.size() != 2 ||
         !StringAttr(call, "spe.epilogue_field")) return nullptr;
@@ -237,6 +237,10 @@ class StatementSharing {
                 if (call->read_args.size() != 2 || !child(call->read_args[0], true) ||
                     !child(call->read_args[1], false) || nodes_[node.children[0]].emitted_bits != 1 ||
                     nodes_[node.children[1]].scalar) return std::nullopt;
+            } else if (call->name == "spe_packed_view") {
+                if (call->read_args.size() != 2 || !StringAttr(*call, "spe.view_type") ||
+                    !child(call->read_args[0], true) || !child(call->read_args[1], true) ||
+                    nodes_[node.children[0]].scalar || !nodes_[node.children[1]].scalar) return std::nullopt;
             } else if (call->name == "spe_array") {
                 const auto * dtype = StringAttr(*call, "spe.array_element_type");
                 static const std::set<std::string> types{ "int64_t", "int32_t", "int8_t", "uint8_t", "float",

@@ -9,7 +9,7 @@ namespace cinn::hlir::framework {
 struct TargetSpecializationOptions {
     std::string dump_ir_prefix;
     bool disable_float16_epilogue{false};
-    bool enable_conv_add_fusion{false};
+    bool enable_conv_add_fusion{true};
     dialect::ir::OpSpecializationPolicy algorithms;
 };
 

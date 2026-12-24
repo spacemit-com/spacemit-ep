@@ -333,14 +333,10 @@ TEST(Mmt4dPackV2Test, DirectQuantizedMatrixHonorsReversedRhsTilesAndOutputRows) 
     EXPECT_EQ(out, (std::array<int32_t, 6>{ -99, 21, -99, -99, 32, -99 }));
 }
 
-template <typename T, typename Expected>
-void CheckMatrix(const sk::spe_mmt4d_function_def & legacy,
-                 const sk::spe_mmt4d_function_def & typed,
-                 std::array<int, 3>                 block,
-                 bool                               transb,
+template <typename T, int64_t mb, int64_t nb, int64_t kb, bool transb, typename Expected>
+void CheckMatrix(const sk::spe_mmt4d_function_def & typed,
                  sk::spe_epilogue_params_t<float> & ep,
                  Expected                           expected_value) {
-    const auto [mb, nb, kb] = block;
     const int64_t     m = 2 * mb + 3, n = 2 * nb + 5, k = 2 * kb - 3;
     constexpr int64_t bytes = sizeof(T), lhs_offset = 8, rhs_offset = 12, out_offset = 4;
     const int64_t     lhs_pitch = 2 * mb * kb + 16, rhs_pitch = 2 * nb * kb;
@@ -352,9 +348,10 @@ void CheckMatrix(const sk::spe_mmt4d_function_def & legacy,
         rhs[j] = T(float((j * 3 + j / k) % 7 - 3));
     }
 
-    // Feed both compute entries the exact panels a V1 pack producer writes.
-    auto pack_lhs = sk::get_spe_pack_function(0, bytes, bytes, mb, kb, false, false);
-    auto pack_rhs = sk::get_spe_pack_function(0, bytes, bytes, nb, kb, transb, false);
+    auto pack_lhs = sk::get_spe_pack_function_v2<ConstPackedPtr<T, Tile2D<1, 1>>, PackedPtr<T, Tile2D<mb, kb>>>(0);
+    auto pack_rhs =
+        sk::get_spe_pack_function_v2<ConstPackedPtr<T, Tile2D<1, 1>>,
+                                     PackedPtr<T, std::conditional_t<transb, Tile2D_T<nb, kb>, Tile2D<nb, kb>>>>(0);
     ASSERT_TRUE(pack_lhs);
     ASSERT_TRUE(pack_rhs);
     std::vector<T>               packed_lhs(lhs_offset + 3 * lhs_pitch), packed_rhs(rhs_offset + 3 * rhs_pitch);
@@ -378,13 +375,11 @@ void CheckMatrix(const sk::spe_mmt4d_function_def & legacy,
             expected[out_offset + r / mb * out_pitch + r % mb * row_pitch + c] = T(expected_value(dot, mb + r, nb + c));
         }
     }
-    for (const auto & compute : { legacy, typed }) {
-        ASSERT_TRUE(compute);
-        std::vector<T> actual(expected.size(), guard);
-        compute(packed_lhs.data(), lhs_offset * bytes, a_strides, packed_rhs.data(), rhs_offset * bytes, b_strides,
-                actual.data(), out_offset * bytes, { out_pitch * bytes, row_pitch * bytes }, m, n, k, mb, nb, &ep);
-        EXPECT_EQ(expected, actual);
-    }
+    ASSERT_TRUE(typed);
+    std::vector<T> actual(expected.size(), guard);
+    typed(packed_lhs.data(), lhs_offset * bytes, a_strides, packed_rhs.data(), rhs_offset * bytes, b_strides,
+          actual.data(), out_offset * bytes, { out_pitch * bytes, row_pitch * bytes }, m, n, k, mb, nb, &ep);
+    EXPECT_EQ(expected, actual);
 }
 
 TEST(Mmt4dPackV2Test, FloatingMatmulConsumesBothPackedRhsLayouts) {
@@ -406,24 +401,24 @@ TEST(Mmt4dPackV2Test, FloatingMatmulConsumesBothPackedRhsLayouts) {
             sk::get_spe_mmt4d_function_v2<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
                                           ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
                                           PackedPtr<_spe_fp16_, Tile2D<1, 1>>>(arch.value, flags);
-        const auto & half                   = typeid(_spe_fp16_);
         ep.parameters.AddBias.bias_stride_0 = 32 * sizeof(float);
-        CheckMatrix<_spe_fp16_>(sk::get_spe_mmt4d_function(arch.value, half, half, half, { 16, 32, 8 }, false, flags),
-                                compute, { 16, 32, 8 }, false, ep, expected);
+        CheckMatrix<_spe_fp16_, 16, 32, 8, false>(compute, ep, expected);
         // The executor's function slot also holds a different block and a transposed, FP32 RHS.
 
-        compute =
-            nb == 16 ?
+        ep.parameters.AddBias.bias_stride_0 = nb * sizeof(float);
+        if (nb == 16) {
+            compute =
                 sk::get_spe_mmt4d_function_v2<ConstPackedPtr<float, Tile2D<8, 8>>,
                                               ConstPackedPtr<float, Tile2D_T<16, 8>>, PackedPtr<float, Tile2D<1, 1>>>(
-                    arch.value, flags) :
+                    arch.value, flags);
+            CheckMatrix<float, 8, 16, 8, true>(compute, ep, expected);
+        } else {
+            compute =
                 sk::get_spe_mmt4d_function_v2<ConstPackedPtr<float, Tile2D<8, 8>>,
                                               ConstPackedPtr<float, Tile2D_T<32, 8>>, PackedPtr<float, Tile2D<1, 1>>>(
                     arch.value, flags);
-        const auto & f32                    = typeid(float);
-        ep.parameters.AddBias.bias_stride_0 = nb * sizeof(float);
-        CheckMatrix<float>(sk::get_spe_mmt4d_transb_function(arch.value, f32, f32, f32, { 8, nb, 8 }, false, flags),
-                           compute, { 8, nb, 8 }, true, ep, expected);
+            CheckMatrix<float, 8, 32, 8, true>(compute, ep, expected);
+        }
     });
 }
 
@@ -455,19 +450,23 @@ TEST(Mmt4dPackV2Test, RequantizationUsesGlobalRowAndColumnMetadata) {
         ep.parameters.MinMaxClip.min_value             = -15;
         ep.parameters.MinMaxClip.max_value             = 12;
         constexpr size_t flags                         = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
-        const auto       typed =
-            mb == 8 ? sk::get_spe_mmt4d_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                                   ConstPackedPtr<int8_t, Tile2D<16, 8>>,
-                                                                   PackedPtr<int8_t, Tile2D<1, 1>>>(arch.value, flags) :
-                            sk::get_spe_mmt4d_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
-                                                                   ConstPackedPtr<int8_t, Tile2D<32, 16>>,
-                                                                   PackedPtr<int8_t, Tile2D<1, 1>>>(arch.value, flags);
-        const auto & i8 = typeid(int8_t);
-        CheckMatrix<int8_t>(sk::get_spe_mmt4d_quantize_function(arch.value, i8, i8, i8, block, false, flags), typed,
-                            block, false, ep, [&](float dot, int64_t r, int64_t c) {
-                                const float scaled = (dot + rows[r] + cols[c]) * scale[c] + bias[c];
-                                return std::clamp(int(std::nearbyint(scaled)) - 6, -15, 12);
-                            });
+        const auto       expected                      = [&](float dot, int64_t r, int64_t c) {
+            const float scaled = (dot + rows[r] + cols[c]) * scale[c] + bias[c];
+            return std::clamp(int(std::nearbyint(scaled)) - 6, -15, 12);
+        };
+        if (mb == 8) {
+            const auto typed =
+                sk::get_spe_mmt4d_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                       ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                       PackedPtr<int8_t, Tile2D<1, 1>>>(arch.value, flags);
+            CheckMatrix<int8_t, 8, 16, 8, false>(typed, ep, expected);
+        } else {
+            const auto typed =
+                sk::get_spe_mmt4d_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                       ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                       PackedPtr<int8_t, Tile2D<1, 1>>>(arch.value, flags);
+            CheckMatrix<int8_t, 16, 32, 16, false>(typed, ep, expected);
+        }
     });
 }
 
@@ -501,17 +500,15 @@ void CheckPack(uint64_t arch, int64_t column_step) {
                               std::conditional_t<outer, ColMajor, RowMajor>>(direct.data() + dst_offset),
                     { outer_pitch * bytes, panel_pitch * bytes }, { m, n }, grid, pad_row.data());
     EXPECT_EQ(expected, direct);
-    for (const auto & pack :
-         { sk::get_spe_pack_function(arch, bytes, bytes, mb, nb, inner, outer),
-           sk::get_spe_pack_function_v2<ConstPackedPtr<T, Tile2D<1, 1>>,
-                                        PackedPtr<T, std::conditional_t<inner, Tile2D_T<mb, nb>, Tile2D<mb, nb>>,
-                                                  std::conditional_t<outer, ColMajor, RowMajor>>>(arch) }) {
-        ASSERT_TRUE(pack);
-        std::vector<T> actual(expected.size(), guard);
-        pack(input.data(), src_offset * bytes, { row_pitch * bytes, column_step * bytes }, actual.data(),
-             dst_offset * bytes, { outer_pitch * bytes, panel_pitch * bytes }, { m, n }, shape, pad_row.data());
-        EXPECT_EQ(expected, actual);
-    }
+    const auto pack =
+        sk::get_spe_pack_function_v2<ConstPackedPtr<T, Tile2D<1, 1>>,
+                                     PackedPtr<T, std::conditional_t<inner, Tile2D_T<mb, nb>, Tile2D<mb, nb>>,
+                                               std::conditional_t<outer, ColMajor, RowMajor>>>(arch);
+    ASSERT_TRUE(pack);
+    std::vector<T> actual(expected.size(), guard);
+    pack(input.data(), src_offset * bytes, { row_pitch * bytes, column_step * bytes }, actual.data(),
+         dst_offset * bytes, { outer_pitch * bytes, panel_pitch * bytes }, { m, n }, shape, pad_row.data());
+    EXPECT_EQ(expected, actual);
 }
 
 TEST(Mmt4dPackV2Test, PackPreservesPermutationsBytePitchesAndPadding) {
@@ -547,16 +544,14 @@ TEST(Mmt4dPackV2Test, SlidePadsTheWholeRequestedTileGrid) {
                               PackedPtr<int8_t, Tile2D<mb, kb>>(actual.data() + offset), out_stride, { rows, channels },
                               grid, { left, 0 }, pad_row.data());
         EXPECT_EQ(expected, actual);
-        for (const auto & pack :
-             { sk::get_spe_pack_slide_function(arch.value, 1, 1, mb, kb, false, false),
-               sk::get_spe_pack_slide_function_v2<ConstPackedPtr<int8_t, Tile2D<1, 1>>,
-                                                  PackedPtr<int8_t, Tile2D<mb, kb>>>(arch.value) }) {
-            ASSERT_TRUE(pack);
-            std::fill(actual.begin(), actual.end(), guard);
-            pack(input.data(), offset, in_stride, actual.data(), offset, out_stride, { rows, channels },
-                 { grid[0], grid[1], mb, kb }, { left, 0 }, pad_row.data());
-            EXPECT_EQ(expected, actual);
-        }
+        const auto pack =
+            sk::get_spe_pack_slide_function_v2<ConstPackedPtr<int8_t, Tile2D<1, 1>>, PackedPtr<int8_t, Tile2D<mb, kb>>>(
+                arch.value);
+        ASSERT_TRUE(pack);
+        std::fill(actual.begin(), actual.end(), guard);
+        pack(input.data(), offset, in_stride, actual.data(), offset, out_stride, { rows, channels },
+             { grid[0], grid[1], mb, kb }, { left, 0 }, pad_row.data());
+        EXPECT_EQ(expected, actual);
     });
 }
 
@@ -625,7 +620,6 @@ void CheckPaddedWindows(std::initializer_list<sk::spe_im2col_pack_2d_function_de
 TEST(Mmt4dPackV2Test, FusedIm2colPackKeepsPitchedWindowSubrange) {
     OnComputeCore([](SpineArchInfoDef arch) {
         CheckPaddedWindows<16, 16>({
-            sk::get_spe_im2col_pack_2d_function(arch.value, 1, 1, 16, 16, { 3, 4 }, { 2, 2 }, { 1, 1 }),
             sk::get_spe_im2col_pack_2d_function_v2<ConstPackedPtr<int8_t, Tile2D<1, 1>>,
                                                    PackedPtr<int8_t, Tile2D<16, 16>>, 3, 4, 2, 2, 1, 1>(arch.value),
         });

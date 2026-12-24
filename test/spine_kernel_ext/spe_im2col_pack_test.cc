@@ -10,6 +10,7 @@
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_cxx_helper.h"
+#include "spe_kernel_cxx_v2.h"
 #include "spert_arch_info.h"
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include <riscv_vector.h>
@@ -17,6 +18,7 @@
 
 namespace {
 namespace sk = mlir::speir::spekernel;
+using namespace mlir::speir;
 using namespace cinn::backends;
 
 template <int64_t kh = 3, int64_t kw = 4>
@@ -65,9 +67,11 @@ void CheckWindows(const sk::spe_im2col_pack_2d_function_def & pack,
         }
     }
     int8_t padding_value = pad;
-    sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, kh, kw, 2, 2, 1, 1>(
-        input.data(), in_offset, in_stride, scalar.data(), out_offset, out_stride, in_shape.data(), out_shape.data(),
-        left, right, top, bottom, start, count, &padding_value);
+    sk::scalar::spe_im2col_pack_2d_v2<ConstPackedPtr<int8_t, Tile2D<1, 1>>, PackedPtr<int8_t, Tile2D<8, 8>>, kh, kw, 2,
+                                      2, 1, 1>(ConstPackedPtr<int8_t, Tile2D<1, 1>>(input.data() + in_offset),
+                                               in_stride, PackedPtr<int8_t, Tile2D<8, 8>>(scalar.data() + out_offset),
+                                               out_stride, in_shape, out_shape, left, right, top, bottom, start, count,
+                                               &padding_value);
     pack(input.data(), in_offset, in_stride, actual.data(), out_offset, out_stride, in_shape.data(), out_shape.data(),
          left, right, top, bottom, start, count, &padding_value);
     EXPECT_EQ(expected, scalar);
@@ -83,7 +87,10 @@ void CheckRanges(const sk::spe_im2col_pack_2d_function_def & pack) {
 }
 
 TEST(SpeIm2colPackTest, ScalarMatchesPitchedWindowsAndLeavesGuardsUntouched) {
-    CheckRanges(&sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>);
+    const auto pack = sk::get_spe_im2col_pack_2d_function_v2<ConstPackedPtr<int8_t, Tile2D<1, 1>>,
+                                                             PackedPtr<int8_t, Tile2D<8, 8>>, 3, 4, 2, 2, 1, 1>(0);
+    ASSERT_TRUE(pack);
+    CheckRanges(pack);
 }
 
 TEST(SpeIm2colPackTest, ArtifactSelectionUsesRvvAcrossVectorLengthsAndPreservesIme2) {
@@ -109,13 +116,18 @@ TEST(SpeIm2colPackTest, PublicGetterSelectsRvvAndMatchesScalarWindows) {
     SpineArchInfoDef info{};
     info.fields.vector_info              = __riscv_vlenb();
     info.fields.core_ext_info.fields.rvv = 1;
-    auto pack = sk::get_spe_im2col_pack_2d_function(info.value, 1, 1, 8, 8, { 3, 4 }, { 2, 2 }, { 1, 1 });
+    auto pack                            = sk::get_spe_im2col_pack_2d_function_v2<ConstPackedPtr<int8_t, Tile2D<1, 1>>,
+                                                                                  PackedPtr<int8_t, Tile2D<8, 8>>, 3, 4, 2, 2, 1, 1>(info.value);
+    auto scalar                          = sk::get_spe_im2col_pack_2d_function_v2<ConstPackedPtr<int8_t, Tile2D<1, 1>>,
+                                                                                  PackedPtr<int8_t, Tile2D<8, 8>>, 3, 4, 2, 2, 1, 1>(0);
     ASSERT_TRUE(pack);
-    using Fn              = decltype(&sk::rvv::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>);
-    const auto * selected = pack.target<Fn>();
-    ASSERT_NE(selected, nullptr);
-    const Fn expected = &sk::rvv::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>;
-    ASSERT_EQ(*selected, expected);
+    ASSERT_TRUE(scalar);
+    using Entry =
+        void (*)(void *, int64_t, const std::array<int64_t, 2> &, void *, int64_t, const std::array<int64_t, 2> &,
+                 const int64_t *, const int64_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void *);
+    ASSERT_NE(pack.target<Entry>(), nullptr);
+    ASSERT_NE(scalar.target<Entry>(), nullptr);
+    EXPECT_NE(*pack.target<Entry>(), *scalar.target<Entry>());
     CheckRanges(pack);
 }
 
@@ -123,13 +135,18 @@ TEST(SpeIm2colPackTest, SixBySixRvvMatchesScalarAndPreservesPanelGaps) {
     SpineArchInfoDef info{};
     info.fields.vector_info              = __riscv_vlenb();
     info.fields.core_ext_info.fields.rvv = 1;
-    auto pack = sk::get_spe_im2col_pack_2d_function(info.value, 1, 1, 8, 8, { 6, 6 }, { 2, 2 }, { 1, 1 });
+    auto pack                            = sk::get_spe_im2col_pack_2d_function_v2<ConstPackedPtr<int8_t, Tile2D<1, 1>>,
+                                                                                  PackedPtr<int8_t, Tile2D<8, 8>>, 6, 6, 2, 2, 1, 1>(info.value);
+    auto scalar                          = sk::get_spe_im2col_pack_2d_function_v2<ConstPackedPtr<int8_t, Tile2D<1, 1>>,
+                                                                                  PackedPtr<int8_t, Tile2D<8, 8>>, 6, 6, 2, 2, 1, 1>(0);
     ASSERT_TRUE(pack);
-    using Fn              = decltype(&sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 6, 6, 2, 2, 1, 1>);
-    const auto * selected = pack.target<Fn>();
-    ASSERT_NE(selected, nullptr);
-    const Fn scalar = &sk::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 6, 6, 2, 2, 1, 1>;
-    EXPECT_NE(*selected, scalar);
+    ASSERT_TRUE(scalar);
+    using Entry =
+        void (*)(void *, int64_t, const std::array<int64_t, 2> &, void *, int64_t, const std::array<int64_t, 2> &,
+                 const int64_t *, const int64_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void *);
+    ASSERT_NE(pack.target<Entry>(), nullptr);
+    ASSERT_NE(scalar.target<Entry>(), nullptr);
+    EXPECT_NE(*pack.target<Entry>(), *scalar.target<Entry>());
 
     CheckWindows<6, 6>(pack, 4, 16, 0, 64);
     CheckWindows<6, 6>(pack, 4, 17, 2, 26, 73);  // Full vector panels, row crossing and M tail.

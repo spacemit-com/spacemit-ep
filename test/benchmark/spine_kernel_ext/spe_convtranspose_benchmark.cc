@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "spe_kernel_cxx.h"
+#include "spe_kernel_cxx_v2.h"
 #include "spe_kernel_ext.h"
 #include <algorithm>
 #include <array>
@@ -95,17 +96,19 @@ template <typename T, bool RVV> void LhsPack(benchmark::State & state, int64_t c
     std::vector<T>    in(M * c, static_cast<T>(0.125f)), out(M * ((c + KB - 1) / KB) * KB), ref = out;
     T                 zero          = static_cast<T>(0);
     constexpr int64_t bytes         = sizeof(T);
-    const auto        packed_shape  = std::array<int64_t, 4>{ (M + MB - 1) / MB, (c + KB - 1) / KB, MB, KB };
+    const auto        packed_grid   = std::array<int64_t, 2>{ (M + MB - 1) / MB, (c + KB - 1) / KB };
     const auto        packed_stride = std::array<int64_t, 2>{ ((c + KB - 1) / KB) * MB * KB * bytes, MB * KB * bytes };
-    kernel::scalar::spe_pack<sizeof(T), sizeof(T), MB, KB, false, false>(
-        in.data(), 0, { c * bytes, bytes }, ref.data(), 0, packed_stride, { M, c }, packed_shape, &zero);
+    using InView                    = mlir::speir::ConstPackedPtr<T, mlir::speir::Tile2D<1, 1>>;
+    using OutView                   = mlir::speir::PackedPtr<T, mlir::speir::Tile2D<MB, KB>>;
+    kernel::scalar::spe_pack_v2(InView(in.data()), { c * bytes, bytes }, OutView(ref.data()), packed_stride, { M, c },
+                                packed_grid, &zero);
     auto run = [&]() {
         if constexpr (RVV) {
-            kernel::rvv::spe_pack<sizeof(T), sizeof(T), MB, KB, false, false>(
-                in.data(), 0, { c * bytes, bytes }, out.data(), 0, packed_stride, { M, c }, packed_shape, &zero);
+            kernel::rvv::spe_pack_v2(InView(in.data()), { c * bytes, bytes }, OutView(out.data()), packed_stride,
+                                     { M, c }, packed_grid, &zero);
         } else {
-            kernel::scalar::spe_pack<sizeof(T), sizeof(T), MB, KB, false, false>(
-                in.data(), 0, { c * bytes, bytes }, out.data(), 0, packed_stride, { M, c }, packed_shape, &zero);
+            kernel::scalar::spe_pack_v2(InView(in.data()), { c * bytes, bytes }, OutView(out.data()), packed_stride,
+                                        { M, c }, packed_grid, &zero);
         }
     };
     run();

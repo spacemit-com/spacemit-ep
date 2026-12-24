@@ -351,9 +351,9 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
 
     std::string_view MatrixKernel() const {
         if constexpr (kInteger) {
-            return "spe_mmt4d_quantize";
+            return "spe_mmt4d_quantize_v2";
         }
-        return perm_inner_ ? "spe_mmt4d_transb" : "spe_mmt4d";
+        return "spe_mmt4d_v2";
     }
 
     void RunMatrix(uint8_t *       packed,

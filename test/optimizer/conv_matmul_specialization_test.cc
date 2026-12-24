@@ -7,6 +7,7 @@
 #include "optimizer_test_utils.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_conv_add_fusion_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_op_specialization_pass.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
 #include "paddle/frontend/passes_infer_shape.h"
@@ -268,25 +269,31 @@ TEST(OptimizerConvMatmul, DepthwiseGroupedDepthwiseAndExpandedConvPrepack) {
 }
 
 TEST(OptimizerConvMatmul, ConvAddResidualFusionPolicyAndAliasSafety) {
-    // 1. Default fuses 1x1 Conv+Add (both operand orders) with HP epilogue; TileCompiler stays unfused.
-    for (bool reverse : { false, true }) {
-        auto           src = MakeResidualGraph(reverse);
-        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/true);
-        const auto     fused = opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary");
-        ASSERT_EQ(fused.size(), 1u);
-        const bool narrow = DefaultTestCapabilities().VlenBits() == 256;
-        EXPECT_EQ(pir::IntAttr(fused.front(), "nb"), narrow ? 16 : 32);
-        EXPECT_EQ(pir::IntAttr(fused.front(), "kb"), narrow ? 8 : 16);
-        EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 224);
-    }
-    {
-        auto           src = MakeResidualGraph();
-        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/false);
-        EXPECT_TRUE(opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary").empty());
-        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
+    // 1. Both Default and TileCompiler fuse 1x1 Conv+Add (both operand orders) with HP epilogue
+    //    and normalize HP parameters into the final output quantization domain (1 / y_scale).
+    for (bool default_consumer : { false, true }) {
+        for (bool reverse : { false, true }) {
+            auto           src = MakeResidualGraph(reverse);
+            OptimizedGraph opt(std::move(src.graph), src.data, default_consumer);
+            const auto     fused = opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary");
+            ASSERT_EQ(fused.size(), 1u);
+            EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+            const bool narrow = DefaultTestCapabilities().VlenBits() == 256;
+            EXPECT_EQ(pir::IntAttr(fused.front(), "nb"), narrow ? 16 : 32);
+            EXPECT_EQ(pir::IntAttr(fused.front(), "kb"), narrow ? 8 : 16);
+            EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 224);
+            // Option B: r_scale / y_scale = 0.125 / 0.125 = 1.0, out_scale_src = 1.0.
+            const auto rhs_scale_lit = paddle::dialect::ReadAssignValueSplat(fused.front()->operand_source(10));
+            const auto out_scale_lit = paddle::dialect::ReadAssignValueSplat(fused.front()->operand_source(12));
+            ASSERT_TRUE(rhs_scale_lit.has_value());
+            ASSERT_TRUE(out_scale_lit.has_value());
+            EXPECT_DOUBLE_EQ(rhs_scale_lit->to<double>(), 1.0);
+            EXPECT_DOUBLE_EQ(out_scale_lit->to<double>(), 1.0);
+        }
     }
 
-    // 2. Unsafe final Add scale falls back to ordinary epilogue (140); DecideConvAddTile enforces IC<=256 HP limit.
+    // 2. Unsafe final Add scale, subnormal normalized residual scale, or FP16-overflowing bias falls back to 140;
+    //    DecideConvAddTile enforces IC<=256 HP limit.
     {
         auto src            = MakeResidualGraph();
         src.data["y_scale"] = Bytes<float>({ 32.f });
@@ -295,6 +302,20 @@ TEST(OptimizerConvMatmul, ConvAddResidualFusionPolicyAndAliasSafety) {
         const auto caps = DefaultTestCapabilities();
         EXPECT_TRUE(cinn::hlir::framework::DecideConvAddTile(caps, 256, true, false)->hp_epilogue);
         EXPECT_FALSE(cinn::hlir::framework::DecideConvAddTile(caps, 257, true, false)->hp_epilogue);
+    }
+    {
+        // r_scale / y_scale = 1e-6 / 0.125 = 8e-6 < binary16 min normal (6.1e-5) -> falls back to 140.
+        auto src            = MakeResidualGraph();
+        src.data["r_scale"] = Bytes<float>({ 1e-6f });
+        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/true);
+        EXPECT_EQ(pir::IntAttr(OutputByName(opt.imported, "y").defining_op(), "epilogue"), 140);
+    }
+    {
+        // bias / y_scale = 20000 / 0.125 = 160000 > binary16 max (65504) -> falls back to 140.
+        auto src         = MakeResidualGraph();
+        src.data["bias"] = Bytes(std::vector<float>(5, 20000.f));
+        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/true);
+        EXPECT_EQ(pir::IntAttr(OutputByName(opt.imported, "y").defining_op(), "epilogue"), 140);
     }
 
     // 3. Exported residual and late view reader fuse safely without mutating residual; 3x3 or dynamic batch stays unfused.
@@ -406,9 +427,9 @@ TEST(OptimizerConvMatmul, ConstantDynamicAndRuntimeMatmulSpecialization) {
         EXPECT_TRUE(opt.Forward("pd_op.add").empty());
         EXPECT_EQ(opt.Prepared("pd_op.squeeze").size(), 1u);
     }
-    // Reject runtime residual, non-constant RHS, and multi-use MatMul output from bias fusion.
+    // Runtime residual must NOT fold into MatMul bias; instead it fuses into matmul_mmt4d_constant_with_binary.
     {
-        SpineGraphTestBuilder b("runtime_residual_reject");
+        SpineGraphTestBuilder b("runtime_residual_fuses_binary_not_bias");
         b.AddInput("x", { 4, 8 }, kFloat32);
         b.AddInput("res", { 4, 4 }, kFloat32);
         b.AddInitializer("w", { 8, 4 }, kFloat32);
@@ -421,7 +442,11 @@ TEST(OptimizerConvMatmul, ConstantDynamicAndRuntimeMatmulSpecialization) {
                                { "w", Bytes(std::vector<float>(32, 0.5f)) }
         },
                            /*default_consumer=*/true);
-        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
+        const auto     fused = opt.Forward("pd_op.matmul_mmt4d_constant_with_binary");
+        ASSERT_EQ(fused.size(), 1u);
+        EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+        EXPECT_FALSE(static_cast<bool>(fused.front()->operand_source(2)));
+        EXPECT_TRUE(static_cast<bool>(fused.front()->operand_source(9)));
     }
     {
         SpineGraphTestBuilder b("runtime_rhs_reject");
@@ -491,6 +516,157 @@ TEST(OptimizerConvMatmul, ConstantDynamicAndRuntimeMatmulSpecialization) {
         ASSERT_EQ(opt.Forward("pd_op.matmul_mmt4d").size(), 1u);
         EXPECT_EQ(pir::ValueDims(opt.Forward("pd_op.matmul_mmt4d").front()->result(0)),
                   (SpineDims{ symbolic ? ::pir::ShapedTypeInterface::kDynamic : 0, 32, 32 }));
+    }
+}
+
+TEST(OptimizerConvMatmul, PointwiseConvAndConstantMatmulAddFusionAllDtypesAndDynamicShapes) {
+    using namespace core::dtype;
+
+    // 1. FP32 & FP16 (HP IC<=256 and non-HP IC>256) pointwise Conv + ReLU + Add fuse on both Default and TileCompiler.
+    for (const bool default_consumer : { false, true }) {
+        for (const auto dtype : { kFloat32, kFloat16 }) {
+            for (const int64_t ic : { 16, 288 }) {
+                if (dtype == kFloat32 && ic == 288) {
+                    continue;
+                }
+                SpineGraphTestBuilder b("pw_conv_relu_add");
+                InitializerData       data;
+                b.AddInput("x", { 1, 4, 4, ic }, dtype);
+                b.AddInput("res", { 1, 4, 4, 32 }, dtype);
+                b.AddInitializer("w", { 32, ic, 1, 1 }, dtype);
+                b.AddInitializer("bias", { 32 }, dtype);
+                if (dtype == kFloat32) {
+                    data["w"]    = Bytes(std::vector<float>(32 * ic, 0.125f));
+                    data["bias"] = Bytes(std::vector<float>(32, 0.25f));
+                } else {
+                    data["w"]    = Bytes(std::vector<uint16_t>(32 * ic, 0x3000));
+                    data["bias"] = Bytes(std::vector<uint16_t>(32, 0x3400));
+                }
+                b.AddTensor("c_out", { 1, 4, 4, 32 }, dtype);
+                b.AddTensor("r_out", { 1, 4, 4, 32 }, dtype);
+                b.AddOutput("y", { 1, 4, 4, 32 }, dtype);
+                auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "bias" }, { "c_out" });
+                conv.OpDomain() = framework::kMSInternalNHWCDomain;
+                conv.AddAttribute("kernel_shape", SpineDims{ 1, 1 });
+                b.AddNode("relu", "Relu", { "c_out" }, { "r_out" });
+                b.AddNode("add", "Add", { "r_out", "res" }, { "y" });
+                OptimizedGraph opt(b.Build(), data, default_consumer);
+                const auto     fused = opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary");
+                ASSERT_EQ(fused.size(), 1u);
+                EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+                EXPECT_TRUE(
+                    static_cast<bool>(fused.front()->operand_source(3)));  // ReLU min preserved (Clip-before-Add)
+                const bool expect_hp = (dtype == kFloat16 && ic <= 256 && DefaultTestCapabilities().HasIme2() &&
+                                        DefaultTestCapabilities().VlenBits() == 1024);
+                EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), expect_hp ? 192 : 136);
+            }
+        }
+    }
+
+    // 2. INT8 constant-RHS MatMul (with null bias -> HP materializes bias) + Add fuses on both Default and TileCompiler.
+    for (const bool default_consumer : { false, true }) {
+        SpineGraphTestBuilder b("int8_mm_add");
+        InitializerData       data;
+        b.AddInput("x", { 2, 8, 16 }, kInt8);
+        b.AddInput("res_q", { 2, 8, 32 }, kInt8);
+        b.AddInitializer("w", { 16, 32 }, kInt8);
+        data["w"] = Bytes(std::vector<int8_t>(16 * 32, 1));
+        AddEncoding(b, data, "x", .125f, 3, {});
+        AddEncoding(b, data, "w", .25f, 0, {});
+        AddEncoding(b, data, "m", .5f, -2, {});
+        AddEncoding(b, data, "r", .125f, 4, {});
+        AddEncoding(b, data, "y", .25f, -5, {});
+        b.AddTensor("xdq", { 2, 8, 16 }, kFloat32);
+        b.AddTensor("wdq", { 16, 32 }, kFloat32);
+        b.AddTensor("mr", { 2, 8, 32 }, kFloat32);
+        b.AddTensor("mq", { 2, 8, 32 }, kInt8);
+        b.AddTensor("md", { 2, 8, 32 }, kFloat32);
+        b.AddTensor("rd", { 2, 8, 32 }, kFloat32);
+        b.AddTensor("sum", { 2, 8, 32 }, kFloat32);
+        b.AddOutput("y", { 2, 8, 32 }, kInt8);
+        b.AddNode("dx", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xdq" });
+        b.AddNode("dw", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wdq" });
+        b.AddNode("mm", "MatMul", { "xdq", "wdq" }, { "mr" });
+        b.AddNode("qm", "QuantizeLinear", { "mr", "m_scale", "m_zero" }, { "mq" });
+        b.AddNode("dm", "DequantizeLinear", { "mq", "m_scale", "m_zero" }, { "md" });
+        b.AddNode("dr", "DequantizeLinear", { "res_q", "r_scale", "r_zero" }, { "rd" });
+        b.AddNode("add", "Add", { "md", "rd" }, { "sum" });
+        b.AddNode("qy", "QuantizeLinear", { "sum", "y_scale", "y_zero" }, { "y" });
+        OptimizedGraph opt(b.Build(), data, default_consumer);
+        const auto     fused = opt.Forward("pd_op.matmul_mmt4d_constant_with_binary");
+        ASSERT_EQ(fused.size(), 1u);
+        EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+        const bool expect_hp = DefaultTestCapabilities().HasIme2() && DefaultTestCapabilities().VlenBits() == 1024;
+        EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), expect_hp ? 224 : 140);
+    }
+
+    // 3. Symbolically proven equal dynamic shapes fuse for both Conv1x1+Add and Constant-RHS MatMul+Add;
+    //    broadcasting and runtime-RHS MatMul stay unfused.
+    {
+        // Dynamic skip connection: x [B, H, W, 16] -> conv1x1 -> + x
+        SpineGraphTestBuilder b("dyn_sym_equal_conv_add");
+        InitializerData       data;
+        const SpineDims       dyn{ core::kSpineDynamicDim, core::kSpineDynamicDim, core::kSpineDynamicDim, 16 };
+        b.AddInput("x", dyn, kFloat32);
+        b.AddInitializer("w", { 16, 16, 1, 1 }, kFloat32);
+        data["w"] = Bytes(std::vector<float>(16 * 16, 0.0625f));
+        b.AddTensor("c_out", dyn, kFloat32);
+        b.AddOutput("y", dyn, kFloat32);
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w" }, { "c_out" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", SpineDims{ 1, 1 });
+        b.AddNode("add", "Add", { "c_out", "x" }, { "y" });
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        ASSERT_EQ(opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary").size(), 1u);
+        EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+    }
+    {
+        // Dynamic residual MatMul: x [B, S, 16] -> matmul -> + x
+        SpineGraphTestBuilder b("dyn_sym_equal_mm_add");
+        InitializerData       data;
+        const SpineDims       dyn{ core::kSpineDynamicDim, core::kSpineDynamicDim, 16 };
+        b.AddInput("x", dyn, kFloat32);
+        b.AddInitializer("w", { 16, 16 }, kFloat32);
+        data["w"] = Bytes(std::vector<float>(16 * 16, 0.0625f));
+        b.AddTensor("m_out", dyn, kFloat32);
+        b.AddOutput("y", dyn, kFloat32);
+        b.AddNode("mm", "MatMul", { "x", "w" }, { "m_out" });
+        b.AddNode("add", "Add", { "m_out", "x" }, { "y" });
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        ASSERT_EQ(opt.Forward("pd_op.matmul_mmt4d_constant_with_binary").size(), 1u);
+        EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+    }
+    {
+        // Broadcast Add ([1, 4, 4, 16] + [1, 1, 1, 16]) must NOT fuse.
+        SpineGraphTestBuilder b("broadcast_conv_add_reject");
+        InitializerData       data;
+        b.AddInput("x", { 1, 4, 4, 16 }, kFloat32);
+        b.AddInput("res", { 1, 1, 1, 16 }, kFloat32);
+        b.AddInitializer("w", { 16, 16, 1, 1 }, kFloat32);
+        data["w"] = Bytes(std::vector<float>(16 * 16, 0.0625f));
+        b.AddTensor("c_out", { 1, 4, 4, 16 }, kFloat32);
+        b.AddOutput("y", { 1, 4, 4, 16 }, kFloat32);
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w" }, { "c_out" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", SpineDims{ 1, 1 });
+        b.AddNode("add", "Add", { "c_out", "res" }, { "y" });
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        EXPECT_TRUE(opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary").empty());
+        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
+    }
+    {
+        // Runtime-RHS MatMul + Add must NOT fuse.
+        SpineGraphTestBuilder b("runtime_rhs_mm_add_reject");
+        b.AddInput("a", { 4, 16 }, kFloat32);
+        b.AddInput("b", { 16, 32 }, kFloat32);
+        b.AddInput("res", { 4, 32 }, kFloat32);
+        b.AddTensor("m_out", { 4, 32 }, kFloat32);
+        b.AddOutput("y", { 4, 32 }, kFloat32);
+        b.AddNode("mm", "MatMul", { "a", "b" }, { "m_out" });
+        b.AddNode("add", "Add", { "m_out", "res" }, { "y" });
+        OptimizedGraph opt(b.Build(), {}, /*default_consumer=*/true);
+        EXPECT_TRUE(opt.Forward("pd_op.matmul_mmt4d_constant_with_binary").empty());
+        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
     }
 }
 
