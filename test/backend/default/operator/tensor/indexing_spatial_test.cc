@@ -763,5 +763,108 @@ std::string FormatResizeCaseName(const ::testing::TestParamInfo<ResizeCase> & in
 
 INSTANTIATE_TEST_SUITE_P(Fast, OperatorResize, ::testing::ValuesIn(ResizeFastCases()), FormatResizeCaseName);
 INSTANTIATE_TEST_SUITE_P(Full, OperatorResize, ::testing::ValuesIn(ResizeFullCases()), FormatResizeCaseName);
+
+TEST(OperatorResizeSizes, MatchesOnnxInterpolationAcrossRanksAndDtypes) {
+    struct SizesCase {
+        int   rank;
+        DType dtype;
+        bool  linear, half_pixel, floor, empty_scales_tensor;
+    };
+
+    const std::vector<SizesCase> cases = {
+        { 1, core::dtype::kFloat32, false, false, true,  false },
+        { 2, core::dtype::kFloat32, false, false, true,  false }, // 4x nearest asymmetric floor
+        { 2, core::dtype::kFloat16, false, false, true,  true  }, // empty 0-element scales initializer
+        { 2, core::dtype::kFloat16, true,  true,  false, false },
+        { 2, core::dtype::kInt8,    false, true,  false, false },
+        { 3, core::dtype::kFloat32, true,  false, true,  false },
+    };
+    for (const auto & tc : cases) {
+        Dims       input{ 1 };
+        const Dims spatial = tc.rank == 1 ? Dims{ 5 } : tc.rank == 2 ? Dims{ 4, 6 } : Dims{ 2, 3, 4 };
+        input.insert(input.end(), spatial.begin(), spatial.end());
+        input.push_back(9);
+        auto output = input;
+        for (int axis = 0; axis < tc.rank; ++axis) {
+            output[axis + 1] *= (tc.rank == 2 && !tc.linear) ? 4 : 2;
+        }
+        std::vector<double> values(ResizeCount(input));
+        for (int64_t i = 0; i < ResizeCount(input); ++i) {
+            values[i] = tc.dtype == core::dtype::kInt8 ? double(i % 97 - 48) : double(i % 97 - 48) / 16.0;
+        }
+        Tensor       x = MakeTensor(tc.dtype, input, values);
+        GraphBuilder builder("resize_sizes_nd");
+        TensorMap    initializers;
+        builder.AddInput("x", input, tc.dtype);
+        builder.AddOutput("y", output, tc.dtype);
+        std::vector<double> sizes_vals(output.begin(), output.end());
+        AddInitializer(builder, initializers, "sizes", core::dtype::kInt64, { int64_t(output.size()) }, sizes_vals);
+        std::string scales_slot;
+        if (tc.empty_scales_tensor) {
+            AddInitializer(builder, initializers, "empty_scales", core::dtype::kFloat32, { 0 }, {});
+            scales_slot = "empty_scales";
+        }
+        auto & node     = builder.AddNode("resize", "Resize", { "x", "", scales_slot, "sizes" }, { "y" });
+        node.OpDomain() = framework::kMSInternalNHWCDomain;
+        node.AddAttribute("mode", std::string(tc.linear ? "linear" : "nearest"));
+        node.AddAttribute("coordinate_transformation_mode", std::string(tc.half_pixel ? "half_pixel" : "asymmetric"));
+        node.AddAttribute("nearest_mode", std::string(tc.floor ? "floor" : "round_prefer_floor"));
+
+        const ResizeCase  ref_case{ tc.rank, tc.dtype, tc.linear, tc.half_pixel, tc.floor, false, true };
+        const auto        expected      = ResizeReference(ref_case, x, output);
+        const std::string dispatch_name = tc.rank == 1 ? "resize1d" : tc.rank == 2 ? "resize2d" : "resize3d";
+        const auto        result        = RunGraph(builder.Build(),
+                                                   {
+                                         { "x", x }
+        },
+                                                   initializers, 3, dispatch_name);
+        ExpectTensorNear(result.at("y"), tc.dtype, output, expected,
+                         tc.dtype == core::dtype::kInt8    ? 0 :
+                         tc.dtype == core::dtype::kFloat16 ? .003 :
+                                                             2e-5);
+    }
+}
+
+TEST(OperatorResizeSizes, RejectsMismatchedSizesOrDualScalesAndSizes) {
+    // 1. sizes disagrees with output shape
+    {
+        GraphBuilder builder("resize_sizes_mismatch");
+        TensorMap    initializers;
+        builder.AddInput("x", { 1, 4, 4, 9 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 1, 8, 8, 9 }, core::dtype::kFloat32);
+        AddInitializer(builder, initializers, "sizes", core::dtype::kInt64, { 4 }, { 1, 16, 16, 9 });
+        auto & node     = builder.AddNode("resize", "Resize", { "x", "", "", "sizes" }, { "y" });
+        node.OpDomain() = framework::kMSInternalNHWCDomain;
+        node.AddAttribute("mode", std::string("nearest"));
+        node.AddAttribute("coordinate_transformation_mode", std::string("asymmetric"));
+        node.AddAttribute("nearest_mode", std::string("floor"));
+        Tensor x = MakeTensor(core::dtype::kFloat32, { 1, 4, 4, 9 }, std::vector<double>(144, 1.0));
+        EXPECT_THROW(RunGraph(builder.Build(),
+                              {
+                                  { "x", x }
+        },
+                              initializers),
+                     std::exception);
+    }
+    // 2. both non-empty scales and sizes provided
+    {
+        GraphBuilder builder("resize_dual_scales_sizes");
+        TensorMap    initializers;
+        builder.AddInput("x", { 1, 4, 4, 9 }, core::dtype::kFloat32);
+        builder.AddOutput("y", { 1, 8, 8, 9 }, core::dtype::kFloat32);
+        AddInitializer(builder, initializers, "scales", core::dtype::kFloat32, { 4 }, { 1, 2, 2, 1 });
+        AddInitializer(builder, initializers, "sizes", core::dtype::kInt64, { 4 }, { 1, 8, 8, 9 });
+        auto & node     = builder.AddNode("resize", "Resize", { "x", "", "scales", "sizes" }, { "y" });
+        node.OpDomain() = framework::kMSInternalNHWCDomain;
+        node.AddAttribute("mode", std::string("nearest"));
+        Tensor x = MakeTensor(core::dtype::kFloat32, { 1, 4, 4, 9 }, std::vector<double>(144, 1.0));
+        EXPECT_THROW(RunGraph(builder.Build(),
+                              {
+                                  { "x", x }
+        },
+                              initializers),
+                     std::exception);
+    }
+}
 }  // namespace
 }  // namespace spacemit::test

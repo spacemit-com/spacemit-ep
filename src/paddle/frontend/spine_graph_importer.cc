@@ -1109,23 +1109,47 @@ void PrepareDepthToSpace(NodeImportContext * state) {
 
 void PrepareResize(NodeImportContext * state) {
     const auto & node = state->node;
-    SPINE_EXPECT(state->operands.size() == 3 && state->operands[0] && state->operands[2] &&
-                     node.Input(2).Type() == ::spacemit::core::dtype::kFloat32 &&
-                     state->imported->tensor_data.IsInitializer(state->operands[2]),
-                 "Resize requires a constant channels-last scales input");
-    const auto scales = state->imported->tensor_data.Read(state->operands[2]);
-    const auto in = node.Input(0).Dim(), out = node.Output(0).Dim();
-    const auto rank = in.size();
-    SPINE_EXPECT(rank >= 3 && rank <= 5 && scales.size() == rank && out.size() == rank &&
-                     scales.front() == 1 && scales.back() == 1,
-                 "Resize supports spatial-only channels-last scales");
+    const auto   in = node.Input(0).Dim(), out = node.Output(0).Dim();
+    const auto   rank = in.size();
+    SPINE_EXPECT(rank >= 3 && rank <= 5 && out.size() == rank && state->operands.size() >= 3 &&
+                     state->operands.size() <= 4 && state->operands[0],
+                 "Resize requires rank 3/4/5 and three or four inputs");
+    const auto is_empty_optional = [&](size_t index) {
+        return index >= state->operands.size() || !state->operands[index] ||
+               (state->imported->tensor_data.IsInitializer(state->operands[index]) &&
+                node.Input(index).Dim() == ::spacemit::core::SpineDims{ 0 });
+    };
+    const bool has_scales = !is_empty_optional(2);
+    const bool has_sizes  = !is_empty_optional(3);
+    SPINE_EXPECT(has_scales != has_sizes, "Resize requires exactly one of constant scales or sizes");
     std::vector<::pir::Attribute> shape;
-    for (size_t i = 0; i < rank; ++i) {
-        // Keep explicit ONNX scales equal to the ratio-based kernel map.
-        SPINE_EXPECT(in[i] > 0 && std::isfinite(scales[i]) && scales[i] >= 1 &&
-                         scales[i] == std::floor(scales[i]) && double(in[i]) * scales[i] == double(out[i]),
-                     "Resize requires integral upsampling scales matching its output shape");
-        shape.push_back(::pir::Int64Attribute::get(state->ctx, out[i]));
+    if (has_scales) {
+        SPINE_EXPECT(node.Input(2).Type() == ::spacemit::core::dtype::kFloat32 &&
+                         state->imported->tensor_data.IsInitializer(state->operands[2]),
+                     "Resize requires a constant channels-last scales input");
+        const auto scales = state->imported->tensor_data.Read(state->operands[2]);
+        SPINE_EXPECT(scales.size() == rank && scales.front() == 1 && scales.back() == 1,
+                     "Resize supports spatial-only channels-last scales");
+        for (size_t i = 0; i < rank; ++i) {
+            // Keep explicit ONNX scales equal to the ratio-based kernel map.
+            SPINE_EXPECT(in[i] > 0 && std::isfinite(scales[i]) && scales[i] >= 1 &&
+                             scales[i] == std::floor(scales[i]) && double(in[i]) * scales[i] == double(out[i]),
+                         "Resize requires integral upsampling scales matching its output shape");
+            shape.push_back(::pir::Int64Attribute::get(state->ctx, out[i]));
+        }
+    } else {
+        SPINE_EXPECT(node.Input(3).Type() == ::spacemit::core::dtype::kInt64 &&
+                         state->imported->tensor_data.IsInitializer(state->operands[3]),
+                     "Resize requires a constant channels-last sizes input");
+        std::vector<int64_t> sizes;
+        SPINE_EXPECT(state->imported->tensor_data.ReadInt64(state->operands[3], &sizes) && sizes.size() == rank &&
+                         sizes.front() == in.front() && sizes.back() == in.back(),
+                     "Resize supports spatial-only channels-last sizes");
+        for (size_t i = 0; i < rank; ++i) {
+            SPINE_EXPECT(in[i] > 0 && sizes[i] == out[i] && sizes[i] >= in[i] && sizes[i] % in[i] == 0,
+                         "Resize requires integral upsampling sizes matching its output shape");
+            shape.push_back(::pir::Int64Attribute::get(state->ctx, out[i]));
+        }
     }
     state->attrs["out_shape"] = ::pir::ArrayAttribute::get(state->ctx, shape);
     const char * formats[]    = { "NWC", "NHWC", "NDHWC" };

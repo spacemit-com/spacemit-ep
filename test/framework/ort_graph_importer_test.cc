@@ -583,5 +583,101 @@ TEST_F(OrtGraphImportTest, GetCapabilityEnforcesPartitionSelfContainmentAndDtype
     }
 }
 
+TEST_F(OrtGraphImportTest, GetCapabilityHandlesConstantSizesResize) {
+    OrtEpApi ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+        claimed.insert(claimed.end(), selected, selected + count);
+        return nullptr;
+    };
+
+    // Valid 4-input constant INT64 sizes Resize is claimed by Default.
+    {
+        auto *        x       = Value("x", { 1, 2, 4, 4 });
+        auto *        w       = Value("w", { 1, 2, 4, 4 });
+        auto *        mmo     = Value("mm_out", { 1, 2, 4, 4 });
+        auto *        sz      = Value("sizes", { 4 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+        auto *        out     = Value("out", { 1, 2, 8, 8 });
+        const int64_t sz_v[4] = { 1, 2, 8, 8 };
+        TypedInitializer(*sz, { 4 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, sz_v, sizeof(sz_v), true);
+        graph.inputs       = { x, w };
+        graph.initializers = { sz };
+        graph.outputs      = { out };
+        auto * matmul      = Node(0, { x, w }, { mmo });
+        matmul->op         = "MatMul";
+        matmul->name       = "mm_before_resize";
+        auto * resize      = Node(1, { mmo, nullptr, nullptr, sz }, { out });
+        resize->op         = "Resize";
+        resize->name       = "valid_sizes_resize";
+        resize->version    = 11;
+        SpaceMITExecutionProviderInfo info({
+            { "SPACEMIT_EP_IMPL_BACKEND", "default" }
+        });
+        SpacemitEp                    provider(api, ep_api, info);
+        std::vector<const OrtNode *>  claimed;
+        CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                        reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+        EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(matmul),
+                                                          reinterpret_cast<const OrtNode *>(resize) }));
+    }
+
+    // Invalid 4-input sizes Resize variants must fall back to CPU on Default.
+    {
+        struct InvalidResizeCase {
+            std::vector<int64_t> out_dims;
+            std::vector<int64_t> sizes_vals;
+            bool                 also_scales;
+            bool                 dynamic_sizes;
+        };
+
+        const std::vector<InvalidResizeCase> invalid_cases = {
+            { { 1, 2, 2, 2 }, { 1, 2, 2, 2 }, false, false }, // downsampling
+            { { 1, 4, 8, 8 }, { 1, 4, 8, 8 }, false, false }, // channel scaling
+            { { 1, 2, 8, 8 }, { 1, 2, 8, 8 }, true,  false }, // both scales and sizes
+            { { 1, 2, 8, 8 }, { 1, 2, 8, 8 }, false, true  }, // non-constant sizes
+        };
+        for (const auto & tc : invalid_cases) {
+            graph        = {};
+            auto * x     = Value("x", { 1, 2, 4, 4 });
+            auto * w     = Value("w", { 1, 2, 4, 4 });
+            auto * mmo   = Value("mm_out", { 1, 2, 4, 4 });
+            auto * sz    = Value("sizes", { 4 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+            auto * out   = Value("out", tc.out_dims);
+            graph.inputs = { x, w };
+            if (tc.dynamic_sizes) {
+                graph.inputs.push_back(sz);
+            } else {
+                TypedInitializer(*sz, { 4 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, tc.sizes_vals.data(),
+                                 tc.sizes_vals.size() * sizeof(int64_t), true);
+                graph.initializers.push_back(sz);
+            }
+            ImportValue * sc = nullptr;
+            if (tc.also_scales) {
+                sc                   = Value("scales", { 4 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+                const float sc_val[] = { 1.f, 1.f, 2.f, 2.f };
+                TypedInitializer(*sc, { 4 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, sc_val, sizeof(sc_val), true);
+                graph.initializers.push_back(sc);
+            }
+            graph.outputs   = { out };
+            auto * matmul   = Node(0, { x, w }, { mmo });
+            matmul->op      = "MatMul";
+            matmul->name    = "mm_before_invalid_resize";
+            auto * resize   = Node(1, { mmo, nullptr, sc, sz }, { out });
+            resize->op      = "Resize";
+            resize->name    = "invalid_sizes_resize";
+            resize->version = 11;
+            SpaceMITExecutionProviderInfo info({
+                { "SPACEMIT_EP_IMPL_BACKEND", "default" }
+            });
+            SpacemitEp                    provider(api, ep_api, info);
+            std::vector<const OrtNode *>  claimed;
+            CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                            reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+            EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(matmul) }));
+        }
+    }
+}
+
 }  // namespace
 }  // namespace onnxruntime::spacemit
