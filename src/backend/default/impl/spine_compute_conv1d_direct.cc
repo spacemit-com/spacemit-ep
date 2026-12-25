@@ -23,7 +23,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                               const NativeKernelOptions &          options) :
         config_(detail::AlgorithmConvConfig(item)),
         padding_algorithm_(item.GetStringAttribute("padding_algorithm", "EXPLICIT")),
-        dequant_(output.dtype == core::dtype::kFloat32),
+        dequant_(output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16),
         has_bias_(item.HasInput(2)) {
         SPINE_EXPECT(inputs.size() == 9 && inputs[0].shape.size() == 3 && output.shape.size() == 3,
                      "Conv1D Direct requires rank-three activations and nine operand slots");
@@ -47,9 +47,9 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
             "Conv1D Direct requires an aligned-channel padding row or an INT8 DEQUANT scalar");
         SPINE_EXPECT(item.HasInput(6) && item.HasInput(7), "Conv1D Direct requires prepared scale and correction");
         const std::array<int, 3> block{ int(c.mb), int(c.nb), int(c.kb) };
-        kernel2d_ = sk::get_spe_direct_conv2d_quantize_channel_function(
-            options.arch, typeid(int8_t), typeid(int8_t), dequant_ ? typeid(float) : typeid(int8_t), block, 1,
-            { 1, int(kw) }, { 1, 1 }, { 1, 1 }, flags);
+        kernel2d_ = sk::get_spe_direct_conv2d_quantize_channel_function(options.arch, typeid(int8_t), typeid(int8_t),
+                                                                        detail::PointwiseType(output.dtype), block, 1,
+                                                                        { 1, int(kw) }, { 1, 1 }, { 1, 1 }, flags);
         SPINE_EXPECT(kernel2d_, "Conv1D Direct kernel unavailable");
         const auto layout = detail::PackTileLayout(inputs[0].dtype, c.mb, c.kb);
         pack_             = sk::get_spe_pack_function_v2(options.arch, layout);

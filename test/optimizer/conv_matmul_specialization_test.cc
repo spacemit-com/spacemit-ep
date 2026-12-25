@@ -91,18 +91,29 @@ TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
         caps.kernel_capabilities                       = cinn::backends::kSpeKernelIme2;
         const auto i8                                  = pir::Int8Type::get(pir::IrContext::Instance());
         const auto f32                                 = pir::Float32Type::get(pir::IrContext::Instance());
+        const auto f16                                 = pir::Float16Type::get(pir::IrContext::Instance());
         EXPECT_FALSE(
             cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 5, 5 }, { 1, 1 }, { 1, 1 }, 1, 48));
-        EXPECT_TRUE(
-            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 3, 3 }, { 1, 1 }, { 1, 1 }, 1, 48));
-        EXPECT_TRUE(
-            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 7, 7 }, { 2, 2 }, { 1, 1 }, 1, 48));
-        // K3 1D generalized 1xKW (kw >= 2, d in [1, 16]) supports both REQUANT and DEQUANT,
+        EXPECT_FALSE(
+            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, f32, { 5, 5 }, { 1, 1 }, { 1, 1 }, 1, 48));
+        EXPECT_FALSE(
+            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, f16, { 5, 5 }, { 1, 1 }, { 1, 1 }, 1, 48));
+        for (pir::Type out_ty : { pir::Type(i8), pir::Type(f32), pir::Type(f16) }) {
+            EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 3, 3 }, { 1, 1 }, { 1, 1 },
+                                                                         1, 48));
+            EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 3, 3 }, { 2, 2 }, { 1, 1 },
+                                                                         1, 48));
+            EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 7, 7 }, { 2, 2 }, { 1, 1 },
+                                                                         1, 48));
+        }
+        // K3 1D generalized 1xKW (kw >= 2, d in [1, 16]) supports REQUANT and FP32/FP16 DEQUANT,
         // while excluding kw=1, d>16, and depthwise/single-channel grouped conv (group > 1 && icg == 1).
         for (int64_t kw : { int64_t(2), int64_t(5), int64_t(11), int64_t(19) }) {
             for (int64_t d : { int64_t(1), int64_t(2), int64_t(6), int64_t(12), int64_t(16) }) {
                 EXPECT_TRUE(
                     cinn::hlir::framework::QueryDirectConvCapability(caps, i8, f32, { kw }, { 1 }, { d }, 1, 48));
+                EXPECT_TRUE(
+                    cinn::hlir::framework::QueryDirectConvCapability(caps, i8, f16, { kw }, { 1 }, { d }, 1, 48));
                 EXPECT_TRUE(
                     cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { kw }, { 1 }, { d }, 1, 48));
             }
@@ -115,7 +126,13 @@ TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
         caps.arch_info.fields.core_ext_info.fields.ime = 1;
         caps.arch_info.fields.vector_info              = 32;
         caps.kernel_capabilities                       = cinn::backends::kSpeKernelIme1;
-        EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 5 }, { 1 }, { 1 }, 1, 48));
+        for (pir::Type out_ty : { pir::Type(i8), pir::Type(f32), pir::Type(f16) }) {
+            EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 5 }, { 1 }, { 1 }, 1, 48));
+            EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 3, 3 }, { 1, 1 }, { 1, 1 },
+                                                                         1, 48));
+            EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 3, 3 }, { 2, 2 }, { 1, 1 },
+                                                                         1, 48));
+        }
         EXPECT_FALSE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 5 }, { 1 }, { 1 }, 64, 1));
     }
 
@@ -163,7 +180,7 @@ TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
         c.AddAttribute("pads", SpineDims{ 1, 1 });
         OptimizedGraph opt(b.Build(), data);
         const auto     caps = DefaultTestCapabilities();
-        const bool     dir  = caps.HasIme2() && caps.VlenBits() == 1024;
+        const bool     dir  = (caps.HasIme2() && caps.VlenBits() == 1024) || (caps.HasIme1() && caps.VlenBits() == 256);
         const auto     ops  = opt.Forward(dir ? "pd_op.conv1d_direct" : "pd_op.conv1d_im2col_mmt4d");
         ASSERT_EQ(ops.size(), 1u);
         EXPECT_EQ(ops.front()->attribute<pir::StrAttribute>("data_format").AsString(), "NWC");
@@ -195,7 +212,7 @@ TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
         b.AddNode("q", "QuantizeLinear", { "yf", "y_scale", "y_zero" }, { "y" });
         OptimizedGraph opt(b.Build(), data);
         const auto     caps = DefaultTestCapabilities();
-        const bool     dir  = caps.HasIme2() && caps.VlenBits() == 1024;
+        const bool     dir  = (caps.HasIme2() && caps.VlenBits() == 1024) || (caps.HasIme1() && caps.VlenBits() == 256);
         const auto     ops  = opt.Forward(dir ? "pd_op.conv1d_direct" : "pd_op.conv1d_im2col_mmt4d");
         ASSERT_EQ(ops.size(), 1u);
         EXPECT_EQ(opt.Prepared(dir ? "pd_op.conv1d_direct_pack_weight" : "pd_op.conv1d_mmt4d_pack_weight").size(), 1u);
@@ -220,6 +237,42 @@ TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
         OptimizedGraph opt(b.Build(), data);
         EXPECT_TRUE(opt.Forward("pd_op.conv1d_direct").empty());
         EXPECT_EQ(opt.Forward("pd_op.conv1d_im2col_mmt4d").size(), 1u);
+    }
+    // 4. 2D INT8 QDQ Conv 3x3 s1/s2 with FP32 and FP16 DEQUANT output selects conv2d_direct.
+    for (const auto out_dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        SpineGraphTestBuilder b("conv2d_direct_dequant");
+        InitializerData       data;
+        b.AddInput("x", { 1, 7, 7, 32 }, core::dtype::kInt8);
+        b.AddInitializer("w", { 32, 32, 3, 3 }, core::dtype::kInt8);
+        b.AddInitializer("b", { 32 }, core::dtype::kFloat32);
+        data["w"] = Bytes(std::vector<int8_t>(32 * 32 * 9, 1));
+        data["b"] = Bytes(std::vector<float>(32, 0.25f));
+        AddEncoding(b, data, "x", .25f, 3);
+        AddEncoding(b, data, "w", .125f, 0);
+        b.AddTensor("xf", { 1, 7, 7, 32 }, core::dtype::kFloat32);
+        b.AddTensor("wf", { 32, 32, 3, 3 }, core::dtype::kFloat32);
+        b.AddNode("xdq", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xf" });
+        b.AddNode("wdq", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wf" });
+        if (out_dtype == core::dtype::kFloat16) {
+            b.AddTensor("yf", { 1, 7, 7, 32 }, core::dtype::kFloat32);
+            b.AddOutput("y", { 1, 7, 7, 32 }, core::dtype::kFloat16);
+            auto & conv     = b.AddNode("conv", "Conv", { "xf", "wf", "b" }, { "yf" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+            b.AddNode("cast", "Cast", { "yf" }, { "y" }).AddAttribute("to", 10);
+        } else {
+            b.AddOutput("y", { 1, 7, 7, 32 }, core::dtype::kFloat32);
+            auto & conv     = b.AddNode("conv", "Conv", { "xf", "wf", "b" }, { "y" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+        }
+        OptimizedGraph opt(b.Build(), data);
+        const auto     caps = DefaultTestCapabilities();
+        const bool     dir  = (caps.HasIme2() && caps.VlenBits() == 1024) || (caps.HasIme1() && caps.VlenBits() == 256);
+        const auto     ops  = opt.Forward(dir ? "pd_op.conv2d_direct" : "pd_op.conv2d_im2col_mmt4d");
+        ASSERT_EQ(ops.size(), 1u);
+        EXPECT_EQ(pir::ValueDtype(ops.front()->result(0)).isa<pir::Float16Type>(), out_dtype == core::dtype::kFloat16);
+        EXPECT_EQ(pir::IntAttr(ops.front(), "epilogue"), 138);
     }
 }
 

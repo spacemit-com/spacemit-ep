@@ -1416,7 +1416,7 @@ N 不满时，使用跨步字节向量加载，只读取有效行列，再通过
 准备和原生路径适用条件见 [Default ConvAdd 融合](../../tile_compiler/qdq_representation.md#default-inplace-convadd)。
 
 - 公共 `spekernel::{scalar,ime2}` 提供 `spe_mmt4d_quantize<int8_t,int8_t,int8_t,spe_kernel_block_m16n32k16,false,
-  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` 和具有相同 dtype 与分块组合的 `spe_direct_conv2d_quantize_channel`，其中 slide_h=1，支持 3x3/s1、3x3/s2、5x5/s1、7x7/s2（REQUANT）以及通用 1xKW（`kw >= 2, stride=1`，支持 REQUANT INT8 和 DEQUANT FP32），膨胀率为 1。对应量化选择器仅在构建和目标均支持时选择公共 IME2，否则选择公共 scalar。i8 的 K 块为 16，f16 直接卷积的 K 块仍为 8。
+  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` 和具有相同 dtype 与分块组合的 `spe_direct_conv2d_quantize_channel`，其中 slide_h=1，支持 3x3/s1、3x3/s2、5x5/s1、7x7/s2 以及通用 1xKW（`kw >= 2, stride=1`），均提供 REQUANT INT8 和 DEQUANT FP32/FP16（`EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT`），膨胀率为 1；IME1（`8x16x8`）同样为 3x3/s1、3x3/s2、1x3/5/7/11 提供 REQUANT INT8 和 DEQUANT FP32/FP16。对应量化选择器仅在构建和目标均支持时选择公共 IME1/IME2，否则选择公共 scalar。i8 的 K 块为 16（IME2）/ 8（IME1），f16 直接卷积的 K 块仍为 8。
 - 同一选择器还支持已有的 `m16n32k16` 有符号 INT8 输入、FP16/FP32 输出的 `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT`（138）实例。
   即使输出为 FP16，偏置和缩放系数也使用 FP32。
   先计算 `(accumulator + column_correction) * scale + real_bias`，再做浮点限幅和输出转换。

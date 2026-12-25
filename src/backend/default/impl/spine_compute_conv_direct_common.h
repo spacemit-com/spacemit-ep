@@ -61,7 +61,8 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
         b_block_           = Multiply(Multiply(c.nb, c.kb), bytes_);
         b_row_             = Multiply(Multiply(kc_, Multiply(kh_, kw_)), b_block_);
         b_group_           = Multiply(nc_, b_row_);
-        const bool dequant = quantized_ && output.dtype == core::dtype::kFloat32 &&
+        const bool dequant = quantized_ &&
+                             (output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16) &&
                              (item.GetIntAttribute("epilogue") & (1u << sk::spe_epilogue_type::DEQUANT));
         epilogue_.Initialize(item, inputs, output.shape.back(), c.groups, c.nb, dequant);
         meta_bytes_ = epilogue_.MetadataBytes();

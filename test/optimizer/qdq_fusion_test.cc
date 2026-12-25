@@ -63,10 +63,10 @@ struct RealOutputConvGraph {
         w_s = { 5 * groups, 3 };
         w_s.insert(w_s.end(), rank, 3);
         const auto caps = DefaultTestCapabilities();
-        const bool dir  = dtype == core::dtype::kFloat32 && ((rank == 1 && caps.HasIme2() && caps.VlenBits() == 1024) ||
-                                                            (rank == 2 && caps.HasIme1() && caps.VlenBits() == 256));
-        algorithm       = "pd_op.conv" + std::to_string(rank) + (dir ? "d_direct" : "d_im2col_mmt4d");
-        pack            = "pd_op.conv" + std::to_string(rank) + (dir ? "d_direct_pack_weight" : "d_mmt4d_pack_weight");
+        const bool dir  = (rank == 1 || rank == 2) &&
+                         ((caps.HasIme2() && caps.VlenBits() == 1024) || (caps.HasIme1() && caps.VlenBits() == 256));
+        algorithm = "pd_op.conv" + std::to_string(rank) + (dir ? "d_direct" : "d_im2col_mmt4d");
+        pack      = "pd_op.conv" + std::to_string(rank) + (dir ? "d_direct_pack_weight" : "d_mmt4d_pack_weight");
         builder.AddInput("x", in_s, core::dtype::kInt8);
         builder.AddInitializer("w", w_s, core::dtype::kInt8);
         int64_t count = 1;

@@ -237,34 +237,59 @@ TEST(SpeKernelArtifactsTest, ConvPackAndDirectConvDispatch) {
     ExpectNs(
         SelectSpeDirectConv2dQuantizeNs(ime1, i8, f32, 8, 16, 8, 3, 3, 2, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
         SpeKernelScope::kSpeKernel, SpeKernelArch::kIme1);
+    ExpectNs(
+        SelectSpeDirectConv2dQuantizeNs(ime1, i8, f16, 8, 16, 8, 3, 3, 2, 2, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+        SpeKernelScope::kSpeKernel, SpeKernelArch::kIme1);
+    ExpectNs(
+        SelectSpeDirectConv2dQuantizeNs(ime1, i8, f16, 8, 16, 8, 1, 5, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+        SpeKernelScope::kSpeKernel, SpeKernelArch::kIme1);
     ExpectNs(SelectSpeDirectConv2dQuantizeNs(ime2, i8, i8, 16, 32, 16, 5, 5, 1, 1,
                                              EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
              SpeKernelScope::kSpeKernel, SpeKernelArch::kIme2);
+    for (int out_dt : { f32, f16 }) {
+        for (auto [k, s] : std::vector<std::pair<int, int>>{
+                 { 3, 1 },
+                 { 3, 2 },
+                 { 5, 1 },
+                 { 7, 2 }
+        }) {
+            ExpectNs(SelectSpeDirectConv2dQuantizeNs(ime2, i8, out_dt, 16, 32, 16, k, k, s, s,
+                                                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+                     SpeKernelScope::kSpeKernel, SpeKernelArch::kIme2);
+            ExpectNs(SelectSpeDirectConv2dQuantizeNs(scalar, i8, out_dt, 16, 32, 16, k, k, s, s,
+                                                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+                     SpeKernelScope::kSpeKernel, SpeKernelArch::kScalar);
+        }
+    }
     ExpectNs(SelectSpeDirectConv2dQuantizeNs(scalar, i8, f32, 8, 16, 8, 3, 3, 2, 2,
+                                             EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+             SpeKernelScope::kSpeKernel, SpeKernelArch::kScalar);
+    ExpectNs(SelectSpeDirectConv2dQuantizeNs(scalar, i8, f16, 8, 16, 8, 3, 3, 2, 2,
                                              EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
              SpeKernelScope::kSpeKernel, SpeKernelArch::kScalar);
     ExpectNs(SelectSpeDirectConv2dQuantizeNs(scalar, i8, i8, 16, 32, 16, 5, 5, 1, 1,
                                              EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
              SpeKernelScope::kSpeKernel, SpeKernelArch::kScalar);
-    EXPECT_THROW(SelectSpeDirectConv2dQuantizeNs(scalar, i8, f32, 16, 32, 16, 3, 3, 1, 1,
-                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+    EXPECT_THROW(SelectSpeDirectConv2dQuantizeNs(scalar, i8, f32, 16, 32, 16, 3, 3, 1, 1, EPILOGUE_TYPE_NONE),
                  std::invalid_argument);
 
-    // Generalized K3 1xKW (kw >= 2) DirectConv supports both DEQUANT and REQUANT via 2D interface,
+    // Generalized K3 1xKW (kw >= 2) DirectConv supports DEQUANT (FP32/FP16) and REQUANT via 2D interface,
     // and pack-slide inventory checks v2 layouts without a separate shuffle artifact.
     EXPECT_TRUE(SupportsSpePackSlide(1, 8, 8));
     EXPECT_TRUE(SupportsSpePackSlide(1, 16, 16));
     EXPECT_FALSE(SupportsSpePackSlide(1, 16, 32));
     for (int kw : { 2, 3, 5, 7, 11, 19 }) {
-        ExpectNs(SelectSpeDirectConv2dQuantizeNs(ime2, i8, f32, 16, 32, 16, 1, kw, 1, 1,
-                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
-                 SpeKernelScope::kSpeKernel, SpeKernelArch::kIme2);
+        for (int out_dt : { f32, f16 }) {
+            ExpectNs(SelectSpeDirectConv2dQuantizeNs(ime2, i8, out_dt, 16, 32, 16, 1, kw, 1, 1,
+                                                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+                     SpeKernelScope::kSpeKernel, SpeKernelArch::kIme2);
+            ExpectNs(SelectSpeDirectConv2dQuantizeNs(scalar, i8, out_dt, 16, 32, 16, 1, kw, 1, 1,
+                                                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+                     SpeKernelScope::kSpeKernel, SpeKernelArch::kScalar);
+        }
         ExpectNs(SelectSpeDirectConv2dQuantizeNs(ime2, i8, i8, 16, 32, 16, 1, kw, 1, 1,
                                                  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
                  SpeKernelScope::kSpeKernel, SpeKernelArch::kIme2);
-        ExpectNs(SelectSpeDirectConv2dQuantizeNs(scalar, i8, f32, 16, 32, 16, 1, kw, 1, 1,
-                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
-                 SpeKernelScope::kSpeKernel, SpeKernelArch::kScalar);
         ExpectNs(SelectSpeDirectConv2dQuantizeNs(scalar, i8, i8, 16, 32, 16, 1, kw, 1, 1,
                                                  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
                  SpeKernelScope::kSpeKernel, SpeKernelArch::kScalar);

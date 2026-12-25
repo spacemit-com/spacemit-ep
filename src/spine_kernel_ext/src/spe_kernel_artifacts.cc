@@ -4471,13 +4471,14 @@ bool SupportsSpeDirectConv2d(SpeKernelTarget target,
     const bool requant =
         out_dtype == DType(SpeKernelDType::kInt8) && epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
     const bool dequant =
-        out_dtype == DType(SpeKernelDType::kFloat32) && epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
+        (out_dtype == DType(SpeKernelDType::kFloat32) || out_dtype == DType(SpeKernelDType::kFloat16)) &&
+        epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
     const bool k1 = mb == 8 && nb == 16 && kb == 8 && (requant || dequant) &&
                     ((kh == 3 && kw == 3 && sh == sw && (sw == 1 || sw == 2)) ||
                      (kh == 1 && (kw == 3 || kw == 5 || kw == 7 || kw == 11) && sh == 1 && sw == 1));
     const bool k3_1d =
         mb == 16 && nb == 32 && kb == 16 && (requant || dequant) && kh == 1 && kw >= 2 && sh == 1 && sw == 1;
-    const bool k3_2d = mb == 16 && nb == 32 && kb == 16 && requant && kh == kw && sh == sw &&
+    const bool k3_2d = mb == 16 && nb == 32 && kb == 16 && (requant || dequant) && kh == kw && sh == sw &&
                        ((kw == 3 && (sw == 1 || sw == 2)) || (kw == 5 && sw == 1) || (kw == 7 && sw == 2));
     const bool k3 = k3_1d || k3_2d;
     if (dtype != DType(SpeKernelDType::kInt8) || (!k1 && !k3)) {
@@ -4487,10 +4488,12 @@ bool SupportsSpeDirectConv2d(SpeKernelTarget target,
         (k3 && SupportsKernelArch(target, SpeKernelArch::kIme2, 128))) {
         return true;
     }
-    // The wide 5x5 export, for example, has no scalar implementation.
-    return scalar_kernels::get_spe_direct_conv2d_quantize_channel_function(
-               0, typeid(int8_t), typeid(int8_t), requant ? typeid(int8_t) : typeid(float), { mb, nb, kb }, 1,
-               { kh, kw }, { sh, sw }, { 1, 1 }, epilogue) != nullptr;
+    const auto & out_type = out_dtype == DType(SpeKernelDType::kInt8)    ? typeid(int8_t) :
+                            out_dtype == DType(SpeKernelDType::kFloat16) ? typeid(_spe_fp16_) :
+                                                                           typeid(float);
+    return scalar_kernels::get_spe_direct_conv2d_quantize_channel_function(0, typeid(int8_t), typeid(int8_t), out_type,
+                                                                           { mb, nb, kb }, 1, { kh, kw }, { sh, sw },
+                                                                           { 1, 1 }, epilogue) != nullptr;
 }
 
 SpeKernelNs SelectSpeDirectConv2dQuantizeNs(SpeKernelTarget arch,

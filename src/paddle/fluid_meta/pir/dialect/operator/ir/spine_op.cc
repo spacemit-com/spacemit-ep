@@ -1675,8 +1675,10 @@ void Conv1dDirectOp::Build(pir::Builder &               builder,   // NOLINT
                       ::common::errors::InvalidArgument("pd_op.conv1d_direct input must be a dense tensor"));
     if (!output_dtype) output_dtype = input_type.dtype();
     const bool dequant = (epilogue & SpineEpilogue::kDequant) != 0;
-    PADDLE_ENFORCE_EQ(dequant ? (precision == "int8" && output_dtype.isa<pir::Float32Type>()) :
-                              output_dtype == input_type.dtype(), true,
+    PADDLE_ENFORCE_EQ(dequant ? (precision == "int8" &&
+                                 (output_dtype.isa<pir::Float16Type>() || output_dtype.isa<pir::Float32Type>())) :
+                                output_dtype == input_type.dtype(),
+                      true,
                       ::common::errors::InvalidArgument("Direct Conv output dtype must agree with its epilogue"));
     auto output_type = DenseTensorType::get(::pir::IrContext::Instance(), output_dtype,
                                             ::common::make_ddim(output_shape), input_type.data_layout(),
@@ -1762,8 +1764,10 @@ void Conv2dDirectOp::Build(pir::Builder &               builder,   // NOLINT
                       ::common::errors::InvalidArgument("pd_op.conv2d_direct input must be a dense tensor"));
     if (!output_dtype) output_dtype = input_type.dtype();
     const bool dequant = (epilogue & SpineEpilogue::kDequant) != 0;
-    PADDLE_ENFORCE_EQ(dequant ? (precision == "int8" && output_dtype.isa<pir::Float32Type>()) :
-                              output_dtype == input_type.dtype(), true,
+    PADDLE_ENFORCE_EQ(dequant ? (precision == "int8" &&
+                                 (output_dtype.isa<pir::Float16Type>() || output_dtype.isa<pir::Float32Type>())) :
+                                output_dtype == input_type.dtype(),
+                      true,
                       ::common::errors::InvalidArgument("Direct Conv output dtype must agree with its epilogue"));
     auto output_type = DenseTensorType::get(::pir::IrContext::Instance(), output_dtype,
                                             ::common::make_ddim(output_shape), input_type.data_layout(),

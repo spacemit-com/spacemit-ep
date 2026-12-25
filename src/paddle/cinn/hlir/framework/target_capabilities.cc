@@ -376,7 +376,7 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
         group <= 0 || group_input_channels <= 0) return std::nullopt;
     const bool integer = dtype.isa<::pir::Int8Type>();
     const bool requant = integer && output_dtype.isa<::pir::Int8Type>();
-    const bool dequant = integer && output_dtype.isa<::pir::Float32Type>();
+    const bool dequant = integer && (output_dtype.isa<::pir::Float32Type>() || output_dtype.isa<::pir::Float16Type>());
     const bool half = dtype.isa<::pir::Float16Type>() && output_dtype == dtype;
     const bool k1 = caps.HasIme1() && caps.VlenBits() == 256;
     const bool k3 = caps.HasIme2() && caps.VlenBits() == 1024;
@@ -391,12 +391,12 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
         // Depthwise / single-channel-per-group Conv1D belongs on DW/GDW or
         // ordinary paths rather than matrix-tiled Direct1D.
         if (group > 1 && group_input_channels == 1) return std::nullopt;
-        const bool narrow = k1 && requant && dilations[0] == 1;
+        const bool narrow = k1 && (dequant || requant) && dilations[0] == 1;
         const bool wide =
             k3 && (dequant || requant) && kernel_size[0] >= 2 && dilations[0] >= 1 && dilations[0] <= 16;
         if ((!narrow && !wide) || strides[0] != 1) return std::nullopt;
     } else {
-        if (!(k1 && (requant || dequant)) && !(k3 && (requant || half))) return std::nullopt;
+        if (!(k1 && (requant || dequant)) && !(k3 && (requant || dequant || half))) return std::nullopt;
         // Keep K5S1 on ordinary MMT4D, even on kits exporting IME2 Direct.
         if (kernel_size[0] != kernel_size[1] || strides[0] != strides[1] || kernel_size[0] == 5 ||
             dilations[0] != 1 || dilations[1] != 1) return std::nullopt;
