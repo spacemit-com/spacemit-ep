@@ -225,6 +225,8 @@ SpacemitEp::~SpacemitEp() {
 OrtStatus * ORT_API_CALL SpacemitEp::OnRunStartImpl(OrtEp * this_ptr, const OrtRunOptions * /*run_options*/) noexcept {
     auto & ep = *static_cast<SpacemitEp *>(this_ptr);
     try {
+#if defined(__riscv)
+        // A60 core IDs refer to the native K1 topology, not a simulated host backend.
         if (ep.info_.core_arch_info.fields.core_arch_id == SpineCoreArchID::CoreArchA60) {
             const ::spacemit::utils::spine_hash_set<int> common_core_ids = { 4, 5, 6, 7 };
             const int                                    cur_cpu         = sched_getcpu();
@@ -232,6 +234,7 @@ OrtStatus * ORT_API_CALL SpacemitEp::OnRunStartImpl(OrtEp * this_ptr, const OrtR
                 ::spacemit::utils::SetSchedAffinity({ 4, 5, 6, 7 });
             }
         }
+#endif
 
         if (ep.spine_profile_) {
             ep.spine_profile_start_points_[std::this_thread::get_id()] = ep.spine_profile_->StartPoint(0);
