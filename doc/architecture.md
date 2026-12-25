@@ -36,8 +36,7 @@ API，工具直接链接 ORT。`spine_frontend_onnxruntime` 静态目标包含 O
 | `src/core/`、`src/spine_kernel_ext/` | `spacemit::core` 等 | 公共运行时、硬件能力与扩展内核。 |
 
 `default` 是缺省执行后端，`tile_compiler` 是编译后端。MLIR 是可选构建路径。
-可选的 `spine_llm` 通过 `SPACEMIT_EP_BUILD_WITH_LLAMACPP` 构建，其中 vision 路径直接使用 ORT SDK。
-[配置参数参考](configuration_reference.md) · [LLM 构建](../src/llm/CMakeLists.txt)
+后端配置见[配置参数参考](configuration_reference.md)。
 
 算子插件仅保留[注册接口](../include/spacemit_ep_plugin.h)、[加载器](../src/framework/spacemit_plugin_loader.cc)
 和[注册表](../src/framework/spacemit_plugin_registry.cc)源码。它们与 ORT 的 EP 插件入口独立。

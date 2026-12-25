@@ -13,10 +13,6 @@ add_subdirectory(frontend)
 # The standalone runtime uses core and external SpeRT without CINN or the EP.
 add_subdirectory(epc_runtime)
 
-if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)
-  add_subdirectory(llm)
-endif()
-
 # The ORT adapter is built alongside the engine and standalone runtime.
 
 set(TARGET_NAME onnxruntime_ep_spacemit)

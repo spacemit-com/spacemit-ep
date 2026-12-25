@@ -107,10 +107,6 @@ MLIR 后端从 executor 的目标架构解析规范名称，向 `spine-graph-opt
 构建目录为 `build/<平台目录>/<config>`，平台目录依次为 `rv64`、`x86_64`、
 `rv64-clang` 或 `rv64-ohos`，可用 `SPACEMIT_EP_BUILD_ROOT` 指定构建根目录。
 
-```bash
-bash scripts/build.sh riscv64 Release -DSPACEMIT_EP_BUILD_WITH_LLAMACPP=ON
-```
-
 默认安装目录为 `build/<平台目录>/<config>/installed`，可用 `SPACEMIT_EP_INSTALL_DIR` 覆盖。
 构建完成后直接打包（未显式设置 `ONNXRUNTIME_INSTALL_DIR` 时自动复用本次构建记录的 SDK）：
 
@@ -159,7 +155,6 @@ git -C thirdparty/spine-kernel status --short
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE` | `ON` | 启用内核调试 Profile |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 启用详细 Profile |
 | `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR` | `OFF` | 在 x86 主机构建中启用可选 MLIR 后端 |
-| `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 集成 llama.cpp LLM 引擎 |
 | `SPACEMIT_EP_DEPS_SOURCE` | `AUTO` | 依赖下载源：`AUTO`（Nexus 优先自动回退外部源）、`NEXUS`（仅使用 Nexus）、`UPSTREAM`（仅使用外部源） |
 
 主项目固定构建 CINN 编译器、ONNX Runtime EP 和独立 EPC runtime，配置时自动获取匹配的预编译 ORT SDK（或使用 `ONNXRUNTIME_INSTALL_DIR` 覆盖）。

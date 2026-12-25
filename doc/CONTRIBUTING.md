@@ -116,7 +116,7 @@ Markdown 需要显式换行时，可使用 `<br>`，不要依赖会被 hook 清�
 - C++ 使用 C++17，命名遵循所在模块，代码标识符使用英文。注释重点解释原因、约束和边界条件。
 - 新代码放入职责对应的目录和命名空间，模块映射与边界见 [架构文档](architecture.md)。
 - `src/frontend/onnxruntime/` 内直接使用 ORT 公开 API；共享引擎模块不得依赖 ORT SDK 或适配层头文件。
-  可选 LLM vision 等独立 ORT 使用方按架构约定显式声明依赖。
+  独立 ORT 使用方按架构约定显式声明依赖。
 - CMake 通过目标显式声明依赖，避免向全局注入 include 路径和编译选项。
 - 引擎通用 STL 和 Abseil 头文件由 `src/utils/utils.h` 汇总；公共 SDK、独立 core、EPC runtime、
   kernel 等保持既有依赖边界，不为复用工具而引入整个引擎工具层。

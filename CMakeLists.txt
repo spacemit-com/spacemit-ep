@@ -39,7 +39,6 @@ option(SPACEMIT_EP_BUILD_DUMP_IO_TENSOR "build dump io tensor" ON)
 option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE "build kernel debug profile" ON)
 option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
        "build kernel debug profile with more details" OFF)
-option(SPACEMIT_EP_BUILD_WITH_LLAMACPP "build with llamacpp" OFF)
 option(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
        "build with in-process MLIR (spine-mlir) lowering" OFF)
 # The EPC runtime is always built; its wheel remains independently selectable.
@@ -187,12 +186,6 @@ add_subdirectory(src)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/onnxruntime_ep_spacemit_env.h
         DESTINATION ${SPACEMIT_EP_INSTALL_INCLUDEDIR})
 
-if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)
-  install(FILES src/llm/spine_llm_argparser.h src/llm/spine_llm_engine.h
-                src/llm/spine_vision_engine.h
-          DESTINATION ${SPACEMIT_EP_INSTALL_INCLUDEDIR})
-endif()
-
 # Install the public core/context and EPC runtime headers.
 spine_install_core_headers()
 install(FILES include/spacemit_epc.h
@@ -304,11 +297,6 @@ install(
 
 install(FILES tools/epc_imagenet_test/create_imagenet_test_list.py
         DESTINATION tools/epc_imagenet_test)
-
-if(SPACEMIT_EP_BUILD_WITH_LLAMACPP)
-  install(FILES src/llm/spine_llm_argparser.cc src/llm/spine_llm_engine.cc
-                src/llm/spine_vision_engine.cc DESTINATION samples)
-endif()
 
 # Build-tree and installed kits share the same architecture-specific layout.
 include(cmake/spine_ccpkg.cmake)
