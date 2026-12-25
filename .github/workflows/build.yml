@@ -29,6 +29,7 @@ concurrency:
 jobs:
   approve:
     name: Approve build
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -41,6 +42,11 @@ jobs:
   build:
     name: Build EP (${{ matrix.platform }})
     needs: approve
+    # A skipped approval is valid only for trusted pushes to main.
+    if: >-
+      ${{ !cancelled() && (needs.approve.result == 'success' ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+         needs.approve.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
