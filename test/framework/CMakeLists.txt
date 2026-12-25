@@ -9,7 +9,12 @@ spine_add_executable(
   tile_compiler_capability_test.cc)
 
 # Enforce public header namespace isolation on every framework test build.
-add_dependencies(${TARGET_FRAMEWORK_TEST_NAME} spacemit_plugin_header_check)
+add_dependencies(${TARGET_FRAMEWORK_TEST_NAME} spacemit_plugin_header_check
+                 onnxruntime_ep_spacemit)
+
+target_compile_definitions(
+  ${TARGET_FRAMEWORK_TEST_NAME}
+  PRIVATE SPACEMIT_EP_TEST_EP_LIB_PATH="$<TARGET_FILE:onnxruntime_ep_spacemit>")
 
 target_include_directories(
   ${TARGET_FRAMEWORK_TEST_NAME}

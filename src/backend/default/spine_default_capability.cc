@@ -561,14 +561,33 @@ bool SupportsResize(const framework::SpineNode & node, const framework::SpineGra
     const auto & in    = node.Input(0).Dim();
     const auto & out   = node.Output(0).Dim();
     const auto   rank  = in.size();
-    if (rank < 3 || rank > 5 || out.size() != rank || node.InputCount() != 3 || !node.Input(2).Exists() ||
-        !graph.IsConstantInitializer(node.Input(2).Name()) || node.Input(2).Type() != core::dtype::kFloat32 ||
-        node.Input(2).Dim() != core::SpineDims{ int64_t(rank) } || node.OutputCount() != 1 ||
-        node.Input(0).Type() != node.Output(0).Type() ||
+    if (rank < 3 || rank > 5 || out.size() != rank || node.InputCount() < 3 || node.InputCount() > 4 ||
+        node.OutputCount() != 1 || node.Input(0).Type() != node.Output(0).Type() ||
         (node.Input(0).Type() != core::dtype::kFloat32 && node.Input(0).Type() != core::dtype::kFloat16 &&
          node.Input(0).Type() != core::dtype::kInt8) ||
         in.front() != out.front() || in.back() != out.back()) {
         return false;
+    }
+    const auto is_empty_optional = [&](size_t index) {
+        return index >= node.InputCount() || !node.Input(index).Exists() ||
+               (graph.IsConstantInitializer(node.Input(index).Name()) &&
+                node.Input(index).Dim() == core::SpineDims{ 0 });
+    };
+    const bool has_scales = !is_empty_optional(2);
+    const bool has_sizes  = !is_empty_optional(3);
+    if (has_scales == has_sizes) {
+        return false;
+    }
+    if (has_scales) {
+        if (!graph.IsConstantInitializer(node.Input(2).Name()) || node.Input(2).Type() != core::dtype::kFloat32 ||
+            node.Input(2).Dim() != core::SpineDims{ int64_t(rank) }) {
+            return false;
+        }
+    } else {
+        if (!graph.IsConstantInitializer(node.Input(3).Name()) || node.Input(3).Type() != core::dtype::kInt64 ||
+            node.Input(3).Dim() != core::SpineDims{ int64_t(rank) }) {
+            return false;
+        }
     }
     for (size_t axis = 0; axis < rank; ++axis) {
         if (in[axis] <= 0 || out[axis] < in[axis] || out[axis] % in[axis]) {
@@ -597,8 +616,8 @@ bool SupportsResize(const framework::SpineNode & node, const framework::SpineGra
             return false;
         }
     }
-    // The capability view reorders shapes before layout propagation; scales
-    // still have their ONNX axis order. The importer validates their bytes
+    // The capability view reorders shapes before layout propagation; scales and
+    // sizes still have their ONNX axis order. The importer validates their bytes
     // after layout propagation has transformed the constant as well.
     return true;
 }

@@ -81,10 +81,16 @@ copy_libs_matching() {
     return $((matched == 0))
 }
 
-# 1. libspacemit_core.so* from installed SDK (fallback: build tree)
+# 1. libspacemit_core.so* and libonnxruntime_ep_spacemit.so* from installed SDK (fallback: build tree)
 if ! copy_libs_matching "$INSTALL_DIR/lib" 'libspacemit_core.so*'; then
     copy_libs_matching "$BUILD_DIR/src/spine_kernel_ext" 'libspacemit_core.so*' || {
         echo "ERROR: could not locate libspacemit_core.so* in $INSTALL_DIR/lib or $BUILD_DIR/src/spine_kernel_ext" >&2
+        exit 1
+    }
+fi
+if ! copy_libs_matching "$INSTALL_DIR/lib" 'libonnxruntime_ep_spacemit.so*'; then
+    copy_libs_matching "$BUILD_DIR/src" 'libonnxruntime_ep_spacemit.so*' || {
+        echo "ERROR: could not locate libonnxruntime_ep_spacemit.so* in $INSTALL_DIR/lib or $BUILD_DIR/src" >&2
         exit 1
     }
 fi
@@ -139,7 +145,7 @@ if [[ ! "$CORE_MAJOR" =~ ^[0-9]+$ ]]; then
     echo "ERROR: could not parse major version from VERSION_NUMBER: '$VERSION_STR'" >&2
     exit 1
 fi
-for required_so in "libspacemit_core.so.${CORE_MAJOR}" libonnxruntime.so.1 libspert.so.1; do
+for required_so in "libspacemit_core.so.${CORE_MAJOR}" "libonnxruntime_ep_spacemit.so" libonnxruntime.so.1 libspert.so.1; do
     if [[ ! -e "$STAGING/lib/$required_so" ]]; then
         echo "ERROR: missing required SONAME library in bundle: lib/$required_so" >&2
         exit 1
