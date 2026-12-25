@@ -249,6 +249,28 @@ TEST(SpeKernelArtifactsTest, ConvPackAndDirectConvDispatch) {
     EXPECT_THROW(SelectSpeDirectConv2dQuantizeNs(scalar, i8, f32, 16, 32, 16, 3, 3, 1, 1,
                                                  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
                  std::invalid_argument);
+
+    // Generalized K3 1xKW (kw >= 2) DirectConv supports both DEQUANT and REQUANT via 2D interface,
+    // and pack-slide inventory checks v2 layouts without a separate shuffle artifact.
+    EXPECT_TRUE(SupportsSpePackSlide(1, 8, 8));
+    EXPECT_TRUE(SupportsSpePackSlide(1, 16, 16));
+    EXPECT_FALSE(SupportsSpePackSlide(1, 16, 32));
+    for (int kw : { 2, 3, 5, 7, 11, 19 }) {
+        ExpectNs(SelectSpeDirectConv2dQuantizeNs(ime2, i8, f32, 16, 32, 16, 1, kw, 1, 1,
+                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+                 SpeKernelScope::kSpeKernel, SpeKernelArch::kIme2);
+        ExpectNs(SelectSpeDirectConv2dQuantizeNs(ime2, i8, i8, 16, 32, 16, 1, kw, 1, 1,
+                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
+                 SpeKernelScope::kSpeKernel, SpeKernelArch::kIme2);
+        ExpectNs(SelectSpeDirectConv2dQuantizeNs(scalar, i8, f32, 16, 32, 16, 1, kw, 1, 1,
+                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),
+                 SpeKernelScope::kSpeKernel, SpeKernelArch::kScalar);
+        ExpectNs(SelectSpeDirectConv2dQuantizeNs(scalar, i8, i8, 16, 32, 16, 1, kw, 1, 1,
+                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
+                 SpeKernelScope::kSpeKernel, SpeKernelArch::kScalar);
+    }
+    EXPECT_FALSE(
+        SupportsSpeDirectConv2d(ime2, i8, f32, 16, 32, 16, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT));
 }
 
 TEST(SpeKernelArtifactsTest, ConvTransposeDispatchAndCol2imPairs) {

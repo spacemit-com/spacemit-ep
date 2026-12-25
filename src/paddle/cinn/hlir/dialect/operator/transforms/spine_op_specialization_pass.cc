@@ -1471,10 +1471,15 @@ class OpSpecializationPass : public ::pir::Pass {
                 return;
             }
         }
-        const bool reduction = UseFp32ConvReduction(conv);
-        const auto direct = spatial == 1 && !reduction ? hlir::framework::QueryDirectConvCapability(
-            caps_, input_type.dtype(), output_dtype, kernel, strides, dilations, group, weight_shape[1]) :
-            std::optional<hlir::framework::DirectConvCapability>{};
+        const bool    reduction = UseFp32ConvReduction(conv);
+        const int64_t out_width =
+            spatial == 1 && output_shape.size() == 3U ? output_shape[format == "NCW" ? 2 : 1] : -1;
+        const bool slides = out_width < 0 || out_width > 1;
+        const auto direct = spatial == 1 && !reduction && slides ?
+                                hlir::framework::QueryDirectConvCapability(
+                                    caps_, input_type.dtype(), output_dtype, kernel, strides, dilations, group,
+                                    weight_shape[1]) :
+                                std::optional<hlir::framework::DirectConvCapability>{};
         if (direct && !std::getenv("SPINE_DISABLE_DIRECT_CONV")) {
             const auto & t = direct->tile;
             auto packed = builder.Build<::paddle::dialect::Conv1dDirectPackWeightOp>(weight, t.nb, t.kb, group);

@@ -384,7 +384,7 @@ Direct 导出的内核仍可用，一维 K1 KW5 S1 不受影响。该优化还�
 只有权重和特征打包均可用时才选择 Direct。Direct 候选不可用时，普通 MMT4D 路径仍可参与选择。
 
 共用 Stage2 还定义了使用 NWC/NCW 三阶激活的 `pd_op.conv1d_direct`，以及生成 `[G,NC,KC,KW,NB,KB]` 的 `pd_op.conv1d_direct_pack_weight`。
-K1 静态 INT8 使用现有 1xKW Direct2D ABI，K3 的 INT8 转 FP32 使用现有 Direct1D ABI 和按膨胀余数打包的方式。
+K1 静态 INT8（KW3/5/7/11、D1）和 K3 INT8（`KW >= 2`、`D ∈ [1, 16]`，支持 REQUANT INT8 和 DEQUANT FP32）统一复用 `spe_direct_conv2d_quantize_channel` 的 `1xKW` ABI，并按膨胀余数逐组调用 `spe_pack_v2` / `spe_pack_slide_v2` 打包特征；单输入通道分组卷积（`group > 1 && icg == 1`，即 DW/GDW）及静态输出宽为 1（无滑窗复用）的一维卷积不进入 Direct1D。
 Default 有按宽度处理的消费者。
 与一维 MMT4D 一样，TileCompiler 下游仍不支持一维调度和 lowering，必须在不支持算子的边界报错，不能将其解释为四阶算子。
 

@@ -1342,19 +1342,6 @@ SpeKernelNs SelectSpeConv2dDirectPackWeightNs(SpeKernelTarget, int dtype, int nb
     return Extension();
 }
 
-bool SupportsSpeConv1dDirectPack(int mb, int kb, int dilation) {
-    using namespace mlir::speir;
-    if (mb != kb || (mb != 8 && mb != 16)) {
-        return false;
-    }
-    const auto & layout = mb == 8 ? typeid(PackedPtr<std::array<std::byte, 1>, Tile2D<8, 8>>) :
-                                    typeid(PackedPtr<std::array<std::byte, 1>, Tile2D<16, 16>>);
-    return scalar_kernels::get_spe_pack_function_v2(0, layout) &&
-           scalar_kernels::get_spe_pack_slide_function_v2(0, layout) &&
-           (dilation == 1 ||
-            (dilation > 1 && scalar_kernels::get_spe_pack_slide_shuffle_function(0, 1, 1, mb, kb, false, false)));
-}
-
 bool SupportsSpeConv2dDirectPack(int dtype, int mb, int kb) {
     return (dtype == DType(SpeKernelDType::kFloat16) && mb == 16 && kb == 8) ||
            (dtype == DType(SpeKernelDType::kInt8) && ((mb == 16 && kb == 16) || (mb == 8 && kb == 8)));
@@ -2106,6 +2093,11 @@ bool SupportsSpePack(SpeKernelTarget target, int bytes, int mb, int nb, bool per
     }
     const auto layout = PackLayoutTypeIndex(bytes, mb, nb, perm_inner, perm_outer);
     return layout != typeid(void) && scalar_kernels::get_spe_pack_function_v2(0, layout) != nullptr;
+}
+
+bool SupportsSpePackSlide(int bytes, int mb, int nb) {
+    const auto layout = PackLayoutTypeIndex(bytes, mb, nb, false, false);
+    return layout != typeid(void) && scalar_kernels::get_spe_pack_slide_function_v2(0, layout) != nullptr;
 }
 
 SpeKernelNs SelectSpeMmt4dNs(SpeKernelTarget arch,
@@ -4483,8 +4475,11 @@ bool SupportsSpeDirectConv2d(SpeKernelTarget target,
     const bool k1 = mb == 8 && nb == 16 && kb == 8 && (requant || dequant) &&
                     ((kh == 3 && kw == 3 && sh == sw && (sw == 1 || sw == 2)) ||
                      (kh == 1 && (kw == 3 || kw == 5 || kw == 7 || kw == 11) && sh == 1 && sw == 1));
-    const bool k3 = mb == 16 && nb == 32 && kb == 16 && requant && kh == kw && sh == sw &&
-                    ((kw == 3 && (sw == 1 || sw == 2)) || (kw == 5 && sw == 1) || (kw == 7 && sw == 2));
+    const bool k3_1d =
+        mb == 16 && nb == 32 && kb == 16 && (requant || dequant) && kh == 1 && kw >= 2 && sh == 1 && sw == 1;
+    const bool k3_2d = mb == 16 && nb == 32 && kb == 16 && requant && kh == kw && sh == sw &&
+                       ((kw == 3 && (sw == 1 || sw == 2)) || (kw == 5 && sw == 1) || (kw == 7 && sw == 2));
+    const bool k3 = k3_1d || k3_2d;
     if (dtype != DType(SpeKernelDType::kInt8) || (!k1 && !k3)) {
         return false;
     }
@@ -4496,11 +4491,6 @@ bool SupportsSpeDirectConv2d(SpeKernelTarget target,
     return scalar_kernels::get_spe_direct_conv2d_quantize_channel_function(
                0, typeid(int8_t), typeid(int8_t), requant ? typeid(int8_t) : typeid(float), { mb, nb, kb }, 1,
                { kh, kw }, { sh, sw }, { 1, 1 }, epilogue) != nullptr;
-}
-
-bool SupportsSpeDirectConv1dDequant(int mb, int nb, int kb, int kw, uint64_t epilogue) {
-    return scalar_kernels::get_spe_direct_conv1d_quantize_channel_function(
-               0, typeid(int8_t), typeid(int8_t), typeid(float), { mb, nb, kb }, kw, epilogue) != nullptr;
 }
 
 SpeKernelNs SelectSpeDirectConv2dQuantizeNs(SpeKernelTarget arch,

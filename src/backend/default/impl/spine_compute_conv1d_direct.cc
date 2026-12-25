@@ -12,8 +12,9 @@ namespace {
 namespace sk = mlir::speir::spekernel;
 using core::SpineDims;
 
-// Rank-one scheduling keeps M on output width. The K1 static path reuses the
-// existing 1xKW Direct2D kernel; K3 dequant uses the genuine Direct1D kernel.
+// Rank-one scheduling keeps M on output width. Both narrow (K1) and wide (K3)
+// paths call the unified 1xKW spe_direct_conv2d_quantize_channel interface and
+// pack per-dilation residues with spe_pack_v2 / spe_pack_slide_v2.
 class SpineConv1dDirectDispatch final : public ComputeDispatch {
   public:
     SpineConv1dDirectDispatch(const OperatorItem &                 item,
@@ -38,13 +39,14 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         const bool wide  = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA100 && options.vector_bits == 1024;
         const auto flags = item.GetIntAttribute("epilogue");
         const auto kw = c.kernel[0], dilation = c.dilations[0];
-        SPINE_EXPECT(
-            (narrow && output.dtype == core::dtype::kInt8 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT &&
-             (kw == 3 || kw == 5 || kw == 7 || kw == 11) && dilation == 1 && c.mb == 8 && c.nb == 16 && c.kb == 8) ||
-                (wide && dequant_ && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT &&
-                 (kw == 3 || kw == 7 || kw == 11) && (dilation == 1 || dilation == 3 || dilation == 5) && c.mb == 16 &&
-                 c.nb == 32 && c.kb == 16),
-            "Conv1D Direct tuple is outside the legacy kernel contract");
+        const bool requant_epilogue =
+            output.dtype == core::dtype::kInt8 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        const bool dequant_epilogue = dequant_ && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
+        SPINE_EXPECT((narrow && requant_epilogue && (kw == 3 || kw == 5 || kw == 7 || kw == 11) && dilation == 1 &&
+                      c.mb == 8 && c.nb == 16 && c.kb == 8) ||
+                         (wide && (dequant_epilogue || requant_epilogue) && kw >= 2 && dilation >= 1 &&
+                          dilation <= 16 && c.mb == 16 && c.nb == 32 && c.kb == 16),
+                     "Conv1D Direct tuple is outside the kernel contract");
         ic_  = inputs[0].shape.back();
         oc_  = output.shape.back();
         icg_ = ic_ / c.groups;
@@ -57,31 +59,18 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
             "Conv1D Direct requires an aligned-channel padding row or an INT8 DEQUANT scalar");
         SPINE_EXPECT(item.HasInput(6) && item.HasInput(7), "Conv1D Direct requires prepared scale and correction");
         const std::array<int, 3> block{ int(c.mb), int(c.nb), int(c.kb) };
-        if (dequant_) {
-            kernel1d_ = sk::get_spe_direct_conv1d_quantize_channel_function(
-                options.arch, typeid(int8_t), typeid(int8_t), typeid(float), block, kw, flags);
-            SPINE_EXPECT(kernel1d_, "Conv1D Direct dequant kernel unavailable");
-        } else {
-            kernel2d_ = sk::get_spe_direct_conv2d_quantize_channel_function(options.arch, typeid(int8_t),
-                                                                            typeid(int8_t), typeid(int8_t), block, 1,
-                                                                            { 1, int(kw) }, { 1, 1 }, { 1, 1 }, flags);
-            SPINE_EXPECT(kernel2d_, "Conv1D Direct requant kernel unavailable");
-        }
+        kernel2d_ = sk::get_spe_direct_conv2d_quantize_channel_function(
+            options.arch, typeid(int8_t), typeid(int8_t), dequant_ ? typeid(float) : typeid(int8_t), block, 1,
+            { 1, int(kw) }, { 1, 1 }, { 1, 1 }, flags);
+        SPINE_EXPECT(kernel2d_, "Conv1D Direct kernel unavailable");
         const auto layout = detail::PackTileLayout(inputs[0].dtype, c.mb, c.kb);
         pack_             = sk::get_spe_pack_function_v2(options.arch, layout);
         slide_            = sk::get_spe_pack_slide_function_v2(options.arch, layout);
-        scalar_slide_     = sk::get_spe_pack_slide_function_v2(0, layout);
-        SPINE_EXPECT(pack_ && slide_ && scalar_slide_, "Conv1D Direct packing artifact unavailable");
-        if (dilation > 1) {
-            shuffle_        = sk::get_spe_pack_slide_shuffle_function(options.arch, 1, 1, c.mb, c.kb, false, false);
-            scalar_shuffle_ = sk::get_spe_pack_slide_shuffle_function(0, 1, 1, c.mb, c.kb, false, false);
-            SPINE_EXPECT(shuffle_ && scalar_shuffle_, "Conv1D Direct dilation requires shuffle packing");
-        }
+        SPINE_EXPECT(pack_ && slide_, "Conv1D Direct packing artifact unavailable");
         b_block_ = detail::Multiply(c.nb, c.kb);
         b_row_   = detail::Multiply(detail::Multiply(kc_, kw), b_block_);
         b_group_ = detail::Multiply(detail::CeilDivide(n_, c.nb), b_row_);
         epilogue_.Initialize(item, inputs, oc_, c.groups, c.nb, dequant_);
-        shuffle_pad_bytes_ = epilogue_.HasScalarPad() && c.dilations[0] > 1 ? detail::Multiply(kc_, c.kb) : 0;
     }
 
     std::string_view Name() const override { return "conv1d_direct_int8"; }
@@ -131,22 +120,16 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                          detail::BufferData(inputs[6]) && detail::BufferData(inputs[7]) && workspace &&
                          detail::BufferData(outputs[0]) && (!has_bias_ || detail::BufferData(inputs[2])),
                      "Conv1D Direct runtime storage is missing");
-        const auto & c         = config_;
-        const auto & p         = schedule_;
-        auto *       scratch   = static_cast<uint8_t *>(workspace) + worker_id * p.worker_bytes;
-        auto *       shared    = context ? static_cast<uint8_t *>(context->shared_buffer().data) : nullptr;
-        const bool   tcm       = detail::CanUseDenseTcm(p.tcm, shared, context ? context->shared_buffer().size : 0);
-        auto *       a         = tcm && p.tcm.a_offset >= 0 ? shared + p.tcm.a_offset : scratch;
-        auto *       b         = tcm && p.tcm.b_offset >= 0 ? shared + p.tcm.b_offset : nullptr;
-        auto *       metadata  = tcm && p.tcm.bias_offset >= 0 ? shared + p.tcm.bias_offset : scratch + p.bias_offset;
-        const auto   out_bytes = output_layout_.element_bytes;
-        const auto   width     = output_layout_.shape[1];
-        void *       pad       = detail::BufferData(inputs[5]);
-        if (shuffle_pad_bytes_) {
-            // The dilation shuffle selects a whole padding row for missing input positions.
-            pad = std::memset(scratch + p.worker_bytes - shuffle_pad_bytes_, *static_cast<const uint8_t *>(pad),
-                              shuffle_pad_bytes_);
-        }
+        const auto & c        = config_;
+        const auto & p        = schedule_;
+        auto *       scratch  = static_cast<uint8_t *>(workspace) + worker_id * p.worker_bytes;
+        auto *       shared   = context ? static_cast<uint8_t *>(context->shared_buffer().data) : nullptr;
+        const bool   tcm      = detail::CanUseDenseTcm(p.tcm, shared, context ? context->shared_buffer().size : 0);
+        auto *       a        = tcm && p.tcm.a_offset >= 0 ? shared + p.tcm.a_offset : scratch;
+        auto *       b        = tcm && p.tcm.b_offset >= 0 ? shared + p.tcm.b_offset : nullptr;
+        auto *       metadata = tcm && p.tcm.bias_offset >= 0 ? shared + p.tcm.bias_offset : scratch + p.bias_offset;
+        const auto   width    = output_layout_.shape[1];
+        void *       pad      = detail::BufferData(inputs[5]);
         for (int64_t group = range.group_begin; group < c.groups; group += range.group_step) {
             epilogue_.CopyGroup(metadata, group, inputs);
             auto ep = epilogue_.Bind(inputs, 0, c.nb, metadata);
@@ -172,22 +155,17 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                     previous_n = n;
                     auto * out = const_cast<uint8_t *>(static_cast<const uint8_t *>(detail::BufferData(outputs[0]))) +
                                  output_layout_.Offset((batch * width + m) * oc_ + group * n_ + n);
-                    if (dequant_) {
-                        for (int64_t r = 0; r < c.dilations[0]; ++r) {
-                            const auto count = mt > r ? detail::CeilDivide(mt - r, c.dilations[0]) : 0;
-                            if (!count) {
-                                continue;
-                            }
-                            kernel1d_(a + r * residue_bytes, 0, { residue_bytes, a_mc, c.mb * c.kb }, weight, 0,
-                                         { b_row_, b_block_ }, out + r * output_layout_.strides[1], 0,
-                                         { output_layout_.strides[0], c.dilations[0] * output_layout_.strides[1] }, 1,
-                                         count, nt, icg_, m + r, n, &ep);
+                    for (int64_t r = 0; r < c.dilations[0]; ++r) {
+                        const auto count = mt > r ? detail::CeilDivide(mt - r, c.dilations[0]) : 0;
+                        if (!count) {
+                            continue;
                         }
-                    } else {
-                        kernel2d_(a, 0, { residue_bytes, residue_bytes, a_mc, c.mb * c.kb }, weight, 0,
-                                     { b_row_, c.kernel[0] * b_block_, c.kernel[0] * b_block_, b_block_ }, out, 0,
-                                     { output_layout_.strides[0], output_layout_.strides[0], output_layout_.strides[1] },
-                                     1, 1, mt, nt, icg_, m, n, &ep);
+                        kernel2d_(a + r * residue_bytes, 0, { residue_bytes, residue_bytes, a_mc, c.mb * c.kb }, weight,
+                                     0, { b_row_, c.kernel[0] * b_block_, c.kernel[0] * b_block_, b_block_ },
+                                     out + r * output_layout_.strides[1], 0,
+                                     { output_layout_.strides[0], output_layout_.strides[0],
+                                    c.dilations[0] * output_layout_.strides[1] },
+                                     1, 1, count, nt, icg_, m + r, n, &ep);
                     }
                 };
                 if (p.order == detail::DenseLoopOrder::MN) {
@@ -212,7 +190,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         // IME kernels read full output panels plus sliding lookahead, even for
         // masked output tails. Every dilation residue owns its physical guard.
         const auto count     = detail::CeilDivide(m, config_.dilations[0]);
-        const auto lookahead = dequant_ ? 1 : detail::CeilDivide(config_.kernel[0] - 1, config_.mb);
+        const auto lookahead = detail::CeilDivide(config_.kernel[0] - 1, config_.mb);
         return detail::Add(detail::CeilDivide(count, config_.mb), lookahead);
     }
 
@@ -267,7 +245,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                              detail::DenseLoopOrder::NM :
                              detail::DenseLoopOrder::MN;
         p.bias_offset  = p.a_bytes;
-        p.worker_bytes = detail::Align(detail::Add(detail::Add(p.a_bytes, metadata), shuffle_pad_bytes_));
+        p.worker_bytes = detail::Align(detail::Add(p.a_bytes, metadata));
         p.workspace_bytes = detail::Multiply(p.worker_bytes, p.workers);
     }
 
@@ -280,39 +258,40 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                int64_t                         residue_bytes,
                uint8_t *                       output,
                void *                          pad) const {
-        const auto & c         = config_;
-        const auto   dilation  = c.dilations[0];
-        const auto   start     = m - left_pad_;
-        const auto   span      = detail::Add(count, detail::Multiply(c.kernel[0] - 1, dilation));
-        const auto   first     = std::clamp<int64_t>(start, 0, input_layout_.shape[1]);
-        const auto   end       = start > 0 ? detail::Add(start, span) : span + start;
-        const auto   available = std::max<int64_t>(0, std::min(input_layout_.shape[1], end) - first);
-        if (!available) {
-            sk::scalar::spe_fill_n<1>(output, detail::Multiply(residue_bytes, dilation), pad);
-            return;
-        }
-        auto * input = const_cast<uint8_t *>(static_cast<const uint8_t *>(detail::BufferData(inputs[0]))) +
-                       (batch * input_layout_.strides[0] + first * input_layout_.strides[1] + group * icg_);
-        const auto                   a_mc = detail::Multiply(kc_, detail::Multiply(c.mb, c.kb));
-        const std::array<int64_t, 2> in_stride{ input_layout_.strides[1], 1 }, out_stride{ a_mc, c.mb * c.kb };
+        const auto & c        = config_;
+        const auto   dilation = c.dilations[0];
+        const auto   iw       = input_layout_.shape[1];
+        const auto   start    = m - left_pad_;
+        const auto   a_mc     = detail::Multiply(kc_, detail::Multiply(c.mb, c.kb));
+        const auto * in_base  = static_cast<const uint8_t *>(detail::BufferData(inputs[0])) +
+                               batch * input_layout_.strides[0] + group * icg_;
+        const std::array<int64_t, 2> in_stride{ detail::Multiply(input_layout_.strides[1], dilation), 1 };
+        const std::array<int64_t, 2> out_stride{ a_mc, c.mb * c.kb };
         const std::array<int64_t, 4> out_size{ mc, kc_, c.mb, c.kb };
-        const auto                   left = start < 0 ? -start : 0;
-        if (dilation > 1) {
-            std::array<sk::MemRef2D, 5>           destinations{};
-            std::array<std::array<int64_t, 4>, 5> sizes{};
-            for (int64_t r = 0; r < dilation; ++r) {
-                destinations[r].ptr    = output + r * residue_bytes;
-                destinations[r].stride = out_stride;
-                sizes[r]               = out_size;
+
+        for (int64_t r = 0; r < dilation; ++r) {
+            const auto out_r = count > r ? detail::CeilDivide(count - r, dilation) : 0;
+            if (!out_r) {
+                continue;
             }
-            const auto & shuffle = detail::CeilDivide(left, dilation) > c.mb ? scalar_shuffle_ : shuffle_;
-            shuffle(input, 0, in_stride, destinations.data(), { available, icg_ }, sizes.data(), { left, 0 }, dilation,
-                    pad);
-        } else if (left) {
-            const auto & slide = left > c.mb ? scalar_slide_ : slide_;
-            slide(input, 0, in_stride, output, 0, out_stride, { available, icg_ }, out_size, { left, 0 }, pad);
-        } else {
-            pack_(input, 0, in_stride, output, 0, out_stride, { available, icg_ }, out_size, pad);
+            uint8_t *  dest       = output + r * residue_bytes;
+            const auto row_start  = start + r;
+            const auto group_left = row_start < 0 ? detail::CeilDivide(-row_start, dilation) : 0;
+            const auto first_pos  = row_start + detail::Multiply(group_left, dilation);
+            const auto total_rows = detail::Add(out_r, c.kernel[0] - 1);
+            if (group_left >= total_rows || first_pos >= iw) {
+                sk::scalar::spe_fill_n<1>(dest, residue_bytes, pad);
+                continue;
+            }
+            const auto avail_in        = detail::CeilDivide(iw - first_pos, dilation);
+            const auto group_available = std::min(avail_in, total_rows - group_left);
+            auto *     input           = const_cast<uint8_t *>(in_base + first_pos * input_layout_.strides[1]);
+            if (group_left) {
+                slide_(input, 0, in_stride, dest, 0, out_stride, { group_available, icg_ }, out_size, { group_left, 0 },
+                       pad);
+            } else {
+                pack_(input, 0, in_stride, dest, 0, out_stride, { group_available, icg_ }, out_size, pad);
+            }
         }
     }
 
@@ -320,13 +299,10 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
     const std::string         padding_algorithm_;
     detail::AlgorithmEpilogue epilogue_;
     const bool                dequant_, has_bias_;
-    int64_t                   shuffle_pad_bytes_{ 0 };
     int64_t ic_{ 0 }, oc_{ 0 }, icg_{ 0 }, n_{ 0 }, kc_{ 0 }, b_block_{ 0 }, b_row_{ 0 }, b_group_{ 0 };
-    sk::spe_direct_conv1d_quantize_channel_function_def kernel1d_;
-    sk::spe_direct_conv2d_function_def                  kernel2d_;
-    sk::spe_pack_function_def                           pack_;
-    sk::spe_pack_slide_function_def                     slide_, scalar_slide_;
-    sk::spe_pack_slide_shuffle_function_def             shuffle_, scalar_shuffle_;
+    sk::spe_direct_conv2d_function_def kernel2d_;
+    sk::spe_pack_function_def          pack_;
+    sk::spe_pack_slide_function_def    slide_;
 
     TensorLayout          input_layout_, output_layout_;
     detail::DenseSchedule schedule_;
