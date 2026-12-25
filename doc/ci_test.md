@@ -210,7 +210,7 @@ python3 test/ci_test/common/report.py \
 
 ## GitHub Actions 单元测试流水线
 
-[Build EP](../.github/workflows/build.yml) 在 `approve`（`build-approval` 人工审批）和三平台 `build` 完成后，
+[Build EP](../.github/workflows/build.yml) 在三平台 `build` 完成后（除 `main` 推送外，构建前需通过 `build-approval` 人工审批），
 直接消费 `build` 产出的自包含单元测试包，在 **x86_64** 与 **K3 riscv64** 上执行 C++ 单元测试（不含 E2E 模型）：
 
 - **`build` 阶段打包**：对 `x86_64` 与 `riscv64` 打开 `-DSPACEMIT_EP_BUILD_TESTS=ON`，通过
@@ -241,7 +241,7 @@ python3 test/ci_test/common/report.py \
 | 每周一北京时间 03:17、手动勾选 `clean_build` | fast | 不读取或写入，也不启用编译器 launcher |
 | 发布 GitHub Release | full | 同上 |
 
-所有 Build EP 触发方式仍需 `build-approval` 审批。工具链压缩包沿用单独的 SHA-256 校验与缓存。
+仅 `main` 推送免 `build-approval` 审批，其余 Build EP 触发方式仍需人工审批。工具链压缩包沿用单独的 SHA-256 校验与缓存。
 首次运行或缓存恢复失败时从源码构建，ccache 安装失败时回退到常规编译。
 
 编译缓存按运行系统、架构、目标平台、测试开关、编译器、工具链、SDK 依赖和构建参数隔离。
@@ -318,9 +318,9 @@ job 超时默认不执行 `after_script`，需根据完整矩阵耗时设置 `RU
 
 ## GitHub Actions 常规构建审批
 
-[Build EP](../.github/workflows/build.yml) 在面向 `main` 的 PR、推送到 `main` 或手动运行时，
-先等待一名仓库管理员批准。管理员在运行页点击 **Review deployments**，选择 `build-approval`，
-再点击 **Approve and deploy**。一次批准即可启动三个平台的 SDK 构建。
+[Build EP](../.github/workflows/build.yml) 在推送到 `main` 时自动启动构建和单元测试，无需人工审批。
+面向 `main` 的 PR、手动、定期和 GitHub Release 触发的 Build EP 仍先等待一名仓库管理员批准。
+管理员在运行页点击 **Review deployments**，选择 `build-approval`，再点击 **Approve and deploy**。一次批准即可启动三个平台的 SDK 构建。
 [Pre-commit](../.github/workflows/pre-commit.yml) 独立运行，无需审批。
 
 同一 PR 或 `main` 上的新提交会取消旧的等待或构建任务。每次手动运行单独审批，互不取消。
