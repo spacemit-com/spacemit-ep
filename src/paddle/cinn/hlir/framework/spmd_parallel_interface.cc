@@ -503,7 +503,19 @@ class ConvTransposeSpmdParallelInterface : public SpmdParallelInterface {
 class ConvAlgorithmSpmdParallelInterface : public SpmdParallelInterface {
   public:
     OpTileAccess DescribeTileAccess(const ::pir::Operation & op, const LogicalShapeTable & shapes) const override {
-        return DescribeWindowAccess(op, shapes, true, true);
+        auto result = DescribeWindowAccess(op, shapes, true, true);
+        if (op.isa<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>()) {
+            for (auto & read : result.tensor_reads) {
+                if (read.operand_index == ::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp::kResidual) {
+                    PADDLE_ENFORCE_EQ(read.input_axes.size(), 4U,
+                                      ::common::errors::InvalidArgument("conv_with_binary residual must have rank four"));
+                    for (int64_t axis = 0; axis < 4; ++axis) {
+                        read.input_axes[static_cast<std::size_t>(axis)] = MappedAxis(axis);
+                    }
+                }
+            }
+        }
+        return result;
     }
 };
 
@@ -619,6 +631,14 @@ class MatmulMmt4dSpmdParallelInterface : public SpmdParallelInterface {
             } else if (read.operand_index == 2) {
                 PADDLE_ENFORCE_EQ(read.input_axes.size(), 1U,
                                   ::common::errors::InvalidArgument("packed matmul bias must have logical [N] shape"));
+            } else if (op.isa<::paddle::dialect::MatmulMmt4dConstantWithBinaryOp>() &&
+                       read.operand_index == ::paddle::dialect::MatmulMmt4dConstantWithBinaryOp::kResidual) {
+                PADDLE_ENFORCE_EQ(read.input_axes.size(), output.size(),
+                                  ::common::errors::InvalidArgument(
+                                      "packed matmul residual rank must match the result"));
+                for (int64_t axis = 0; axis < rank; ++axis) {
+                    read.input_axes[static_cast<std::size_t>(axis)] = MappedAxis(axis);
+                }
             }
         }
         // The packed RHS uses floor(N/nb), outside the integer-affine feature
@@ -870,6 +890,8 @@ struct SpmdInterfaceRegistrar {
         // rather than tile an op whose algorithm was never chosen.
         RegisterSpmdParallelInterface("conv2d_transpose_mmt4d", std::make_unique<ConvTransposeSpmdParallelInterface>());
         RegisterSpmdParallelInterface("conv2d_im2col_mmt4d", std::make_unique<ConvAlgorithmSpmdParallelInterface>());
+        RegisterSpmdParallelInterface("conv2d_im2col_mmt4d_with_binary",
+                                      std::make_unique<ConvAlgorithmSpmdParallelInterface>());
         // The expanded form's window semantics are the same as the general
         // im2col conv's (stride/pad/kernel expand the output tile into the
         // input receptive field); its zero paddings and expanded kernel width
@@ -891,6 +913,8 @@ struct SpmdInterfaceRegistrar {
         // Q/DQ pair it replaces; its four encoding scalars stay full reads.
         RegisterSpmdParallelInterface("requantize_linear", std::make_unique<QuantizationSpmdParallelInterface>());
         RegisterSpmdParallelInterface("matmul_mmt4d_constant", std::make_unique<MatmulMmt4dSpmdParallelInterface>());
+        RegisterSpmdParallelInterface("matmul_mmt4d_constant_with_binary",
+                                      std::make_unique<MatmulMmt4dSpmdParallelInterface>());
         RegisterSpmdParallelInterface("matmul_mmt4d", std::make_unique<MatmulSpmdParallelInterface>());
         for (const char * name : { "conv2d_transpose_mmt4d_pack_weight", "conv2d_mmt4d_pack_weight", "conv2d_direct_pack_weight",
                                   "conv2d_dw_pack_weight", "conv2d_gdw_pack_weight", "matmul_mmt4d_pack_weight",

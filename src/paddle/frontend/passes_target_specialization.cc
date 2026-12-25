@@ -153,7 +153,8 @@ TargetSpecializationOptions DefaultSpecializationOptions(bool disable_float16_ep
 TargetSpecializationOptions TileSpecializationOptions(bool disable_float16_epilogue, const std::string & dump_ir_prefix) {
     TargetSpecializationOptions options;
     options.disable_float16_epilogue = disable_float16_epilogue;
-    options.dump_ir_prefix = dump_ir_prefix;
+    options.enable_conv_add_fusion   = true;
+    options.dump_ir_prefix           = dump_ir_prefix;
     return options;
 }
 

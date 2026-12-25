@@ -3,18 +3,13 @@
 //
 // On-demand kernel-ABI declarations for the generated EmitC translation unit.
 //
-// The generated source calls the spe kernels by direct template invocation, so
-// it only needs each kernel's *declaration* in scope — the explicit
-// instantiations live in libspacemit_spekernel.so. CodeGenCSpine therefore does
-// not #include the aggregate kernel headers (spe_kernel_cxx.h /
-// spe_kernel_ext.h); instead it collects the kernels this region actually
-// dispatches to and asks SpeKernelEmitCDecls() for exactly those declarations,
+// All mlir::speir::spekernel compile-time declarations (including v2 kernels,
+// MEMREF_ARGDEF_* macros, and spe_kernel_block_* tags) come directly from
+// #include "spe_kernel_decl.h". CodeGenCSpine asks SpeKernelEmitCDecls() only
+// for the mlir::speir::spekernel_ext declarations this region dispatches to,
 // placed in the namespace the selector resolved them to.
 //
-// The per-kernel declaration text MUST stay in sync with the kernel ABI:
-//   thirdparty/spine-kernel/inc/spe_kernel_func_types.h (OP_DECL_* macros)
-//   thirdparty/spine-kernel/inc/spe_kernel_cxx.h        (per-namespace OP_DECL_*)
-//   thirdparty/spine-kernel/src/spe_kernel_def.h        (spe_kernel_block_*)
+// The per-kernel declaration text MUST stay in sync with the kernel-ext ABI:
 //   src/spine_kernel_ext/inc/spe_kernel_ext.h           (ext kernel templates)
 //   src/paddle/cinn/backends/kernel_abi.cc              (the kEntries registry)
 // A signature drift here breaks the JIT link step, so every registry change
@@ -37,9 +32,10 @@ struct SpeKernelEmitCUse {
     std::string func_name;
 };
 
-/// Emit the inlined kernel-ABI declarations for exactly the kernels in `uses`
-/// (deduplicated and grouped by namespace), plus the small ABI types those
-/// declarations reference (spe_kernel_block_* and spe_resize2d_nearest_mode).
+/// Emit the inlined kernel-ext ABI declarations for the spekernel_ext kernels
+/// in `uses` (deduplicated and grouped by namespace), plus the small ext enum
+/// types those declarations reference (spe_resize2d_nearest_mode, etc.).
+/// Core spekernel uses are skipped because spe_kernel_decl.h declares them.
 std::string SpeKernelEmitCDecls(const std::vector<SpeKernelEmitCUse> & uses);
 
 }  // namespace backends

@@ -142,8 +142,9 @@ SpineEmitCToolchain ReadKit(const Path & root, const std::string & machine) {
     if (!has_scalar) {
         SPINE_THROW_EX("kit kernel capabilities must include scalar");
     }
-    for (const char * header : { "spacemit_ep_core.h", "spacemit_epc_core.h", "spe_kernel_data_types.h",
-                                 "spe_kernel_op_types.h", "dlpack/dlpack.h" }) {
+    for (const char * header :
+         { "spacemit_ep_core.h", "spacemit_epc_core.h", "spe_kernel_data_types.h", "spe_kernel_op_types.h",
+           "spe_kernel_decl.h", "packed_ptr.hpp", "tile_layout.hpp", "data_types.hpp", "dlpack/dlpack.h" }) {
         if (!std::filesystem::is_regular_file(root / "include" / header)) {
             SPINE_THROW_EX("missing kit header {}", (root / "include" / header).string());
         }

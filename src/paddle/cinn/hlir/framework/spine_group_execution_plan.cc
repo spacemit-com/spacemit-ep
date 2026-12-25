@@ -83,6 +83,7 @@ bool PureConstructor(const ir::Call & call) {
         return false;
     }
     static const std::unordered_set<std::string> names{ "spe_array",
+                                                        "spe_packed_view",
                                                         "spe_row_ptr",
                                                         "spe_pad_zero",
                                                         "spe_pad_null",

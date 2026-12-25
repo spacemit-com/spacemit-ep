@@ -27,7 +27,11 @@ sk::spe_mmt4d_function_def QuantizedMatrix(uint64_t arch, size_t epilogue) {
 }
 
 template <typename T, int MB, int NB, int KB>
-sk::spe_mmt4d_add_function_def FloatingMatrixAdd(uint64_t arch, size_t epilogue) {
+sk::spe_mmt4d_add_function_def FloatingMatrixAdd(uint64_t arch, bool perm_inner, size_t epilogue) {
+    if (perm_inner) {
+        return sk::get_spe_mmt4d_add_function_v2<ConstPackedPtr<T, Tile2D<MB, KB>>, ConstPackedPtr<T, Tile2D_T<NB, KB>>,
+                                                 PackedPtr<T, Tile2D<1, 1>>>(arch, epilogue);
+    }
     return sk::get_spe_mmt4d_add_function_v2<ConstPackedPtr<T, Tile2D<MB, KB>>, ConstPackedPtr<T, Tile2D<NB, KB>>,
                                              PackedPtr<T, Tile2D<1, 1>>>(arch, epilogue);
 }
@@ -45,14 +49,20 @@ sk::spe_mmt4d_add_function_def MatrixAddForBlock(uint64_t   arch,
                                                  DLDataType output_type,
                                                  bool       perm_inner,
                                                  size_t     epilogue) {
-    if (perm_inner || input_type != output_type) {
+    if (input_type != output_type) {
         return nullptr;
     }
     if (input_type == core::dtype::kInt8) {
+        if (perm_inner) {
+            return nullptr;
+        }
         return QuantizedMatrixAdd<int8_t, MB, NB, KB>(arch, epilogue);
     }
     if (input_type == core::dtype::kFloat16) {
-        return FloatingMatrixAdd<_spe_fp16_, MB, NB, KB>(arch, epilogue);
+        return FloatingMatrixAdd<_spe_fp16_, MB, NB, KB>(arch, perm_inner, epilogue);
+    }
+    if (input_type == core::dtype::kFloat32) {
+        return FloatingMatrixAdd<float, MB, NB, KB>(arch, perm_inner, epilogue);
     }
     return nullptr;
 }
@@ -180,6 +190,7 @@ sk::spe_mmt4d_add_function_def SelectMmt4dAddKernel(uint64_t   arch,
         decltype(&MatrixAddForBlock<8, 16, 8>) select;
     } blocks[] = {
         { 8,  16, 8,  MatrixAddForBlock<8,  16, 8>  },
+        { 8,  32, 8,  MatrixAddForBlock<8,  32, 8>  },
         { 16, 32, 8,  MatrixAddForBlock<16, 32, 8>  },
         { 16, 32, 16, MatrixAddForBlock<16, 32, 16> },
         { 32, 32, 16, MatrixAddForBlock<32, 32, 16> },

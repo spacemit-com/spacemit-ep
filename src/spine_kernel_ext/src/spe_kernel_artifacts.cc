@@ -11,6 +11,7 @@
 #include "core/pointwise_ops.h"
 #include "scalar/spe_kernel_helper.h"
 #include "spe_kernel_cxx.h"
+#include "spe_kernel_cxx_v2.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
@@ -122,8 +123,43 @@ template <auto Fn> void RetainKernel() {
     (void) retained;
 }
 
-#define RETAIN_PACK(ns, bytes, mb, nb, pi, po) \
-    RetainKernel<&mlir::speir::spekernel::ns::spe_pack<bytes, bytes, mb, nb, pi, po>>()
+#define RETAIN_PACK(ns, bytes, mb, nb, pi, po)                                                                     \
+    RetainKernel<&mlir::speir::spekernel::ns::spe_pack_v2<                                                         \
+        mlir::speir::ConstPackedPtr<std::array<std::byte, bytes>, mlir::speir::Tile2D<1, 1>>,                      \
+        mlir::speir::PackedPtr<std::array<std::byte, bytes>,                                                       \
+                               std::conditional_t<pi, mlir::speir::Tile2D_T<mb, nb>, mlir::speir::Tile2D<mb, nb>>, \
+                               std::conditional_t<po, mlir::speir::ColMajor, mlir::speir::RowMajor>>>>()
+
+#define RETAIN_IM2COL_PACK_2D(ns, bytes, mb, kb, kh, kw, sh, sw, dh, dw)                      \
+    RetainKernel<&mlir::speir::spekernel::ns::spe_im2col_pack_2d_v2<                          \
+        mlir::speir::ConstPackedPtr<std::array<std::byte, bytes>, mlir::speir::Tile2D<1, 1>>, \
+        mlir::speir::PackedPtr<std::array<std::byte, bytes>, mlir::speir::Tile2D<mb, kb>>, kh, kw, sh, sw, dh, dw>>()
+
+#define RETAIN_MMT4D(ns, L, R, O, mb, nb, kb, transb, epi)                                              \
+    RetainKernel<&mlir::speir::spekernel::ns::spe_mmt4d_v2<                                             \
+        mlir::speir::ConstPackedPtr<L, mlir::speir::Tile2D<mb, kb>>,                                    \
+        mlir::speir::ConstPackedPtr<                                                                    \
+            R, std::conditional_t<transb, mlir::speir::Tile2D_T<nb, kb>, mlir::speir::Tile2D<nb, kb>>>, \
+        mlir::speir::PackedPtr<O, mlir::speir::Tile2D<1, 1>>, epi>>()
+
+#define RETAIN_MMT4D_QUANTIZE(ns, L, R, O, mb, nb, kb, epi)          \
+    RetainKernel<&mlir::speir::spekernel::ns::spe_mmt4d_quantize_v2< \
+        mlir::speir::ConstPackedPtr<L, mlir::speir::Tile2D<mb, kb>>, \
+        mlir::speir::ConstPackedPtr<R, mlir::speir::Tile2D<nb, kb>>, \
+        mlir::speir::PackedPtr<O, mlir::speir::Tile2D<1, 1>>, epi>>()
+
+#define RETAIN_MMT4D_ADD(ns, L, R, O, mb, nb, kb, transb, epi)                                          \
+    RetainKernel<&mlir::speir::spekernel::ns::spe_mmt4d_add_v2<                                         \
+        mlir::speir::ConstPackedPtr<L, mlir::speir::Tile2D<mb, kb>>,                                    \
+        mlir::speir::ConstPackedPtr<                                                                    \
+            R, std::conditional_t<transb, mlir::speir::Tile2D_T<nb, kb>, mlir::speir::Tile2D<nb, kb>>>, \
+        mlir::speir::PackedPtr<O, mlir::speir::Tile2D<1, 1>>, epi>>()
+
+#define RETAIN_MMT4D_ADD_QUANTIZE(ns, L, R, O, mb, nb, kb, epi)          \
+    RetainKernel<&mlir::speir::spekernel::ns::spe_mmt4d_add_quantize_v2< \
+        mlir::speir::ConstPackedPtr<L, mlir::speir::Tile2D<mb, kb>>,     \
+        mlir::speir::ConstPackedPtr<R, mlir::speir::Tile2D<nb, kb>>,     \
+        mlir::speir::PackedPtr<O, mlir::speir::Tile2D<1, 1>>, epi>>()
 
 #define RETAIN_UNARY(ns, type, op) RetainKernel<&mlir::speir::spekernel::ns::spe_unary<type, type, spe_unary_op::op>>()
 
@@ -191,9 +227,15 @@ void RetainScalarKernels() {
     RETAIN_REDUCTION_OP(scalar, float, spe_reduce_op::ReduceL2)
     RETAIN_REDUCTION_OP(scalar, _spe_fp16_, spe_reduce_op::ReduceL2)
     SPE_REDUCE_QUANTIZE_INSTANCES(RETAIN_QUANTIZED_REDUCE, scalar)
-    RetainKernel<&mlir::speir::spekernel::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 6, 6, 2, 2, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 7, 8, 2, 2, 1, 1>>();
+    RETAIN_IM2COL_PACK_2D(scalar, 1, 8, 8, 3, 4, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(scalar, 1, 8, 8, 6, 6, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(scalar, 1, 8, 8, 7, 8, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(scalar, 1, 16, 16, 3, 4, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(scalar, 1, 16, 16, 6, 8, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(scalar, 1, 16, 16, 7, 8, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(scalar, 1, 32, 16, 3, 4, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(scalar, 1, 32, 16, 6, 8, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(scalar, 1, 32, 16, 7, 8, 2, 2, 1, 1);
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 16, 8, false>>();
     RETAIN_CONVTRANSPOSE_I32(scalar)
     RETAIN_CONVTRANSPOSE(scalar, float)
@@ -212,26 +254,21 @@ void RetainScalarKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
     using namespace mlir::speir::spekernel;
 
-    RetainKernel<
-        &scalar::spe_mmt4d_quantize<int8_t, int8_t, int32_t, spe_kernel_block_m16n32k16, false, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &scalar::spe_mmt4d_quantize<int8_t, int8_t, int32_t, spe_kernel_block_m8n16k8, false, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
-                                             EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
-    RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
-                                             EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
-    RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m16n32k16, false,
-                                             EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
-    RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m32n32k16, false,
-                                             EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
-    RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
-                                             EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
-                                             EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, float, spe_kernel_block_m8n16k8, false,
-                                             EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>();
-    RetainKernel<&scalar::spe_mmt4d_quantize<int8_t, int8_t, _spe_fp16_, spe_kernel_block_m8n16k8, false,
-                                             EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>();
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, int32_t, 16, 32, 16, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, int32_t, 8, 16, 8, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, int8_t, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, int8_t, 8, 16, 8, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, float, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, _spe_fp16_, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, int8_t, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, int8_t, 32, 32, 16, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, float, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+    RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, _spe_fp16_, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+
+    RETAIN_MMT4D_ADD_QUANTIZE(scalar, int8_t, int8_t, int8_t, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_ADD_QUANTIZE(scalar, int8_t, int8_t, int8_t, 8, 16, 8, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_ADD_QUANTIZE(scalar, int8_t, int8_t, int8_t, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_ADD_QUANTIZE(scalar, int8_t, int8_t, int8_t, 32, 32, 16, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
     RetainKernel<&scalar::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD, false>>();
     RetainKernel<&scalar::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD, true>>();
     RetainKernel<&scalar::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL, false>>();
@@ -291,16 +328,24 @@ void RetainScalarKernels() {
     RETAIN_PACK(scalar, 4, 32, 8, true, false);
     RETAIN_PACK(scalar, 4, 16, 8, false, false);
 
-    RetainKernel<&scalar::spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false,
-                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<
-        &scalar::spe_mmt4d<float, float, float, spe_kernel_block_m16n32k8, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_mmt4d_transb<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n32k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
+    RETAIN_MMT4D(scalar, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(scalar, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(scalar, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D(scalar, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_MULSCALAR);
+    RETAIN_MMT4D(scalar, float, float, float, 16, 32, 8, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(scalar, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(scalar, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D(scalar, float, float, float, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(scalar, float, float, float, 8, 16, 8, true, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D(scalar, float, float, float, 8, 32, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(scalar, float, float, float, 8, 32, 8, true, EPILOGUE_TYPE_NONE);
+
+    RETAIN_MMT4D_ADD(scalar, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D_ADD(scalar, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false,
+                     EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D_ADD(scalar, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D_ADD(scalar, float, float, float, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D_ADD(scalar, float, float, float, 8, 32, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
 
     RETAIN_UNARY(scalar, float, Relu);
     RETAIN_UNARY(scalar, float, Sigmoid);
@@ -523,29 +568,25 @@ void RetainRvvKernels() {
     RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, PReLU, false);
     RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, PReLU, true);
 
-    RetainKernel<&rvv::spe_mmt4d_transb<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m8n16k8, false,
-                                        EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&rvv::spe_mmt4d_transb<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m8n16k8, false,
-                                        EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&rvv::spe_mmt4d_transb<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m8n16k8, false,
-                                        EPILOGUE_TYPE_MULSCALAR>>();
-    RetainKernel<&rvv::spe_mmt4d_transb<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m4n16k8, false,
-                                        EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&rvv::spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n16k8, false,
-                                        EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&rvv::spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n16k8, false, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &rvv::spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n16k8, false, EPILOGUE_TYPE_MULSCALAR>>();
-    RetainKernel<&rvv::spe_mmt4d_transb<float, float, float, spe_kernel_block_m4n16k8, false,
-                                        EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&rvv::spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n32k8, false,
-                                        EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&rvv::spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n32k8, false, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &rvv::spe_mmt4d_transb<float, float, float, spe_kernel_block_m8n32k8, false, EPILOGUE_TYPE_MULSCALAR>>();
-    RetainKernel<&rvv::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>>();
-    RetainKernel<&rvv::spe_im2col_pack_2d<1, 1, 8, 8, 6, 6, 2, 2, 1, 1>>();
-    RetainKernel<&rvv::spe_im2col_pack_2d<1, 1, 8, 8, 7, 8, 2, 2, 1, 1>>();
+    RETAIN_MMT4D(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_MULSCALAR);
+    RETAIN_MMT4D(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, 4, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(rvv, float, float, float, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(rvv, float, float, float, 8, 16, 8, true, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D(rvv, float, float, float, 8, 16, 8, true, EPILOGUE_TYPE_MULSCALAR);
+    RETAIN_MMT4D(rvv, float, float, float, 4, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(rvv, float, float, float, 8, 32, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(rvv, float, float, float, 8, 32, 8, true, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D(rvv, float, float, float, 8, 32, 8, true, EPILOGUE_TYPE_MULSCALAR);
+
+    RETAIN_MMT4D_ADD(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D_ADD(rvv, float, float, float, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D_ADD(rvv, float, float, float, 8, 32, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+
+    RETAIN_IM2COL_PACK_2D(rvv, 1, 8, 8, 3, 4, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(rvv, 1, 8, 8, 6, 6, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(rvv, 1, 8, 8, 7, 8, 2, 2, 1, 1);
     RetainKernel<&rvv::spe_reduce_max_cn<float, float, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&rvv::spe_reduce_max_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
     RetainKernel<&rvv::spe_reduce_max_nc<float, float, EPILOGUE_TYPE_NONE>>();
@@ -947,44 +988,26 @@ void RetainRvvExtensionKernels() {
 void RetainIme1Kernels() {
     using namespace mlir::speir::spekernel;
 
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, float, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, _spe_fp16_, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<uint8_t, uint8_t, uint8_t, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<uint8_t, uint8_t, float, spe_kernel_block_m8n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m4n16k8, false,
-                                           EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m4n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<uint8_t, uint8_t, uint8_t, spe_kernel_block_m4n16k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n8k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<uint8_t, uint8_t, uint8_t, spe_kernel_block_m8n8k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m8n8k8, false,
-                                           EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m16n8k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m16n8k8, false,
-                                           EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime1::spe_mmt4d_quantize<uint8_t, uint8_t, uint8_t, spe_kernel_block_m16n8k8, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<
-        &ime1::spe_mmt4d_quantize<int8_t, int8_t, int32_t, spe_kernel_block_m8n16k8, false, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &ime1::spe_mmt4d_quantize<int8_t, int8_t, int32_t, spe_kernel_block_m16n8k8, false, EPILOGUE_TYPE_NONE>>();
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, float, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, _spe_fp16_, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int8_t, 8, 16, 8, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int8_t, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, uint8_t, uint8_t, uint8_t, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, uint8_t, uint8_t, float, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int8_t, 4, 16, 8, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int8_t, 4, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, uint8_t, uint8_t, uint8_t, 4, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int8_t, 8, 8, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, uint8_t, uint8_t, uint8_t, 8, 8, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int8_t, 8, 8, 8, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int8_t, 16, 8, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int8_t, 16, 8, 8, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, uint8_t, uint8_t, uint8_t, 16, 8, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int32_t, 8, 16, 8, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D_QUANTIZE(ime1, int8_t, int8_t, int32_t, 16, 8, 8, EPILOGUE_TYPE_NONE);
+
+    RETAIN_MMT4D_ADD_QUANTIZE(ime1, int8_t, int8_t, int8_t, 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_ADD_QUANTIZE(ime1, int8_t, int8_t, int8_t, 8, 16, 8, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
 }
 #endif
 
@@ -998,12 +1021,12 @@ void RetainIme2Kernels() {
 
     // Expanded INT8 convolution uses m16 for ordinary requantization and m32
     // for HP. Both MMT4D instances consume kb == 16 == this pack's nb.
-    RetainKernel<&ime2::spe_im2col_pack_2d<1, 1, 16, 16, 3, 4, 2, 2, 1, 1>>();
-    RetainKernel<&ime2::spe_im2col_pack_2d<1, 1, 16, 16, 6, 8, 2, 2, 1, 1>>();
-    RetainKernel<&ime2::spe_im2col_pack_2d<1, 1, 16, 16, 7, 8, 2, 2, 1, 1>>();
-    RetainKernel<&ime2::spe_im2col_pack_2d<1, 1, 32, 16, 3, 4, 2, 2, 1, 1>>();
-    RetainKernel<&ime2::spe_im2col_pack_2d<1, 1, 32, 16, 6, 8, 2, 2, 1, 1>>();
-    RetainKernel<&ime2::spe_im2col_pack_2d<1, 1, 32, 16, 7, 8, 2, 2, 1, 1>>();
+    RETAIN_IM2COL_PACK_2D(ime2, 1, 16, 16, 3, 4, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(ime2, 1, 16, 16, 6, 8, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(ime2, 1, 16, 16, 7, 8, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(ime2, 1, 32, 16, 3, 4, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(ime2, 1, 32, 16, 6, 8, 2, 2, 1, 1);
+    RETAIN_IM2COL_PACK_2D(ime2, 1, 32, 16, 7, 8, 2, 2, 1, 1);
     RETAIN_PACK(ime2, 1, 16, 16, false, false);
     RETAIN_PACK(ime2, 1, 16, 16, true, true);
     RETAIN_PACK(ime2, 1, 16, 32, true, true);
@@ -1019,35 +1042,25 @@ void RetainIme2Kernels() {
     RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv<_spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, false>>();
     RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv<_spe_fp16_, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, false>>();
 
-    RetainKernel<
-        &ime2::spe_mmt4d_quantize<int8_t, int8_t, int32_t, spe_kernel_block_m16n32k16, false, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&ime2::spe_mmt4d_quantize<int8_t, int8_t, _spe_fp16_, spe_kernel_block_m16n32k16, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>();
-    RetainKernel<&ime2::spe_mmt4d_quantize<int8_t, int8_t, float, spe_kernel_block_m16n32k16, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>();
-    RetainKernel<&ime2::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m16n32k16, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime2::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m32n32k16, false,
-                                           EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>();
-    RetainKernel<&ime2::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m16n32k16, false,
-                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
-    RetainKernel<&ime2::spe_mmt4d_quantize<int8_t, int8_t, int8_t, spe_kernel_block_m32n32k16, false,
-                                           EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT>>();
+    RETAIN_MMT4D_QUANTIZE(ime2, int8_t, int8_t, int32_t, 16, 32, 16, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D_QUANTIZE(ime2, int8_t, int8_t, _spe_fp16_, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime2, int8_t, int8_t, float, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime2, int8_t, int8_t, int8_t, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_QUANTIZE(ime2, int8_t, int8_t, int8_t, 32, 32, 16, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
 
-    RetainKernel<&ime2::spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false,
-                                  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<&ime2::spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false,
-                                  EPILOGUE_TYPE_ADD_BIAS_PRELU_MINMAXCLIP>>();
-    RetainKernel<&ime2::spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false,
-                                  EPILOGUE_TYPE_ADD_BIAS_LEAKYRELU_MINMAXCLIP>>();
-    RetainKernel<&ime2::spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false,
-                                  EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>>();
-    RetainKernel<
-        &ime2::spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&ime2::spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false,
-                                  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD>>();
-    RetainKernel<&ime2::spe_mmt4d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_kernel_block_m16n32k8, false,
-                                  EPILOGUE_TYPE_MULSCALAR>>();
+    RETAIN_MMT4D_ADD_QUANTIZE(ime2, int8_t, int8_t, int8_t, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+    RETAIN_MMT4D_ADD_QUANTIZE(ime2, int8_t, int8_t, int8_t, 32, 32, 16, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+
+    RETAIN_MMT4D(ime2, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(ime2, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_ADD_BIAS_PRELU_MINMAXCLIP);
+    RETAIN_MMT4D(ime2, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false,
+                 EPILOGUE_TYPE_ADD_BIAS_LEAKYRELU_MINMAXCLIP);
+    RETAIN_MMT4D(ime2, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D(ime2, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_NONE);
+    RETAIN_MMT4D(ime2, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_MULSCALAR);
+
+    RETAIN_MMT4D_ADD(ime2, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    RETAIN_MMT4D_ADD(ime2, _spe_fp16_, _spe_fp16_, _spe_fp16_, 16, 32, 8, false, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP);
 }
 #endif
 
@@ -1059,6 +1072,11 @@ void RetainIme2Kernels() {
 #undef RETAIN_REDUCTION_OP
 #undef RETAIN_BINARY
 #undef RETAIN_UNARY
+#undef RETAIN_MMT4D_ADD_QUANTIZE
+#undef RETAIN_MMT4D_ADD
+#undef RETAIN_MMT4D_QUANTIZE
+#undef RETAIN_MMT4D
+#undef RETAIN_IM2COL_PACK_2D
 #undef RETAIN_PACK
 
 }  // namespace
@@ -2030,11 +2048,64 @@ SpeKernelNs SelectSpePackNs(SpeKernelTarget arch,
     return SelectKernelArtifact(arch, kArtifacts, bytes, mb, nb, perm_inner, perm_outer);
 }
 
+namespace {
+template <typename Tile, typename Outer> std::type_index PackStorageType(int bytes) {
+    using mlir::speir::PackedPtr;
+    switch (bytes) {
+        case 1:
+            return typeid(PackedPtr<std::array<std::byte, 1>, Tile, Outer>);
+        case 2:
+            return typeid(PackedPtr<std::array<std::byte, 2>, Tile, Outer>);
+        case 4:
+            return typeid(PackedPtr<std::array<std::byte, 4>, Tile, Outer>);
+        default:
+            return typeid(void);
+    }
+}
+
+template <int Rows, int Cols> std::type_index PackTileType(int bytes, bool perm_inner, bool perm_outer) {
+    using mlir::speir::ColMajor;
+    using mlir::speir::RowMajor;
+    using mlir::speir::Tile2D;
+    using mlir::speir::Tile2D_T;
+    if (perm_outer) {
+        return perm_inner ? PackStorageType<Tile2D_T<Rows, Cols>, ColMajor>(bytes) :
+                            PackStorageType<Tile2D<Rows, Cols>, ColMajor>(bytes);
+    }
+    return perm_inner ? PackStorageType<Tile2D_T<Rows, Cols>, RowMajor>(bytes) :
+                        PackStorageType<Tile2D<Rows, Cols>, RowMajor>(bytes);
+}
+
+std::type_index PackLayoutTypeIndex(int bytes, int mb, int nb, bool perm_inner, bool perm_outer) {
+    static constexpr struct {
+        int                           r, c;
+        decltype(&PackTileType<8, 8>) fn;
+    } kTiles[] = {
+        { 8,  8,  PackTileType<8,  8>  },
+        { 8,  16, PackTileType<8,  16> },
+        { 8,  32, PackTileType<8,  32> },
+        { 16, 8,  PackTileType<16, 8>  },
+        { 16, 16, PackTileType<16, 16> },
+        { 16, 32, PackTileType<16, 32> },
+        { 32, 8,  PackTileType<32, 8>  },
+        { 32, 16, PackTileType<32, 16> },
+    };
+
+    for (const auto & tile : kTiles) {
+        if (tile.r == mb && tile.c == nb) {
+            return tile.fn(bytes, perm_inner, perm_outer);
+        }
+    }
+    return typeid(void);
+}
+}  // namespace
+
 bool SupportsSpePack(SpeKernelTarget target, int bytes, int mb, int nb, bool perm_inner, bool perm_outer) {
     if (SelectSpePackNs(target, bytes, mb, nb, perm_inner, perm_outer).arch != SpeKernelArch::kScalar) {
         return true;
     }
-    return scalar_kernels::get_spe_pack_function(0, bytes, bytes, mb, nb, perm_inner, perm_outer) != nullptr;
+    const auto layout = PackLayoutTypeIndex(bytes, mb, nb, perm_inner, perm_outer);
+    return layout != typeid(void) && scalar_kernels::get_spe_pack_function_v2(0, layout) != nullptr;
 }
 
 SpeKernelNs SelectSpeMmt4dNs(SpeKernelTarget arch,
@@ -2044,8 +2115,9 @@ SpeKernelNs SelectSpeMmt4dNs(SpeKernelTarget arch,
                              int             mb,
                              int             nb,
                              int             kb,
+                             bool            perm_inner,
                              uint64_t        epilogue_type) {
-    static constexpr std::array kArtifacts = {
+    static constexpr std::array kNormalArtifacts = {
         Artifact(SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                  DType(SpeKernelDType::kFloat16), 16, 32, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
         Artifact(SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
@@ -2057,22 +2129,9 @@ SpeKernelNs SelectSpeMmt4dNs(SpeKernelTarget arch,
         Artifact(SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                  DType(SpeKernelDType::kFloat16), 16, 32, 8, EPILOGUE_TYPE_NONE),
         Artifact(SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
-                 DType(SpeKernelDType::kFloat16), 16, 32, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD),
-        Artifact(SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                  DType(SpeKernelDType::kFloat16), 16, 32, 8, EPILOGUE_TYPE_MULSCALAR)
     };
-    return SelectKernelArtifact(arch, kArtifacts, lhs_dtype, rhs_dtype, out_dtype, mb, nb, kb, epilogue_type);
-}
-
-SpeKernelNs SelectSpeMmt4dTransbNs(SpeKernelTarget arch,
-                                   int             lhs_dtype,
-                                   int             rhs_dtype,
-                                   int             out_dtype,
-                                   int             mb,
-                                   int             nb,
-                                   int             kb,
-                                   uint64_t        epilogue_type) {
-    static constexpr std::array kArtifacts = {
+    static constexpr std::array kTransbArtifacts = {
         Artifact(SpeKernelArch::kRvv, 32, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                  DType(SpeKernelDType::kFloat16), 8, 16, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
         Artifact(SpeKernelArch::kRvv, 32, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
@@ -2096,7 +2155,10 @@ SpeKernelNs SelectSpeMmt4dTransbNs(SpeKernelTarget arch,
         Artifact(SpeKernelArch::kRvv, 128, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
                  DType(SpeKernelDType::kFloat32), 8, 32, 8, EPILOGUE_TYPE_MULSCALAR)
     };
-    return SelectKernelArtifact(arch, kArtifacts, lhs_dtype, rhs_dtype, out_dtype, mb, nb, kb, epilogue_type);
+    if (perm_inner) {
+        return SelectKernelArtifact(arch, kTransbArtifacts, lhs_dtype, rhs_dtype, out_dtype, mb, nb, kb, epilogue_type);
+    }
+    return SelectKernelArtifact(arch, kNormalArtifacts, lhs_dtype, rhs_dtype, out_dtype, mb, nb, kb, epilogue_type);
 }
 
 SpeKernelNs SelectSpeUnaryNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op) {
@@ -4177,9 +4239,7 @@ bool SupportsSpeMmt4dQuantize(int lhs, int rhs, int out, int mb, int nb, int kb,
     if (lhs == DType(SpeKernelDType::kInt8) && rhs == lhs && mb == 8 && nb == 16 && kb == 8) {
         const bool integer = out == DType(SpeKernelDType::kInt32) && epilogue == EPILOGUE_TYPE_NONE;
         const bool requant = out == lhs && (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT ||
-                                            epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT ||
-                                            epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT ||
-                                            epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT);
+                                            epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
         const bool dequant = (out == DType(SpeKernelDType::kFloat32) || out == DType(SpeKernelDType::kFloat16)) &&
                              epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
         return integer || requant || dequant;
@@ -4187,14 +4247,76 @@ bool SupportsSpeMmt4dQuantize(int lhs, int rhs, int out, int mb, int nb, int kb,
     // Blocking and epilogue are one instantiation contract, not independent
     // choices: ordinary requantization is m16, while HP requantization is m32.
     const bool integer  = mb == 16 && epilogue == EPILOGUE_TYPE_NONE && out == DType(SpeKernelDType::kInt32);
-    const bool ordinary = mb == 16 && (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT ||
-                                       epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT);
-    const bool hp       = mb == 32 && (epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT ||
-                                 epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT);
+    const bool ordinary = mb == 16 && epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+    const bool hp       = mb == 32 && epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT;
     const bool dequant  = mb == 16 && epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT &&
                          (out == DType(SpeKernelDType::kFloat16) || out == DType(SpeKernelDType::kFloat32));
     return lhs == DType(SpeKernelDType::kInt8) && rhs == lhs && nb == 32 && kb == 16 &&
            (((ordinary || hp) && out == lhs) || dequant || integer);
+}
+
+template <typename L, typename R, typename O, int MB, int NB, int KB>
+std::type_index Mmt4dOperandsType(bool perm_inner) {
+    using mlir::speir::ConstPackedPtr;
+    using mlir::speir::PackedPtr;
+    using mlir::speir::Tile2D;
+    using mlir::speir::Tile2D_T;
+    using mlir::speir::spekernel::spe_mmt4d_operands_t;
+    if (perm_inner) {
+        return typeid(spe_mmt4d_operands_t<ConstPackedPtr<L, Tile2D<MB, KB>>, ConstPackedPtr<R, Tile2D_T<NB, KB>>,
+                                           PackedPtr<O, Tile2D<1, 1>>>);
+    }
+    return typeid(spe_mmt4d_operands_t<ConstPackedPtr<L, Tile2D<MB, KB>>, ConstPackedPtr<R, Tile2D<NB, KB>>,
+                                       PackedPtr<O, Tile2D<1, 1>>>);
+}
+
+template <int MB, int NB, int KB> std::type_index Mmt4dBlockOperandsType(int dtype, int out, bool perm_inner) {
+    if (dtype == DType(SpeKernelDType::kInt8) && !perm_inner) {
+        if (out == DType(SpeKernelDType::kInt8)) {
+            return Mmt4dOperandsType<int8_t, int8_t, int8_t, MB, NB, KB>(false);
+        }
+        if (out == DType(SpeKernelDType::kInt32)) {
+            return Mmt4dOperandsType<int8_t, int8_t, int32_t, MB, NB, KB>(false);
+        }
+        if (out == DType(SpeKernelDType::kFloat16)) {
+            return Mmt4dOperandsType<int8_t, int8_t, _spe_fp16_, MB, NB, KB>(false);
+        }
+        if (out == DType(SpeKernelDType::kFloat32)) {
+            return Mmt4dOperandsType<int8_t, int8_t, float, MB, NB, KB>(false);
+        }
+    }
+    if (out == dtype) {
+        if (dtype == DType(SpeKernelDType::kFloat16)) {
+            return Mmt4dOperandsType<_spe_fp16_, _spe_fp16_, _spe_fp16_, MB, NB, KB>(perm_inner);
+        }
+        if (dtype == DType(SpeKernelDType::kFloat32)) {
+            return Mmt4dOperandsType<float, float, float, MB, NB, KB>(perm_inner);
+        }
+    }
+    return typeid(void);
+}
+
+std::type_index Mmt4dOperandsTypeIndex(int dtype, int out, int mb, int nb, int kb, bool perm_inner) {
+    static constexpr struct {
+        int                                         mb, nb, kb;
+        decltype(&Mmt4dBlockOperandsType<8, 16, 8>) fn;
+    } kBlocks[] = {
+        { 4,  16, 8,  Mmt4dBlockOperandsType<4,  16, 8>  },
+        { 8,  8,  8,  Mmt4dBlockOperandsType<8,  8,  8>  },
+        { 8,  16, 8,  Mmt4dBlockOperandsType<8,  16, 8>  },
+        { 8,  32, 8,  Mmt4dBlockOperandsType<8,  32, 8>  },
+        { 16, 8,  8,  Mmt4dBlockOperandsType<16, 8,  8>  },
+        { 16, 32, 8,  Mmt4dBlockOperandsType<16, 32, 8>  },
+        { 16, 32, 16, Mmt4dBlockOperandsType<16, 32, 16> },
+        { 32, 32, 16, Mmt4dBlockOperandsType<32, 32, 16> },
+    };
+
+    for (const auto & block : kBlocks) {
+        if (block.mb == mb && block.nb == nb && block.kb == kb) {
+            return block.fn(dtype, out, perm_inner);
+        }
+    }
+    return typeid(void);
 }
 }  // namespace
 
@@ -4204,6 +4326,58 @@ SelectSpeMmt4dQuantizeNs(SpeKernelTarget arch, int lhs, int rhs, int out, int mb
         throw std::invalid_argument("unsupported quantized MMT4D artifact");
     }
     if (nb == 16) {
+        static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme1, 32) };
+        return SelectKernelArtifact(arch, artifacts);
+    }
+    static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme2, 128) };
+    return SelectKernelArtifact(arch, artifacts);
+}
+
+SpeKernelNs SelectSpeMmt4dAddNs(SpeKernelTarget arch,
+                                int             lhs_dtype,
+                                int             rhs_dtype,
+                                int             out_dtype,
+                                int             mb,
+                                int             nb,
+                                int             kb,
+                                bool            perm_inner,
+                                uint64_t        epilogue_type) {
+    static constexpr std::array kArtifacts = {
+        Artifact(SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                 DType(SpeKernelDType::kFloat16), 16, 32, 8, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
+        Artifact(SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                 DType(SpeKernelDType::kFloat16), 16, 32, 8, false, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP),
+        Artifact(SpeKernelArch::kRvv, 32, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                 DType(SpeKernelDType::kFloat16), 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
+        Artifact(SpeKernelArch::kRvv, 32, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                 DType(SpeKernelDType::kFloat32), 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
+        Artifact(SpeKernelArch::kRvv, 128, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                 DType(SpeKernelDType::kFloat32), 8, 32, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+    };
+    return SelectKernelArtifact(arch, kArtifacts, lhs_dtype, rhs_dtype, out_dtype, mb, nb, kb, perm_inner,
+                                epilogue_type);
+}
+
+SpeKernelNs SelectSpeMmt4dAddQuantizeNs(SpeKernelTarget arch,
+                                        int             lhs,
+                                        int             rhs,
+                                        int             out,
+                                        int             mb,
+                                        int             nb,
+                                        int             kb,
+                                        uint64_t        epilogue) {
+    const bool ime1 = lhs == DType(SpeKernelDType::kInt8) && rhs == lhs && out == lhs && mb == 8 && nb == 16 &&
+                      kb == 8 &&
+                      (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT ||
+                       epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+    const bool ime2_ordinary = lhs == DType(SpeKernelDType::kInt8) && rhs == lhs && out == lhs && mb == 16 &&
+                               nb == 32 && kb == 16 && epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+    const bool ime2_hp = lhs == DType(SpeKernelDType::kInt8) && rhs == lhs && out == lhs && mb == 32 && nb == 32 &&
+                         kb == 16 && epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT;
+    if (!ime1 && !ime2_ordinary && !ime2_hp) {
+        throw std::invalid_argument("unsupported quantized MMT4D add artifact");
+    }
+    if (ime1) {
         static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme1, 32) };
         return SelectKernelArtifact(arch, artifacts);
     }
@@ -4228,24 +4402,18 @@ bool SupportsSpeMmt4d(SpeKernelTarget target,
         if (SelectSpeMmt4dQuantizeNs(target, dtype, dtype, out, mb, nb, kb, epilogue).arch != SpeKernelArch::kScalar) {
             return true;
         }
-        const auto & result = out == DType(SpeKernelDType::kInt8)    ? typeid(int8_t) :
-                              out == DType(SpeKernelDType::kInt32)   ? typeid(int32_t) :
-                              out == DType(SpeKernelDType::kFloat16) ? typeid(_spe_fp16_) :
-                                                                       typeid(float);
-        return scalar_kernels::get_spe_mmt4d_quantize_function(0, typeid(int8_t), typeid(int8_t), result,
-                                                               { mb, nb, kb }, false, epilogue) != nullptr;
+        const auto operands = Mmt4dOperandsTypeIndex(dtype, out, mb, nb, kb, false);
+        return operands != typeid(void) &&
+               scalar_kernels::get_spe_mmt4d_quantize_function_v2(0, operands, epilogue) != nullptr;
     }
     if (out != dtype || (dtype != DType(SpeKernelDType::kFloat16) && dtype != DType(SpeKernelDType::kFloat32))) {
         return false;
     }
-    const auto select = perm_inner ? SelectSpeMmt4dTransbNs : SelectSpeMmt4dNs;
-    if (select(target, dtype, dtype, out, mb, nb, kb, epilogue).arch != SpeKernelArch::kScalar) {
+    if (SelectSpeMmt4dNs(target, dtype, dtype, out, mb, nb, kb, perm_inner, epilogue).arch != SpeKernelArch::kScalar) {
         return true;
     }
-    const auto & type = dtype == DType(SpeKernelDType::kFloat16) ? typeid(_spe_fp16_) : typeid(float);
-    const auto   lookup =
-        perm_inner ? scalar_kernels::get_spe_mmt4d_transb_function : scalar_kernels::get_spe_mmt4d_function;
-    return lookup(0, type, type, type, { mb, nb, kb }, false, epilogue) != nullptr;
+    const auto operands = Mmt4dOperandsTypeIndex(dtype, out, mb, nb, kb, perm_inner);
+    return operands != typeid(void) && scalar_kernels::get_spe_mmt4d_function_v2(0, operands, epilogue) != nullptr;
 }
 
 bool SupportsSpeMmt4dAdd(SpeKernelTarget target,
@@ -4256,14 +4424,13 @@ bool SupportsSpeMmt4dAdd(SpeKernelTarget target,
                          int             kb,
                          bool            perm_inner,
                          uint64_t        epilogue) {
-    if (perm_inner || out != dtype || (epilogue & (1u << mlir::speir::spekernel::spe_epilogue_type::InplaceADD))) {
+    if (out != dtype) {
         return false;
     }
-    using mlir::speir::ConstPackedPtr;
-    using mlir::speir::PackedPtr;
-    using mlir::speir::Tile2D;
-    using mlir::speir::spekernel::spe_mmt4d_operands_t;
     if (dtype == DType(SpeKernelDType::kInt8)) {
+        if (perm_inner) {
+            return false;
+        }
         const bool ime1 = mb == 8 && nb == 16 && kb == 8 &&
                           (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT ||
                            epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
@@ -4274,44 +4441,23 @@ bool SupportsSpeMmt4dAdd(SpeKernelTarget target,
         if (!ime1 && !ime2_ordinary && !ime2_hp) {
             return false;
         }
-        if (ime1) {
-            static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme1, 32) };
-            if (SelectKernelArtifact(target, artifacts).arch != SpeKernelArch::kScalar) {
-                return true;
-            }
-            return scalar_kernels::get_spe_mmt4d_add_quantize_function_v2(
-                       0,
-                       typeid(spe_mmt4d_operands_t<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                   ConstPackedPtr<int8_t, Tile2D<16, 8>>,
-                                                   PackedPtr<int8_t, Tile2D<1, 1>>>),
-                       epilogue) != nullptr;
-        }
-        static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme2, 128) };
-        if (SelectKernelArtifact(target, artifacts).arch != SpeKernelArch::kScalar) {
+        if (SelectSpeMmt4dAddQuantizeNs(target, dtype, dtype, out, mb, nb, kb, epilogue).arch !=
+            SpeKernelArch::kScalar) {
             return true;
         }
-        const std::type_index operands =
-            ime2_hp ?
-                typeid(spe_mmt4d_operands_t<ConstPackedPtr<int8_t, Tile2D<32, 16>>,
-                                            ConstPackedPtr<int8_t, Tile2D<32, 16>>, PackedPtr<int8_t, Tile2D<1, 1>>>) :
-                typeid(spe_mmt4d_operands_t<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
-                                            ConstPackedPtr<int8_t, Tile2D<32, 16>>, PackedPtr<int8_t, Tile2D<1, 1>>>);
-        return scalar_kernels::get_spe_mmt4d_add_quantize_function_v2(0, operands, epilogue) != nullptr;
+        const auto operands = Mmt4dOperandsTypeIndex(dtype, out, mb, nb, kb, false);
+        return operands != typeid(void) &&
+               scalar_kernels::get_spe_mmt4d_add_quantize_function_v2(0, operands, epilogue) != nullptr;
     }
-    if (dtype == DType(SpeKernelDType::kFloat16) && mb == 16 && nb == 32 && kb == 8 &&
-        epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP) {
-        static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme2, 128) };
-        if (SelectKernelArtifact(target, artifacts).arch != SpeKernelArch::kScalar) {
-            return true;
-        }
-        return scalar_kernels::get_spe_mmt4d_add_function_v2(
-                   0,
-                   typeid(spe_mmt4d_operands_t<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
-                                               ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
-                                               PackedPtr<_spe_fp16_, Tile2D<1, 1>>>),
-                   epilogue) != nullptr;
+    if (dtype != DType(SpeKernelDType::kFloat16) && dtype != DType(SpeKernelDType::kFloat32)) {
+        return false;
     }
-    return false;
+    if (SelectSpeMmt4dAddNs(target, dtype, dtype, out, mb, nb, kb, perm_inner, epilogue).arch !=
+        SpeKernelArch::kScalar) {
+        return true;
+    }
+    const auto operands = Mmt4dOperandsTypeIndex(dtype, out, mb, nb, kb, perm_inner);
+    return operands != typeid(void) && scalar_kernels::get_spe_mmt4d_add_function_v2(0, operands, epilogue) != nullptr;
 }
 
 bool SupportsSpeDirectConv2d(SpeKernelTarget target,

@@ -2136,4 +2136,143 @@ TEST(AxisRoleAnalysisTest, RuntimeMatmulConstraintsMergeIndependentAxesAndPreser
     }
 }
 
+TEST(AxisRoleAnalysisTest, FusedResidualBinaryOpsPropagateConstrainAndValidateResidual) {
+    const auto make_residual_operands = [](pir::Value x, pir::Value w, pir::Value residual) {
+        return std::vector<pir::Value>{ x,
+                                        w,
+                                        pir::Value(),
+                                        pir::Value(),
+                                        pir::Value(),
+                                        pir::Value(),
+                                        pir::Value(),
+                                        pir::Value(),
+                                        pir::Value(),
+                                        residual,
+                                        pir::Value(),
+                                        pir::Value(),
+                                        pir::Value(),
+                                        pir::Value() };
+    };
+
+    // 1. Multi-batch restore_reshape pattern: ConvAddFusionPass wraps [B, S, N] residual into [B*S, N] Reshape
+    //    without explicit roles; MatmulMmt4dConstantWithBinaryOp must name kResidual (operand 9) backward.
+    {
+        AxisRoleGraph g;
+        const auto    lhs      = g.ExplicitRoles({ 32, 64 }, { Role::kSpatial, Role::kChannel });
+        const auto    res_3d   = g.ExplicitRoles({ 2, 16, 64 }, { Role::kBatch, Role::kSpatial, Role::kChannel });
+        auto *        res_flat = g.Op("pd_op.reshape",
+                                      {
+                                   res_3d
+        },
+                                      { { 32, 64 } }, { { "shape", g.I64Array({ 32, 64 }) } });
+        auto *        mm_bin   = g.Op("pd_op.matmul_mmt4d_constant_with_binary",
+                                      make_residual_operands(lhs,
+                                                             g.ModuleInitConst({
+                                                        2, 8, 32, 8
+        }),
+                                                             res_flat->result(0)),
+                                      { { 32, 64 } }, { { "binary_type", pir::StrAttribute::get(g.ctx, "add") } });
+        const auto    map      = ::cinn::dialect::ir::RunAxisRoleAnalysis(&g.program);
+        EXPECT_EQ(map.at(mm_bin), (std::vector<Role>{ Role::kSpatial, Role::kChannel }));
+        EXPECT_EQ(map.at(res_flat), (std::vector<Role>{ Role::kSpatial, Role::kChannel }));
+    }
+
+    // 2. Unresolved mixed-role reshape feeding kResidual of Conv2dIm2colMmt4dWithBinaryOp resolves backward to NHWC.
+    {
+        AxisRoleGraph           g;
+        auto *                  mixed    = g.UnresolvedMixedFold4D({ 1, 6, 2, 5 });
+        auto *                  conv_bin = g.Op("pd_op.conv2d_im2col_mmt4d_with_binary",
+                                                make_residual_operands(g.Arg({
+                                                          1, 6, 2, 5
+        }),
+                                                                       g.ModuleInitConst({ 1, 1, 1, 32, 8 }), mixed->result(0)),
+                                                { { 1, 6, 2, 5 } },
+                                                { { "data_format", pir::StrAttribute::get(g.ctx, "NHWC") },
+                                                  { "binary_type", pir::StrAttribute::get(g.ctx, "add") } });
+        const auto              map      = ::cinn::dialect::ir::RunAxisRoleAnalysis(&g.program);
+        const std::vector<Role> nhwc{ Role::kBatch, Role::kSpatial, Role::kSpatial, Role::kChannel };
+        EXPECT_EQ(map.at(conv_bin), nhwc);
+        EXPECT_EQ(map.at(mixed), nhwc);
+    }
+
+    // 3. External 3D graph input residual is constrained by MatmulMmt4dConstantWithBinaryOp so barrier branches match.
+    {
+        AxisRoleGraph           g;
+        const auto              x      = g.Arg({ 2, 3, 5 });
+        auto *                  mm_bin = g.Op("pd_op.matmul_mmt4d_constant_with_binary",
+                                              make_residual_operands(x,
+                                                                     g.ModuleInitConst({
+                                                        1, 1, 32, 8
+        }),
+                                                                     x),
+                                              { { 2, 3, 5 } }, { { "binary_type", pir::StrAttribute::get(g.ctx, "add") } });
+        auto *                  ln     = g.Op("pd_op.layer_norm",
+                                              {
+                             x
+        },
+                                              { { 2, 3, 5 } });
+        auto *                  join   = g.Op("pd_op.add",
+                                              {
+                               mm_bin->result(0), ln->result(0)
+        },
+                                              { { 2, 3, 5 } });
+        const auto              map    = ::cinn::dialect::ir::RunAxisRoleAnalysis(&g.program);
+        const std::vector<Role> expected{ Role::kBatch, Role::kSpatial, Role::kChannel };
+        EXPECT_EQ(map.at(mm_bin), expected);
+        EXPECT_EQ(map.at(ln), expected);
+        EXPECT_EQ(map.at(join), expected);
+    }
+
+    // 4. Runtime MatMul feeding kResidual of MatmulMmt4dConstantWithBinaryOp constrains external free axes.
+    {
+        AxisRoleGraph g;
+        const auto    a      = g.Arg({ 2, 3, 7 });
+        const auto    b      = g.Arg({ 2, 7, 5 });
+        auto *        obs_b  = g.Op("pd_op.relu",
+                                    {
+                                b
+        },
+                                    { { 2, 7, 5 } });
+        auto *        mm_rt  = g.Op("pd_op.matmul",
+                                    {
+                                a, b
+        },
+                                    { { 2, 3, 5 } });
+        auto *        mm_bin = g.Op("pd_op.matmul_mmt4d_constant_with_binary",
+                                    make_residual_operands(g.Arg({
+                                                        2, 3, 5
+        }),
+                                                           g.ModuleInitConst({ 1, 1, 32, 8 }), mm_rt->result(0)),
+                                    { { 2, 3, 5 } }, { { "binary_type", pir::StrAttribute::get(g.ctx, "add") } });
+        const auto    map    = ::cinn::dialect::ir::RunAxisRoleAnalysis(&g.program);
+        EXPECT_EQ(map.at(mm_bin), (std::vector<Role>{ Role::kBatch, Role::kSpatial, Role::kChannel }));
+        EXPECT_EQ(map.at(obs_b), (std::vector<Role>{ Role::kBatch, Role::kSpatial, Role::kChannel }));
+    }
+
+    // 5. NCHW graph input adapted via ORT's NCHW->NHWC permute_single_axis feeding kResidual of NHWC
+    //    Conv2dIm2colMmt4dWithBinaryOp must succeed (graph input fallback roles are not layout facts).
+    {
+        AxisRoleGraph g;
+        const auto    res_nchw = g.Arg({ 1, 8, 4, 4 });
+        auto *        res_nhwc =
+            g.Op("pd_op.permute_single_axis",
+                 {
+                     res_nchw
+        },
+                 { { 1, 4, 4, 8 } },
+                 { { "from", pir::Int64Attribute::get(g.ctx, 1) }, { "to", pir::Int64Attribute::get(g.ctx, 3) } });
+        auto *     conv_bin = g.Op("pd_op.conv2d_im2col_mmt4d_with_binary",
+                                   make_residual_operands(g.Arg({
+                                                          1, 4, 4, 1
+        }),
+                                                          g.ModuleInitConst({ 1, 1, 1, 32, 8 }), res_nhwc->result(0)),
+                                   { { 1, 4, 4, 8 } },
+                                   { { "data_format", pir::StrAttribute::get(g.ctx, "NHWC") },
+                                     { "binary_type", pir::StrAttribute::get(g.ctx, "add") } });
+        const auto map      = ::cinn::dialect::ir::RunAxisRoleAnalysis(&g.program);
+        EXPECT_EQ(map.at(conv_bin),
+                  (std::vector<Role>{ Role::kBatch, Role::kSpatial, Role::kSpatial, Role::kChannel }));
+    }
+}
+
 }  // namespace spacemit::optimizer_test

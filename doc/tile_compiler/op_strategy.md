@@ -156,10 +156,11 @@ Copy、Cast 和 Requantize 保留输入轴和各自独立的 lowering。
 | `pd_op.logical_*` / `pd_op.bitwise_*` | `FindPointwise`、数据输入数 | 各自的 `spe_{logical,bitwise}_{unary,binary}_2d` |
 | `pd_op.cast` | `op->name()` | `spekernel_ext::spe_cast_2d` |
 | `pd_op.add` / `subtract` / `multiply` / `divide` / `pow` / `prelu` | `FindPointwise` | `spekernel_ext::spe_binary_2d` |
-| `pd_op.conv2d_transpose_mmt4d` | `dyn_cast<Conv2dTransposeMmt4dOp>` | `spe_pack` → 公共 MMT4D → `spe_col2im_2d_nc[_common]` → `spe_conv2d_transpose_finalize` |
+| `pd_op.conv2d_transpose_mmt4d` | `dyn_cast<Conv2dTransposeMmt4dOp>` | `spe_pack_v2` → `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2` → `spe_col2im_2d_nc[_common]` → `spe_conv2d_transpose_finalize` |
 | `pd_op.conv2d_transpose_mmt4d_pack_weight` | `dyn_cast<Conv2dTransposeMmt4dPackWeightOp>` | `spe_conv2d_transpose_mmt4d_pack_weight`（模块初始化） |
-| `pd_op.conv2d_im2col_mmt4d` | `dyn_cast<Conv2dIm2colMmt4dOp>` | `spe_im2col_2d_nc` → `spe_pack` → `spe_mmt4d` |
-| `pd_op.conv2d_expand_im2col_mmt4d` | `dyn_cast<Conv2dExpandIm2colMmt4dOp>` | `spe_im2col_pack_2d`（融合 im2col 和打包）→ `spe_mmt4d_quantize` |
+| `pd_op.conv2d_im2col_mmt4d` | `dyn_cast<Conv2dIm2colMmt4dOp>` | `spe_im2col_2d_nc` → `spe_pack_v2` → `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2` |
+| `pd_op.conv2d_im2col_mmt4d_with_binary` | `dyn_cast<Conv2dIm2colMmt4dWithBinaryOp>` | `spe_pack_v2`（1x1 点卷积直连）→ `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2` |
+| `pd_op.conv2d_expand_im2col_mmt4d` | `dyn_cast<Conv2dExpandIm2colMmt4dOp>` | `spe_im2col_pack_2d_v2`（融合 im2col 和打包）→ `spe_mmt4d_quantize_v2` |
 | `pd_op.conv2d_direct` | `dyn_cast<Conv2dDirectOp>` | `spe_conv2d_direct_pack` → `spe_direct_conv2d` |
 | `pd_op.conv2d_dw` | `dyn_cast<Conv2dDwOp>` | `spe_memcpy2d`（权重块）→ 直接构造输入行表 → `spe_conv2d_dw_nc` |
 | `pd_op.conv2d_dw_pack_weight` | `dyn_cast<Conv2dDwPackWeightOp>` | `spe_conv2d_dw_pack_weight` |
@@ -172,11 +173,12 @@ Copy、Cast 和 Requantize 保留输入轴和各自独立的 lowering。
 | `pd_op.poolnd_global_avg` | `dyn_cast<PoolNdGlobalAvgOp>` | `spekernel_ext::spe_reduce_nc<..., ReduceMean>`（浮点 NHWC） |
 | `pd_op.poolnd_global_max` | `dyn_cast<PoolNdGlobalMaxOp>` | `spekernel_ext::spe_reduce_nc<..., ReduceMax>`（NHWC） |
 | `pd_op.se_module` | `dyn_cast<SEModuleOp>` | 扩展 GAP → `spe_mv` → Activation0 → `spe_mv` → Activation1 → 分块调用 `spe_binary_2d(MUL)` |
-| `pd_op.matmul_mmt4d_pack_weight` | `dyn_cast<MatmulMmt4dPackWeightOp>` | `spe_pack` |
+| `pd_op.matmul_mmt4d_pack_weight` | `dyn_cast<MatmulMmt4dPackWeightOp>` | `spe_pack_v2` |
 | `pd_op.layer_norm` | `op->name()` | `spekernel_ext::spe_layernorm_nc` / `spe_layernorm_quantize_nc`（按各工作线程负责的完整归约行调用，见 [layer_norm 一节](#pd_oplayer_norm)） |
 | `pd_op.gather` | `op->name()` | 原生逻辑标量或多维索引，边界输入的 SPMD 映射和 spe_gather 跨步输出复制 |
-| `pd_op.matmul_mmt4d_constant` | `dyn_cast<MatmulMmt4dConstantOp>` | `spe_pack`(A) → `spe_mmt4d` / `spe_mmt4d_transb`（右操作数由 `module_init` 预打包） |
-| `pd_op.matmul_mmt4d` | `op->name()` | 每批次一次 `spe_pack`(rhs) → 每个 M 块一次 `spe_pack`(lhs) → 每个 N 块一次 `spe_mmt4d` / `spe_mmt4d_transb` |
+| `pd_op.matmul_mmt4d_constant` | `dyn_cast<MatmulMmt4dConstantOp>` | `spe_pack_v2`(A) → `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2`（右操作数由 `module_init` 预打包） |
+| `pd_op.matmul_mmt4d_constant_with_binary` | `dyn_cast<MatmulMmt4dConstantWithBinaryOp>` | `spe_pack_v2`(A) → `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2`（带独立只读残差） |
+| `pd_op.matmul_mmt4d` | `op->name()` | 每批次一次 `spe_pack_v2`(rhs) → 每个 M 块一次 `spe_pack_v2`(lhs) → 每个 N 块一次 `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2` |
 | `pd_op.split`（多输出） | `op->name()` | 零复制，计算体为空（各区段为源张量的偏移和步幅视图）。**导出为图输出的区段由前端复制算子处理**（见下文） |
 | `pd_op.concat` | `op->name()` | 零复制，计算体为空（生产者写入侧使用偏移和步幅视图）。**绑定调用方端口的输入由前端复制算子处理**（见下文），其余不可重定向的输入仍要物化 |
 
@@ -315,7 +317,7 @@ INT8 lowering 将编码值域的边界加载至 `MinMaxClip.min_value/max_value`
 激活融合不改变准备、缩放、校正和调度。
 
 
-`perm_inner=true` 时（fp32 RVV，`mb=8/nb=32/kb=8`），右操作数的内部块从 `[nb,kb]` 转置为 `[kb,nb]`，mmt4d 走 **`spe_mmt4d_transb`**（转置读取右操作数），否则走 `spe_mmt4d`。
+`perm_inner=true` 时（fp32 RVV `mb=8/nb=32/kb=8` 或 K1 `mb=8/nb=16/kb=8`），右操作数的内部块从 `[nb,kb]` 转置为 `[kb,nb]`（`Tile2D_T<nb,kb>`），所有 mmt4d 路径已全面统一为 v2 内核 **`spe_mmt4d_v2`** / **`spe_mmt4d_quantize_v2`**（融合残差相加走 **`spe_mmt4d_add_v2`** / **`spe_mmt4d_add_quantize_v2`**），打包走 **`spe_pack_v2`** / **`spe_im2col_pack_2d_v2`**。
 `DecideInnerTileMMT4D` 是 `mb/nb/kb`、打包置换和 `InnerTile.hp_epilogue` 的唯一决策点。
 普通和扩展卷积都使用打包或扩展前的原始卷积输入通道数。
 对于 INT8，特化阶段还按照与 Default 共用的数值策略，使用原始逐组滤波器的归约维 K 证明每个常量再量化缩放因子安全。
@@ -1354,9 +1356,9 @@ Default 还允许动态量化的 I8 左操作数和对称 I8 常量权重使用 
 M/N 尾块使用 `MakeOutputAxisBlock` 的有效长度。`mb/nb/kb` 来自特化。
 输入和输出分别按绑定视图的完整逻辑坐标、字节偏移和行步幅寻址，输出 N 轴必须连续。
 
-操作数布局与卷积族统一为 `(lhs, packed_rhs, bias, min, max, pad)`，后接量化槽位。
-线性矩阵乘法没有空间窗口，填充值使用共用零向量。内核仍为 `spe_pack` 和 `spe_mmt4d[_transb]`。
-偏置、上下界与量化准备保持原有 ABI。
+操作数布局与卷积族统一为 `(lhs, packed_rhs, bias, min, max, pad)`，后接量化槽位（`pd_op.matmul_mmt4d_constant_with_binary` 另接 `residual, res_scale?, res_zp?, out_scale?, out_zp?`）。
+线性矩阵乘法没有空间窗口，填充值使用共用零向量。内核统一为 `spe_pack_v2` 和 `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2`（带残差相加时为 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2`）。
+偏置、上下界与量化准备保持原有 ABI。残差张量通过 SPMD 1:1 映射至全部输出轴，不进入常量准备列表。
 
 搜索与 lowering 共用调度。保留每个批次轴的 output_axis，M/N 固定块大小分别为 `mb/nb`。
 左操作数打包依赖批次和 M，计算依赖批次、M 和 N。一次左操作数打包占用的暂存空间计入 TCM，参数准备保持外提。

@@ -362,12 +362,13 @@ TEST(TileOpStrategyDispatch, CompleteRegistryMembershipAndMultiOutputErrorPreced
     pir::Block * block = program.block();
     const auto   x_f32 = block->AddArg(f32_2x4);
 
-    // Every single one of the 85 ops in LowerOp must be dispatched (must NOT throw "has no spine-kernel lowering").
+    // Every single one of the 87 ops in LowerOp must be dispatched (must NOT throw "has no spine-kernel lowering").
     std::vector<std::string> single_output_ops = {
-        // 20 typed ops
+        // 22 typed ops
         paddle::dialect::Conv2dTransposeMmt4dOp::name(),
         paddle::dialect::Conv2dTransposeMmt4dPackWeightOp::name(),
         paddle::dialect::Conv2dIm2colMmt4dOp::name(),
+        paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp::name(),
         paddle::dialect::Conv2dExpandIm2colMmt4dOp::name(),
         paddle::dialect::Conv2dDirectOp::name(),
         paddle::dialect::Conv2dDwOp::name(),
@@ -384,6 +385,7 @@ TEST(TileOpStrategyDispatch, CompleteRegistryMembershipAndMultiOutputErrorPreced
         paddle::dialect::Conv2dGdwPackWeightOp::name(),
         paddle::dialect::MatmulMmt4dPackWeightOp::name(),
         paddle::dialect::MatmulMmt4dConstantOp::name(),
+        paddle::dialect::MatmulMmt4dConstantWithBinaryOp::name(),
         paddle::dialect::SEModuleOp::name(),
         // 20 named non-pointwise ops
         "pd_op.depth_to_space",
@@ -416,8 +418,8 @@ TEST(TileOpStrategyDispatch, CompleteRegistryMembershipAndMultiOutputErrorPreced
         }
     }
     EXPECT_EQ(pointwise_tile_count, 45U);
-    EXPECT_EQ(single_output_ops.size(), 85U);
-    EXPECT_EQ(std::set<std::string>(single_output_ops.begin(), single_output_ops.end()).size(), 85U);
+    EXPECT_EQ(single_output_ops.size(), 87U);
+    EXPECT_EQ(std::set<std::string>(single_output_ops.begin(), single_output_ops.end()).size(), 87U);
 
     for (const auto & op_name : single_output_ops) {
         auto                  op = CreateRegisteredOp(ctx, op_name, {}, {}, { f32_2x4 });
@@ -757,6 +759,21 @@ TEST(TileOpStrategyDispatch, AcceptsSectionStorageCoversAllElevenOpsAndBoundarie
         EXPECT_FALSE(spe::AcceptsSectionStorage(*op.op, 0, false, f32_t, { 2, 4 }, { 4, 1 }));
         EXPECT_TRUE(spe::AcceptsSectionStorage(*op.op, 1, false, f32_t, { 2, 4 }, { 8, 2 }));
         EXPECT_TRUE(spe::AcceptsSectionStorage(*op.op, 0, true, f32_t, { 2, 4 }, { 8, 2 }));
+    }
+
+    // 12 & 13. pd_op.conv2d_im2col_mmt4d_with_binary and pd_op.matmul_mmt4d_constant_with_binary slot 9 (residual).
+    {
+        auto conv_op =
+            CreateRegisteredOp(ctx, paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp::name(), { x0 }, {}, { f32_2x4 });
+        EXPECT_TRUE(spe::AcceptsSectionStorage(*conv_op.op, 9, false, f32_t, { 1, 2, 3, 4 }, { 48, 24, 8, 1 }));
+        EXPECT_FALSE(spe::AcceptsSectionStorage(*conv_op.op, 9, false, f32_t, { 1, 2, 3, 4 }, { 48, 24, 8, 2 }));
+        EXPECT_FALSE(spe::AcceptsSectionStorage(*conv_op.op, 9, false, f32_t, { 1, 2, 3, 4 }, { 64, 32, 8, 1 }));
+        EXPECT_TRUE(spe::AcceptsSectionStorage(*conv_op.op, 0, false, f32_t, { 1, 2, 3, 4 }, { 64, 32, 8, 2 }));
+        auto mm_op =
+            CreateRegisteredOp(ctx, paddle::dialect::MatmulMmt4dConstantWithBinaryOp::name(), { x0 }, {}, { f32_2x4 });
+        EXPECT_TRUE(spe::AcceptsSectionStorage(*mm_op.op, 9, false, f32_t, { 2, 3, 4 }, { 48, 8, 1 }));
+        EXPECT_FALSE(spe::AcceptsSectionStorage(*mm_op.op, 9, false, f32_t, { 2, 3, 4 }, { 48, 8, 2 }));
+        EXPECT_TRUE(spe::AcceptsSectionStorage(*mm_op.op, 0, false, f32_t, { 2, 3, 4 }, { 48, 8, 2 }));
     }
 
     // Unregistered op defaults to true regardless of strides/slots.

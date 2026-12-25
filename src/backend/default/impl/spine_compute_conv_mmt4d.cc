@@ -251,7 +251,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
     }
 
     std::string_view Name() const override {
-        return epilogue_.residual_add ? "conv_nd_mmt4d_int8_with_binary" :
+        return epilogue_.residual_add ? (quantized_ ? "conv_nd_mmt4d_int8_with_binary" : "conv_nd_mmt4d_with_binary") :
                quantized_             ? "conv_nd_mmt4d_int8" :
                                         "conv_nd_mmt4d";
     }
@@ -556,8 +556,10 @@ std::unique_ptr<ComputeDispatch> CreateConvMmt4dDispatch(const OperatorItem &   
                                                          const SpineTensorInfo &              output,
                                                          const NativeKernelOptions &          options) {
     if (item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary") {
-        SPINE_EXPECT(inputs.size() == 14 && inputs[9].dtype == core::dtype::kInt8 && inputs[9].dtype == output.dtype,
-                     "Conv Add requires the output dtype");
+        SPINE_EXPECT(inputs.size() == 14 && inputs[9].dtype == inputs[0].dtype && inputs[9].dtype == output.dtype &&
+                         (output.dtype == core::dtype::kInt8 || output.dtype == core::dtype::kFloat16 ||
+                          output.dtype == core::dtype::kFloat32),
+                     "Conv Add requires matching INT8/FP16/FP32 data and output dtypes");
     }
     if (item.GetIntAttribute("nb") == 1) {
         SPINE_EXPECT(inputs.size() == 9 && inputs[0].dtype == core::dtype::kFloat32 &&

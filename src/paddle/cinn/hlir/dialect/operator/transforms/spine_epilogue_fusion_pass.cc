@@ -166,6 +166,7 @@ class FoldEpilogue {
         argument.AddOutput(producer->result(0).type());
         const auto result = rewriter.Build(std::move(argument))->result(0);
         ::pir::CopySourceProvenance(producer->result(0), result);
+        ::pir::CopySymbolicShape(terminal->result(0), result);
         if (outputs_) std::replace(outputs_->begin(), outputs_->end(), ::pir::Value(terminal->result(0)), result);
         rewriter.ReplaceOp(terminal, {result});
         if (match.dq) {

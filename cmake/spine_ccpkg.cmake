@@ -1,9 +1,11 @@
-# The generated source uses these type/runtime headers and DLPack. Kernel
-# declarations are emitted inline, so aggregate kernel headers stay out.
+# The generated source uses these type/runtime/declaration headers and DLPack.
+# Core spekernel declarations come from spe_kernel_decl.h (pure compile-time
+# header); aggregate runtime/dispatch headers stay out.
 set(_spine_ccpkg_headers
     ${SPINE_TENSOR_TYPES_HEADERS}
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
+    ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_decl.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h)
 file(MAKE_DIRECTORY "${SPINE_CCPKG_BUILD_DIR}/include")

@@ -291,7 +291,10 @@ int64_t DeriveChannelGroupExtent(const ::pir::Operation &                       
 }
 
 std::vector<int64_t> OperationAxisAlignments(const ::pir::Operation & op) {
-    if (op.name() != "pd_op.matmul_mmt4d" && op.name() != "pd_op.matmul_mmt4d_constant") return {};
+    if (op.name() != "pd_op.matmul_mmt4d" && op.name() != "pd_op.matmul_mmt4d_constant" &&
+        op.name() != "pd_op.matmul_mmt4d_constant_with_binary") {
+        return {};
+    }
     const auto type = op.result(0).type().cast<::pir::DenseTensorType>();
     PADDLE_ENFORCE_GE(type.dims().size(), 2, ::common::errors::InvalidArgument("matmul output rank must be at least two"));
     const auto attr = op.attribute("nb");

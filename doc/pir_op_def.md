@@ -280,7 +280,7 @@ PD 构造器将每个 `Tensor` 或 `Tensor[]` 参数计为一个常规输入。�
 | `pd_op.conv1d_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, perm_inner, precision` | 将一维卷积窗口展开后做分块矩阵乘。 |
 | `pd_op.conv2d_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, perm_inner, precision` | 将二维卷积窗口展开后做分块矩阵乘。 |
 | `pd_op.conv3d_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, perm_inner, precision` | 将三维卷积窗口展开后做分块矩阵乘。 |
-| `pd_op.conv2d_im2col_mmt4d_with_binary` | 上述固定九项，再接 `residual, residual_scale, residual_zp, output_scale, output_zp → out` | 继承二维 im2col 属性，要求 `binary_type="add"` | 融合 INT8 卷积和残差相加。无副作用，`residual` 只读，输出独立分配的同类型同形状四维 I8 张量，使用不含 `InplaceADD` 的标准 epilogue。 |
+| `pd_op.conv2d_im2col_mmt4d_with_binary` | 上述固定九项，再接 `residual, residual_scale?, residual_zp?, output_scale?, output_zp? → out` | 继承二维 im2col 属性，要求 `binary_type="add"` | 融合逐点（`1x1, s1, d1, p0, g1, NHWC`）Conv2D 与同形状残差相加（支持 INT8/FP16/FP32，不含广播）。无副作用，`residual` 只读，输出独立分配的同类型同形状四维张量。按 Clip-before-Add 语义执行，通过 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2`（不含 `InplaceADD`）降低。INT8 模式下槽位 10..13 必需，浮点模式下留空。 |
 | `pd_op.conv2d_expand_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, precision` | 接收已完成轴移动、补值和通道对齐的 NHWC 输入。要求 `paddings=[0,0,0,0]`，`kernel_size` 是扩展后窗口，结果沿用输入元素类型。 |
 | `pd_op.conv1d_direct` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, precision` | 一维直接卷积，预打包权重保留 `kw` 轴。 |
 | `pd_op.conv2d_direct` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, precision` | 二维直接卷积，预打包权重保留 `kh, kw` 轴。 |
@@ -290,6 +290,7 @@ PD 构造器将每个 `Tensor` 或 `Tensor[]` 参数计为一个常规输入。�
 | `pd_op.conv2d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NHWC 上做二维分块转置卷积，计算后累加重叠窗口。 |
 | `pd_op.conv3d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NDHWC 上做三维分块转置卷积，计算后累加重叠窗口。 |
 | `pd_op.matmul_mmt4d_constant` | 上述固定九项 → `out` | `mb, nb, kb, epilogue, transB, perm_inner, precision` | 分块矩阵乘，右矩阵为预打包常量。逻辑结果 N 由结果类型给出，支持有尾块的 N。Default 的动态 INT8 路径可写 F16 或 F32 结果，并在运行时计算 `scale` 与 `col_sum`。 |
+| `pd_op.matmul_mmt4d_constant_with_binary` | 上述固定九项，再接 `residual, residual_scale?, residual_zp?, output_scale?, output_zp? → out` | `mb, nb, kb, epilogue, transB, perm_inner, precision, transA?, binary_type="add"` | 融合常量 RHS 分块矩阵乘与同形状残差相加（支持 INT8/FP16/FP32，不含广播，不覆盖运行时 RHS `matmul_mmt4d`）。无副作用，`residual` 只读，按 Clip-before-Add 语义通过 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2` 执行。 |
 | `pd_op.matmul_mmt4d` | `lhs, rhs, bias?, feature_scale?, feature_zp?, weight_scale?, weight_zp?, out_scale?, out_zp? → out` | `mb, nb, kb, transA, transB, perm_inner, epilogue, precision="float"` | 右矩阵由运行期提供，批维可广播，尾两轴应用转置标志并收缩 K。结果沿用 lhs 元素类型。六个编码操作数默认为空，INT8 模式须全部给出。 |
 
 普通 im2col 和常量 RHS MatMul 可在 INT8 dequant 后得到 F16/F32，direct 卷积的 dequant 结果为 F32。上述类通过构造参数 `output_dtype` 传递该类型，省略时结果跟随首操作数。转置卷积以输入元素类型和 `matrix_kernel: str`、`pack_pad_row: bool` 一起确定内核布局。后四个转置卷积量化槽位默认为空，INT8 模式四项必需，`min`、`max` 留空。在重叠累加完成后再应用归一化 bias、scale 和输出编码。 [Spine 构造与推断] [转置卷积量化]

@@ -14,6 +14,7 @@
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_cxx_helper.h"
+#include "spe_kernel_cxx_v2.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
 #include "spert_arch_info.h"
@@ -728,12 +729,21 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
             continue;
         }
 #endif
-        const size_t flags    = hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT :
-                                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
-        const auto   artifact = cinn::backends::SelectSpeMmt4dQuantizeNs(arch, i8, i8, i8, mb, nb, kb, flags);
+        const size_t flags =
+            hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        const auto artifact = cinn::backends::SelectSpeMmt4dAddQuantizeNs(arch, i8, i8, i8, mb, nb, kb, flags);
         EXPECT_EQ(artifact.scope, cinn::backends::SpeKernelScope::kSpeKernel);
-        const auto kernel = sk::get_spe_mmt4d_quantize_function(arch, typeid(int8_t), typeid(int8_t), typeid(int8_t),
-                                                                { mb, nb, kb }, false, flags);
+        using namespace mlir::speir;
+        const auto kernel =
+            mb == 8  ? sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                  ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                  PackedPtr<int8_t, Tile2D<1, 1>>>(arch, flags) :
+            mb == 16 ? sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                                  ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                  PackedPtr<int8_t, Tile2D<1, 1>>>(arch, flags) :
+                       sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                  ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                  PackedPtr<int8_t, Tile2D<1, 1>>>(arch, flags);
         ASSERT_TRUE(kernel);
         for (int64_t m : { 1, 8, 9, 12, 15, 16, 17, 31, 32, 33 }) {
             // Each eight-byte segment boundary must retain row/column order.
@@ -742,85 +752,100 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
                     SCOPED_TRACE(::testing::Message() << "mb=" << mb << " hp=" << hp << " m=" << m << " n=" << n
                                                       << " row_padding=" << row_padding);
                     const int64_t pitch = n + row_padding;
-                    const int64_t span  = (m - 1) * pitch + n;
-                    ASSERT_LE(static_cast<size_t>(span), page);
-                    // The last valid byte touches PROT_NONE. Neither row gaps
-                    // nor an oversized backing allocation can hide overreads.
-                    auto * out = static_cast<int8_t *>(mapping.base) + page - span;
-                    for (int64_t i = 0; i < span; ++i) {
-                        out[i] = 77;
-                    }
-                    for (int64_t r = 0; r < m; ++r) {
-                        for (int64_t c = 0; c < n; ++c) {
-                            out[r * pitch + c] = residual_codes[(r * n + c) % residual_codes.size()];
+                    for (const bool separate_residual : { false, true }) {
+                        const int64_t rhs_pitch = separate_residual ? pitch + 5 : pitch;
+                        const int64_t span      = (m - 1) * pitch + n;
+                        ASSERT_LE(static_cast<size_t>(span), page);
+                        // The last valid byte touches PROT_NONE. Neither row gaps
+                        // nor an oversized backing allocation can hide overreads.
+                        auto * out = static_cast<int8_t *>(mapping.base) + page - span;
+                        for (int64_t i = 0; i < span; ++i) {
+                            out[i] = 77;
                         }
-                    }
-                    const auto          channels = (n + nb - 1) / nb * nb;
-                    const int64_t       k = kb + 3, kc = 2;
-                    std::vector<int8_t> a((m + mb - 1) / mb * kc * mb * kb, 0), b(channels * kc * kb, 0);
-                    // Nonzero products in both packed K blocks exercise the matrix accumulator.
-                    for (int64_t r = 0; r < m; ++r) {
-                        a[(r / mb * kc * mb + r % mb) * kb]           = int8_t(r % 5 - 2);
-                        a[((r / mb * kc + 1) * mb + r % mb) * kb + 1] = 1;
-                    }
-                    for (int64_t c = 0; c < n; ++c) {
-                        b[(c / nb * kc * nb + c % nb) * kb]           = int8_t(c % 3 - 1);
-                        b[((c / nb * kc + 1) * nb + c % nb) * kb + 1] = 1;
-                    }
-                    std::vector<float>      bias(channels), scale(channels);
-                    std::vector<_spe_fp16_> half_bias(channels), half_scale(channels);
-                    std::vector<int32_t>    correction(channels);
-                    // Distinguish metadata across N blocks as well as the
-                    // per-element residual values across both dimensions.
-                    for (int64_t c = 0; c < channels; ++c) {
-                        bias[c]       = (c / nb) % 2 ? -.09375f : .09375f;
-                        scale[c]      = (c / nb) % 2 ? .03125f : .0625f;
-                        half_bias[c]  = _spe_fp16_(bias[c]);
-                        half_scale[c] = _spe_fp16_(scale[c]);
-                        correction[c] = hp ? 0 : c % 5 - 2;
-                    }
-                    if (!hp) {
-                        // This column contributes one output code. Its scale would round to zero in FP16.
-                        scale[0]      = 0x1p-26f;
-                        correction[0] = 1 << 23;
-                        bias[0]       = 0.f;
-                    }
-                    sk::spe_epilogue_params_t<float> ep{};
-                    ep.parameters.AddBias.bias = hp ? reinterpret_cast<float *>(half_bias.data()) : bias.data();
-                    ep.parameters.AddBias.bias_stride_0 = nb * (hp ? 2 : 4);
-                    ep.parameters.ReQuantAndDeQuant.scale =
-                        hp ? reinterpret_cast<float *>(half_scale.data()) : scale.data();
-                    ep.parameters.ReQuantAndDeQuant.scale_stride_0 = nb * (hp ? 2 : 4);
-                    ep.parameters.MMT4D.cols_sum                   = correction.data();
-                    ep.parameters.MMT4D.cols_sum_stride_0          = nb * sizeof(int32_t);
-                    ep.parameters.MinMaxClip.f_min_value           = -.125f;
-                    ep.parameters.MinMaxClip.f_max_value           = .125f;
-                    ep.parameters.InplaceAddOrMul.rhs_scale        = .125f;
-                    ep.parameters.InplaceAddOrMul.rhs_zero_point   = 7;
-                    ep.parameters.InplaceAddOrMul.out_scale        = 8;
-                    ep.parameters.InplaceAddOrMul.out_zero_point   = -8;
-                    const auto execute                             = [&] {
-                        kernel(a.data(), 0, { kc * mb * kb, mb * kb }, b.data(), 0, { kc * nb * kb, nb * kb }, out, 0,
-                                                           { mb * pitch, pitch }, m, n, k, 0, 0, &ep);
-                    };
+                        std::vector<int8_t> rhs_storage;
+                        int8_t *            rhs_buf = out;
+                        if (separate_residual) {
+                            rhs_storage.assign(static_cast<size_t>((m - 1) * rhs_pitch + n), 66);
+                            rhs_buf = rhs_storage.data();
+                        }
+                        for (int64_t r = 0; r < m; ++r) {
+                            for (int64_t c = 0; c < n; ++c) {
+                                rhs_buf[r * rhs_pitch + c] = residual_codes[(r * n + c) % residual_codes.size()];
+                            }
+                        }
+                        const std::vector<int8_t> rhs_snapshot = rhs_storage;
+                        const auto                channels     = (n + nb - 1) / nb * nb;
+                        const int64_t             k = kb + 3, kc = 2;
+                        std::vector<int8_t>       a((m + mb - 1) / mb * kc * mb * kb, 0), b(channels * kc * kb, 0);
+                        // Nonzero products in both packed K blocks exercise the matrix accumulator.
+                        for (int64_t r = 0; r < m; ++r) {
+                            a[(r / mb * kc * mb + r % mb) * kb]           = int8_t(r % 5 - 2);
+                            a[((r / mb * kc + 1) * mb + r % mb) * kb + 1] = 1;
+                        }
+                        for (int64_t c = 0; c < n; ++c) {
+                            b[(c / nb * kc * nb + c % nb) * kb]           = int8_t(c % 3 - 1);
+                            b[((c / nb * kc + 1) * nb + c % nb) * kb + 1] = 1;
+                        }
+                        std::vector<float>      bias(channels), scale(channels);
+                        std::vector<_spe_fp16_> half_bias(channels), half_scale(channels);
+                        std::vector<int32_t>    correction(channels);
+                        // Distinguish metadata across N blocks as well as the
+                        // per-element residual values across both dimensions.
+                        for (int64_t c = 0; c < channels; ++c) {
+                            bias[c]       = (c / nb) % 2 ? -.09375f : .09375f;
+                            scale[c]      = (c / nb) % 2 ? .03125f : .0625f;
+                            half_bias[c]  = _spe_fp16_(bias[c]);
+                            half_scale[c] = _spe_fp16_(scale[c]);
+                            correction[c] = hp ? 0 : c % 5 - 2;
+                        }
+                        if (!hp) {
+                            // This column contributes one output code. Its scale would round to zero in FP16.
+                            scale[0]      = 0x1p-26f;
+                            correction[0] = 1 << 23;
+                            bias[0]       = 0.f;
+                        }
+                        sk::spe_epilogue_params_t<float> ep{};
+                        ep.parameters.AddBias.bias = hp ? reinterpret_cast<float *>(half_bias.data()) : bias.data();
+                        ep.parameters.AddBias.bias_stride_0 = nb * (hp ? 2 : 4);
+                        ep.parameters.ReQuantAndDeQuant.scale =
+                            hp ? reinterpret_cast<float *>(half_scale.data()) : scale.data();
+                        ep.parameters.ReQuantAndDeQuant.scale_stride_0 = nb * (hp ? 2 : 4);
+                        ep.parameters.MMT4D.cols_sum                   = correction.data();
+                        ep.parameters.MMT4D.cols_sum_stride_0          = nb * sizeof(int32_t);
+                        ep.parameters.MinMaxClip.f_min_value           = -.125f;
+                        ep.parameters.MinMaxClip.f_max_value           = .125f;
+                        ep.parameters.InplaceAddOrMul.rhs_scale        = .125f;
+                        ep.parameters.InplaceAddOrMul.rhs_zero_point   = 7;
+                        ep.parameters.InplaceAddOrMul.out_scale        = 8;
+                        ep.parameters.InplaceAddOrMul.out_zero_point   = -8;
+                        const auto execute                             = [&] {
+                            kernel(a.data(), 0, { kc * mb * kb, mb * kb }, b.data(), 0, { kc * nb * kb, nb * kb },
+                                                               rhs_buf, 0, { mb * rhs_pitch, rhs_pitch }, out, 0, { mb * pitch, pitch }, m, n, k, 0,
+                                                               0, &ep);
+                        };
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-                    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { execute(); });
-                    ASSERT_EQ(future.sync(), spert::Status::Ok);
+                        auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { execute(); });
+                        ASSERT_EQ(future.sync(), spert::Status::Ok);
 #else
-                    execute();
+                        execute();
 #endif
-                    for (int64_t r = 0; r < m; ++r) {
-                        for (int64_t c = 0; c < n; ++c) {
-                            const float dot  = float((r % 5 - 2) * (c % 3 - 1) + 1);
-                            const float conv = std::clamp((dot + correction[c]) * scale[c] + bias[c], -.125f, .125f);
-                            const float residual =
-                                float(residual_codes[(r * n + c) % residual_codes.size()] - 7) * .125f;
-                            EXPECT_EQ(out[r * pitch + c], ReferenceQuantize((conv + residual) * 8.f - 8.f, 0))
-                                << "row " << r << " column " << c;
+                        if (separate_residual) {
+                            EXPECT_EQ(rhs_storage, rhs_snapshot);
                         }
-                        if (r + 1 < m) {
-                            for (int64_t c = n; c < pitch; ++c) {
-                                EXPECT_EQ(out[r * pitch + c], 77);
+                        for (int64_t r = 0; r < m; ++r) {
+                            for (int64_t c = 0; c < n; ++c) {
+                                const float dot = float((r % 5 - 2) * (c % 3 - 1) + 1);
+                                const float conv =
+                                    std::clamp((dot + correction[c]) * scale[c] + bias[c], -.125f, .125f);
+                                const float residual =
+                                    float(residual_codes[(r * n + c) % residual_codes.size()] - 7) * .125f;
+                                EXPECT_EQ(out[r * pitch + c], ReferenceQuantize((conv + residual) * 8.f - 8.f, 0))
+                                    << "row " << r << " column " << c;
+                            }
+                            if (r + 1 < m) {
+                                for (int64_t c = n; c < pitch; ++c) {
+                                    EXPECT_EQ(out[r * pitch + c], 77);
+                                }
                             }
                         }
                     }
@@ -831,21 +856,27 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
 }
 
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-TEST(QuantizedKernelTest, OrdinaryImeInplaceAddRoundsTheCombinedScaleAtHalfway) {
+TEST(QuantizedKernelTest, OrdinaryImeAddV2RoundsTheCombinedScaleAtHalfway) {
     namespace sk = mlir::speir::spekernel;
+    using namespace mlir::speir;
     cinn::backends::InitSpeKernelContext();
     const auto       backend = spert::backend_info(spert::default_backend());
     SpineArchInfoDef info{};
     SpineCoreInfo::GetSpineCoreArchInfo(info, SpineCoreArchID(backend.core_arch_id));
     const int  mb = backend.vlen == 32 ? 8 : 16, nb = 2 * mb, kb = mb;
     const int  i8    = cinn::backends::SpeKernelDTypeId("int8_t");
-    const auto flags = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
-    if (cinn::backends::SelectSpeMmt4dQuantizeNs(info.value, i8, i8, i8, mb, nb, kb, flags).arch ==
+    const auto flags = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+    if (cinn::backends::SelectSpeMmt4dAddQuantizeNs(info.value, i8, i8, i8, mb, nb, kb, flags).arch ==
         cinn::backends::SpeKernelArch::kScalar) {
-        GTEST_SKIP() << "Requires a native IME ordinary inplace Add";
+        GTEST_SKIP() << "Requires a native IME ordinary mmt4d_add_quantize_v2";
     }
-    const auto kernel = sk::get_spe_mmt4d_quantize_function(info.value, typeid(int8_t), typeid(int8_t), typeid(int8_t),
-                                                            { mb, nb, kb }, false, flags);
+    const auto kernel =
+        mb == 8 ? sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                             ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                             PackedPtr<int8_t, Tile2D<1, 1>>>(info.value, flags) :
+                  sk::get_spe_mmt4d_add_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                             ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                             PackedPtr<int8_t, Tile2D<1, 1>>>(info.value, flags);
     ASSERT_TRUE(kernel);
     std::vector<int8_t>              lhs(mb * kb), rhs(nb * kb);
     std::vector<float>               scale(nb, .01f);
@@ -864,8 +895,8 @@ TEST(QuantizedKernelTest, OrdinaryImeInplaceAddRoundsTheCombinedScaleAtHalfway) 
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
-        kernel(lhs.data(), 0, { mb * kb, mb * kb }, rhs.data(), 0, { nb * kb, nb * kb }, &residual, 0, { mb, 1 }, 1, 1,
-               1, 0, 0, &ep);
+        kernel(lhs.data(), 0, { mb * kb, mb * kb }, rhs.data(), 0, { nb * kb, nb * kb }, &residual, 0, { mb, 1 },
+               &residual, 0, { mb, 1 }, 1, 1, 1, 0, 0, &ep);
     });
     ASSERT_EQ(future.sync(), spert::Status::Ok);
     // The two FP32 FMAs yield exactly 1.5. Scaling after the real-domain sum yields one ULP below.

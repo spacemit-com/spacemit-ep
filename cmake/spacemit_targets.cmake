@@ -184,6 +184,7 @@ function(spine_install_core_headers)
           ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
+          ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_decl.h
           ${SPINE_TENSOR_TYPES_HEADERS}
     DESTINATION ${_install_includedir})
   install(FILES ${SPINE_DLPACK_FILES} DESTINATION ${_install_includedir}/dlpack)

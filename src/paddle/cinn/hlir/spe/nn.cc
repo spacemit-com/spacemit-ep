@@ -369,7 +369,8 @@ ir::Expr AddPointerOffset(const ir::Expr & pointer, const ir::Expr & elements) {
 }
 
 ir::Expr QuantizedEpilogue(ir::Expr epilogue, const DenseQuantization & quant,
-                           int64_t nb, ir::Expr channel_offset = ir::Expr(int64_t(0))) {
+                           int64_t nb, ir::Expr channel_offset = ir::Expr(int64_t(0)),
+                           bool residual_add = false) {
     if (!quant.enabled) { return epilogue; }
     epilogue = MakeSpeEpilogueUpdate(epilogue, "ReQuantAndDeQuant.scale", AddPointerOffset(quant.scale, channel_offset));
     epilogue = MakeSpeEpilogueUpdate(epilogue, "ReQuantAndDeQuant.scale_stride_0", ir::Expr(nb * quant.scale_bytes));
@@ -381,12 +382,26 @@ ir::Expr QuantizedEpilogue(ir::Expr epilogue, const DenseQuantization & quant,
     }
     // DEQUANT retains the real clip fields already supplied by the caller.
     if (quant.dequant) return epilogue;
+    if (residual_add) {
+        epilogue = MakeSpeEpilogueUpdate(epilogue, "MinMaxClip.min_value", ir::Expr(int32_t(-128)));
+        return MakeSpeEpilogueUpdate(epilogue, "MinMaxClip.max_value", ir::Expr(int32_t(127)));
+    }
     const auto minimum = quant.minimum.present ?
         ir::Cast::Make(common::I32(), quant.minimum.value) : ir::Expr(int32_t(-128));
     const auto maximum = quant.maximum.present ?
         ir::Cast::Make(common::I32(), quant.maximum.value) : ir::Expr(int32_t(127));
     epilogue = MakeSpeEpilogueUpdate(epilogue, "MinMaxClip.min_value", minimum);
     return MakeSpeEpilogueUpdate(epilogue, "MinMaxClip.max_value", maximum);
+}
+
+ir::Expr AttachResidualEpilogue(ir::Expr epilogue, const OpTileInvocation & invocation) {
+    epilogue = MakeSpeEpilogueUpdate(epilogue, "InplaceAddOrMul.rhs_scale", ScalarLoad(invocation, 10));
+    epilogue = MakeSpeEpilogueUpdate(epilogue, "InplaceAddOrMul.rhs_zero_point",
+                                     ir::Cast::Make(common::I32(), ScalarLoad(invocation, 11)));
+    epilogue = MakeSpeEpilogueUpdate(epilogue, "InplaceAddOrMul.out_scale",
+                                     ir::Div::Make(ir::Expr(1.0f), ScalarLoad(invocation, 12)));
+    return MakeSpeEpilogueUpdate(epilogue, "InplaceAddOrMul.out_zero_point",
+                                 ir::Cast::Make(common::I32(), ScalarLoad(invocation, 13)));
 }
 
 // Geometry tags the same Var node that the declarer later emits in its For.
@@ -541,11 +556,13 @@ ir::stmt::BlockRef LowerConv2dTransposeMmt4d(const OpTileInvocation & invocation
             {batch, ih, begin, ConvGroupFeatureOffset(g, groups.geometry)}));
         const auto weight_block = add(mul(add(mul(g, e(taps)), tap), e(nc)), ir::Div::Make(c_local, e(nb)));
         const auto weight_ptr = ParameterPointer(invocation, 1, mul(weight_block, e(rhs_elements)));
-        const auto pack_call = MakeSpeCall("spe_pack",
-            {feature_ptr, e(0), MakeSpeArray({mul(input.strides_elements[2], e(elem_bytes)), e(elem_bytes)}),
-             ir::Expr(lhs), e(0), MakeSpeArray({e(mb * kp * elem_bytes), e(mb * kb * elem_bytes)}),
+        const auto pack_call = MakeSpeCall("spe_pack_v2",
+            {MakeSpePackedView(feature_ptr, e(0), SpePackInViewType(elem_bytes)),
+             MakeSpeArray({mul(input.strides_elements[2], e(elem_bytes)), e(elem_bytes)}),
+             MakeSpePackedView(ir::Expr(lhs), e(0), SpePackOutViewType(elem_bytes, mb, kb, false, false)),
+             MakeSpeArray({e(mb * kp * elem_bytes), e(mb * kb * elem_bytes)}),
              MakeSpeArray({count, e(ic)}),
-             MakeSpeArray({ir::Div::Make(add(count, e(mb - 1)), e(mb)), e(kp / kb), e(mb), e(kb)}),
+             MakeSpeArray({ir::Div::Make(add(count, e(mb - 1)), e(mb)), e(kp / kb)}),
              pad.defined() ? ir::Expr(pad) : ir::Cast::Make(common::Void().PointerOf(), MakeSpeFillValue(0.0, dtype))}, {ir::Expr(lhs)},
             {{"spe.name_space", "spekernel"}, {"spe.dtype", dtype}, {"spe.mb", int(mb)},
              {"spe.kb", int(kb)}, {"spe.perm_inner", 0}, {"spe.perm_outer", 0}});
@@ -564,13 +581,17 @@ ir::stmt::BlockRef LowerConv2dTransposeMmt4d(const OpTileInvocation & invocation
         // Compound statements are already lowered; the schedule driver
         // does not extract nested epilogue expressions into declarations.
         const auto matmul_call = MakeSpeCall(conv.matrix_kernel(),
-            {ir::Expr(lhs), e(0), MakeSpeArray({e(mb * kp * elem_bytes), e(mb * kb * elem_bytes)}),
-             ir::Expr(rhs), e(0), MakeSpeArray({e(nb * kp * elem_bytes), e(nb * kb * elem_bytes)}),
-             ir::Expr(col), e(0), MakeSpeArray({e(mb * nb * col_bytes), e(nb * col_bytes)}),
+            {MakeSpePackedView(ir::Expr(lhs), e(0), SpeMmt4dLhsViewType(dtype, mb, kb)),
+             MakeSpeArray({e(mb * kp * elem_bytes), e(mb * kb * elem_bytes)}),
+             MakeSpePackedView(ir::Expr(rhs), e(0), SpeMmt4dRhsViewType(dtype, nb, kb, conv.perm_inner())),
+             MakeSpeArray({e(nb * kp * elem_bytes), e(nb * kb * elem_bytes)}),
+             MakeSpePackedView(ir::Expr(col), e(0), SpeMmt4dOutViewType(SpeDtypeName(col_type))),
+             MakeSpeArray({e(mb * nb * col_bytes), e(nb * col_bytes)}),
              count, channels, e(ic), e(0), e(0), epilogue}, {ir::Expr(col)},
             {{"spe.name_space", "spekernel"}, {"spe.dtype", dtype}, {"spe.lhs_dtype", dtype},
              {"spe.rhs_dtype", dtype}, {"spe.out_dtype", SpeDtypeName(col_type)}, {"spe.mb", int(mb)},
-             {"spe.nb", int(nb)}, {"spe.kb", int(kb)}, {"spe.epilogue_type", int(::paddle::dialect::SpineEpilogue::kNone)}});
+             {"spe.nb", int(nb)}, {"spe.kb", int(kb)}, {"spe.perm_inner", conv.perm_inner() ? 1 : 0},
+             {"spe.epilogue_type", int(::paddle::dialect::SpineEpilogue::kNone)}});
         std::vector<ir::Expr> col_args{
             ir::Expr(col), ir::Expr(acc), MakeSpeArray({e(ih_size), e(iw_size)}), MakeSpeArray({ih, begin}),
             MakeSpeArray({e(1), count}), MakeSpeArray({mul(count, e(nb)), e(nb), e(nb)}), tap, e(1),
@@ -635,20 +656,28 @@ ir::stmt::BlockRef LowerConv2dTransposeMmt4d(const OpTileInvocation & invocation
 // The packed weight is already [nc,kc,nb,kb] (PrepackHoist), so no weight-pack
 // call is needed here; epilogue (bias/relu) is fused into the mmt4d call.
 ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
-    const auto conv = invocation.op->dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>();
+    const auto conv       = invocation.op->dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dOp>();
+    const auto conv_bin   = invocation.op->dyn_cast<::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp>();
+    const bool has_binary = static_cast<bool>(conv_bin);
+    PADDLE_ENFORCE_EQ(static_cast<bool>(conv) || has_binary, true,
+                      ::common::errors::InvalidArgument(
+                          "LowerConv2dIm2colMmt4d requires Conv2dIm2colMmt4dOp or Conv2dIm2colMmt4dWithBinaryOp"));
     const auto & input_view = BoundOperand(invocation, 0);
     const auto & input = input_view.tensor;
     const auto & packed_view = BoundOperand(invocation, 1);
     const auto & packed = packed_view.tensor;
     const auto & bias_view = BoundOperand(invocation, 2);
     const auto & bias = bias_view.tensor;
+    const TileStorageView * res_view = has_binary ? &BoundOperand(invocation, 9) : nullptr;
     const auto & tile_output = RequireOutput(invocation, 0);
     const auto nominal_extent = OutputScheduleCapacity(invocation, tile_output);
     const auto & out_view = tile_output.storage;
     const auto & out = out_view.tensor;
     const auto output_dtype = SpeDtypeName(out->type());
     const int64_t output_bytes = out->type().bytes();
-    const ::pir::Operation * source_op = conv.operation();
+    const ::pir::Operation * source_op = invocation.op;
+    const char * const op_label =
+        has_binary ? "pd_op.conv2d_im2col_mmt4d_with_binary" : "pd_op.conv2d_im2col_mmt4d";
 
     // Epilogue clip slots min(3) / max(4), null until relu/clip is fused. A slot
     // is either a pd_op.full scalar constant (relu/clip bound) or a runtime tensor.
@@ -656,28 +685,35 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
     const EpilogueBound maxb = ResolveEpilogueBound(invocation, 4);
     // Pad fill-value slot (5): the init buffer the module_init allocated and
     // filled (zero today), or the null pointer for the constant fast path.
-    const PadFillVector padf = ResolvePadFillVector(invocation, 5,
-                                                    "pd_op.conv2d_im2col_mmt4d");
+    const PadFillVector padf = ResolvePadFillVector(invocation, 5, op_label);
 
-    const int64_t mb       = conv.mb();
-    const int64_t nb       = conv.nb();
-    const int64_t kb       = conv.kb();
-    const bool    perm_inner = conv.perm_inner();
-    const auto    strides  = conv.strides();
-    const auto    dilations = conv.dilations();
-    const auto    kernel    = conv.kernel_size();
-    const int64_t kh        = kernel[0];
-    const int64_t kw        = kernel[1];
-    const int64_t sh        = strides[0];
-    const int64_t sw        = strides[1];
-    const int64_t dh        = dilations[0];
-    const int64_t dw        = dilations[1];
+    const int64_t mb         = conv ? conv.mb() : conv_bin.mb();
+    const int64_t nb         = conv ? conv.nb() : conv_bin.nb();
+    const int64_t kb         = conv ? conv.kb() : conv_bin.kb();
+    const bool    perm_inner = conv ? conv.perm_inner() : conv_bin.perm_inner();
+    const auto    strides    = conv ? conv.strides() : conv_bin.strides();
+    const auto    dilations  = conv ? conv.dilations() : conv_bin.dilations();
+    const auto    kernel     = conv ? conv.kernel_size() : conv_bin.kernel_size();
+    const int64_t conv_group = conv ? conv.group() : conv_bin.group();
+    const int64_t OC_full    = conv ? conv.output_channels() : conv_bin.output_channels();
+    const int64_t op_epi     = conv ? conv.epilogue() : conv_bin.epilogue();
+    const auto    format     = conv ? conv.data_format() : conv_bin.data_format();
+    const int64_t kh         = kernel[0];
+    const int64_t kw         = kernel[1];
+    const int64_t sh         = strides[0];
+    const int64_t sw         = strides[1];
+    const int64_t dh         = dilations[0];
+    const int64_t dw         = dilations[1];
 
-    const LayoutAxes ax = LayoutAxes::From(conv.data_format());
+    const LayoutAxes ax = LayoutAxes::From(format);
     const int n_axis = ax.n;
     const int c_axis = ax.c;
     const int h_axis = ax.h;
     const int w_axis = ax.w;
+    if (has_binary) {
+        PADDLE_ENFORCE_EQ(res_view->strides_elements[c_axis].as_int64(), 1,
+                          ::common::errors::InvalidArgument("conv_with_binary residual channels must be contiguous"));
+    }
 
     // The tile owns exactly ONE group of a grouped conv (see conv_group.h and
     // TileStrategySearchSpace::channel_group_extent), so the whole problem --
@@ -685,9 +721,8 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
     // that group's slice. `in_c` stays the FULL feature channel count: it is
     // the tensor fact the window and the pad vector are read with.
     const int64_t in_c    = input_view.logical_domain.axes[c_axis].size.as_int64();
-    const int64_t OC_full = conv.output_channels();
-    const ConvGroupPlan group_plan = PlanConvGroup(OC_full, in_c, conv.group(),
-        tile_output.iteration_region.axes[c_axis].begin, "pd_op.conv2d_im2col_mmt4d");
+    const ConvGroupPlan group_plan = PlanConvGroup(OC_full, in_c, conv_group,
+        tile_output.iteration_region.axes[c_axis].begin, op_label);
     const int64_t ic = group_plan.geometry.input_channels;
     const int64_t K  = kh * kw * ic;
     const int64_t kc = (K + kb - 1) / kb;
@@ -752,12 +787,15 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
                                             });
         a_materialized_replay = !*a_materialized_replay;
     }
-    auto schedule_decl = DeclareConv2dIm2colMmt4dSchedule(conv, ic, extent, nominal_extent, elem_bytes, ctx.TcmCapacity(),
+    auto schedule_decl = DeclareConv2dIm2colMmt4dSchedule(*source_op, ic, extent, nominal_extent, elem_bytes, ctx.TcmCapacity(),
                                                            /*staged_constant_bytes=*/0, weight_prepared,
                                                            /*feature_in_tcm=*/input_view.residency == Residency::kTcmScratch,
                                                            a_materialized_replay);
     ConstrainScratchOutputAxis(schedule_decl.problem.axes, out_view, static_cast<std::size_t>(h_axis));
     const bool    is_1x1_s1         = schedule_decl.is_1x1_s1;
+    PADDLE_ENFORCE_EQ(!has_binary || is_1x1_s1, true,
+                      ::common::errors::InvalidArgument(
+                          "conv2d_im2col_mmt4d_with_binary requires 1x1 stride-1 pad-0 ungrouped pointwise conv"));
     const bool    stage_rhs         = schedule_decl.stage_rhs;
     // A prepared weight IS the whole-weight residency (group_prepare staged the
     // full set once per worker): the whole-vs-per-block addressing below must
@@ -936,6 +974,15 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
                 PADDLE_ENFORCE_EQ(proof != nullptr && proof->value != 0, true,
                                   ::common::errors::InvalidArgument(
                                       "materialized 1x1 pack requires a contiguous valid spatial rectangle"));
+                if (has_binary) {
+                    const auto res_pitch = ir::Mul::Make(columns.size, res_view->strides_elements[w_axis]);
+                    const auto res_contig =
+                        framework::SimplifyTileExpr(ir::EQ::Make(res_view->strides_elements[h_axis], res_pitch));
+                    const auto * res_proof = res_contig.As<ir::UIntImm>();
+                    PADDLE_ENFORCE_EQ(res_proof != nullptr && res_proof->value != 0, true,
+                                      ::common::errors::InvalidArgument(
+                                          "materialized 1x1 conv_with_binary requires a contiguous residual rectangle"));
+                }
             } else if (!a_materialized) {
                 PADDLE_ENFORCE_EQ(h_tile, 1,
                                   ::common::errors::InvalidArgument("row-wise 1x1 pack requires one output row"));
@@ -948,13 +995,18 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
             // backing tensor; normalization supplies offset zero for empty input.
             // Its pad pointer is also mandatory, including exact block multiples.
             pack_call = MakeSpeCall(
-                "spe_pack", { ir::Expr(input_view.tensor), ir::Mul::Make(window.base_offset_elements, ir::Expr(elem_bytes)),
-                              MakeSpeArray({ ir::Mul::Make(in_iw_stride, ir::Expr(elem_bytes)), ir::Expr(elem_bytes) }),
-                              ir::Expr(temp_pack), ir::Expr(int64_t(0)),
-                              MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
-                              MakeSpeArray({ pointwise_valid_rows, ir::Expr(K) }),
-                              MakeSpeArray({ ir::Expr(mc), ir::Expr(kc), ir::Expr(mb), ir::Expr(kb) }),
-                              MakeSpePadZero() }, { ir::Expr(temp_pack) },
+                "spe_pack_v2",
+                { MakeSpePackedView(ir::Expr(input_view.tensor),
+                                    ir::Mul::Make(window.base_offset_elements, ir::Expr(elem_bytes)),
+                                    SpePackInViewType(elem_bytes)),
+                  MakeSpeArray({ ir::Mul::Make(in_iw_stride, ir::Expr(elem_bytes)), ir::Expr(elem_bytes) }),
+                  MakeSpePackedView(ir::Expr(temp_pack), ir::Expr(int64_t(0)),
+                                    SpePackOutViewType(elem_bytes, mb, kb, false, false)),
+                  MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
+                  MakeSpeArray({ pointwise_valid_rows, ir::Expr(K) }),
+                  MakeSpeArray({ ir::Expr(mc), ir::Expr(kc) }),
+                  MakeSpePadZero() },
+                { ir::Expr(temp_pack) },
                 { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype },
                   { "spe.mb", static_cast<int>(mb) }, { "spe.kb", static_cast<int>(kb) },
                   { "spe.perm_inner", 0 }, { "spe.perm_outer", 0 } });
@@ -992,10 +1044,16 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
                     { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype } });
             }
             pack_call = MakeSpeCall(
-                "spe_pack", { ir::Expr(temp_im2col), ir::Expr(int64_t(0)),
-                              MakeSpeArray({ ir::Expr(K * elem_bytes), ir::Expr(elem_bytes) }), ir::Expr(temp_pack), ir::Expr(int64_t(0)),
-                              MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
-                              MakeSpeArray({ output_count, ir::Expr(K) }), MakeSpeArray({ ir::Expr(mc), ir::Expr(kc), ir::Expr(mb), ir::Expr(kb) }), MakeSpePadZero() }, { ir::Expr(temp_pack) },
+                "spe_pack_v2",
+                { MakeSpePackedView(ir::Expr(temp_im2col), ir::Expr(int64_t(0)), SpePackInViewType(elem_bytes)),
+                  MakeSpeArray({ ir::Expr(K * elem_bytes), ir::Expr(elem_bytes) }),
+                  MakeSpePackedView(ir::Expr(temp_pack), ir::Expr(int64_t(0)),
+                                    SpePackOutViewType(elem_bytes, mb, kb, false, false)),
+                  MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
+                  MakeSpeArray({ output_count, ir::Expr(K) }),
+                  MakeSpeArray({ ir::Expr(mc), ir::Expr(kc) }),
+                  MakeSpePadZero() },
+                { ir::Expr(temp_pack) },
                 { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype },
                   { "spe.mb", static_cast<int>(mb) }, { "spe.kb", static_cast<int>(kb) },
                   { "spe.perm_inner", 0 }, { "spe.perm_outer", 0 } });
@@ -1043,9 +1101,9 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
         }
 
         // The specialized op owns the complete epilogue, including quantization.
-        const int epilogue = static_cast<int>(conv.epilogue());
-        const ir::Expr min_arg = EpilogueBoundExpr(minb, quant.dequant ? "float" : dtype, true);
-        const ir::Expr max_arg = EpilogueBoundExpr(maxb, quant.dequant ? "float" : dtype, false);
+        const int epilogue = static_cast<int>(op_epi);
+        const ir::Expr min_arg = EpilogueBoundExpr(minb, (quant.dequant || has_binary) ? "float" : dtype, true);
+        const ir::Expr max_arg = EpilogueBoundExpr(maxb, (quant.dequant || has_binary) ? "float" : dtype, false);
         const ir::Expr rhs_arg = stage_rhs ? ir::Expr(weight_tcm) : ir::Expr(packed);
         // Epilogue parameter pack (bias + min/max clip), sunk into IR as a
         // immutable epilogue chain (the base and updates are scheduled by dependency)
@@ -1099,8 +1157,12 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
         const ir::Expr epilogue_stride = MakeSpeEpilogueUpdate(epilogue_bias, "AddBias.bias_stride_0", ir::Expr(nb * bias->type().bytes()));
         const ir::Expr epilogue_min = MakeSpeEpilogueUpdate(epilogue_stride, "MinMaxClip.f_min_value", min_arg);
         const ir::Expr epilogue_float = MakeSpeEpilogueUpdate(epilogue_min, "MinMaxClip.f_max_value", max_arg);
-        const ir::Expr epilogue_init =
-            QuantizedEpilogue(quant.enabled && !quant.dequant ? epilogue_stride : epilogue_float, quant, nb);
+        ir::Expr epilogue_init =
+            QuantizedEpilogue(quant.enabled && !quant.dequant && !has_binary ? epilogue_stride : epilogue_float, quant,
+                              nb, ir::Expr(int64_t(0)), has_binary);
+        if (has_binary && quant.enabled) {
+            epilogue_init = AttachResidualEpilogue(epilogue_init, invocation);
+        }
 
         // --- byte-unit offsets, sunk from codegen (the "semantic sink" discipline) ---
         // rhs offset: a per-block staged TCM block is already selected (offset 0).
@@ -1133,31 +1195,57 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
             : m_start;
         auto output_point = RegionBegin(output_block);
         output_point[c_axis] = c_global;
+        auto res_point = output_point;
         if (is_1x1_s1) {
             output_point[h_axis] = pointwise_out_h;
             output_point[w_axis] = pointwise_out_w;
+            res_point[h_axis]    = pointwise_out_h;
+            res_point[w_axis]    = pointwise_out_w;
             for (std::size_t axis = 0; axis < output_point.size(); ++axis) {
                 output_point[axis] = framework::SimplifyTileExpr(ir::Select::Make(
                     window.has_data, output_point[axis], out_view.origin[axis]));
+                if (has_binary) {
+                    res_point[axis] = framework::SimplifyTileExpr(ir::Select::Make(
+                        window.has_data, res_point[axis], res_view->origin[axis]));
+                }
             }
         }
         const ir::Expr out_offset_bytes = out_view.ByteOffset(output_point);
 
+        std::vector<ir::Expr> mmt4d_reads{
+            MakeSpePackedView(ir::Expr(temp_pack), ir::Expr(int64_t(0)), SpeMmt4dLhsViewType(dtype, mb, kb)),
+            MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
+            MakeSpePackedView(rhs_arg, rhs_offset_bytes, SpeMmt4dRhsViewType(dtype, nb, kb, perm_inner)),
+            MakeSpeArray({ ir::Expr(kc * nb * kb * elem_bytes), ir::Expr(nb * kb * elem_bytes) }),
+        };
+        if (has_binary) {
+            const int64_t  res_c_phys       = res_view->strides_elements[w_axis].as_int64();
+            const ir::Expr res_offset_bytes = res_view->ByteOffset(res_point);
+            mmt4d_reads.push_back(
+                MakeSpePackedView(ir::Expr(res_view->tensor), res_offset_bytes, SpeMmt4dResidualViewType(output_dtype)));
+            mmt4d_reads.push_back(
+                MakeSpeArray({ ir::Expr(mb * res_c_phys * output_bytes), ir::Expr(res_c_phys * output_bytes) }));
+        }
+        mmt4d_reads.push_back(MakeSpePackedView(ir::Expr(out), out_offset_bytes, SpeMmt4dOutViewType(output_dtype)));
+        mmt4d_reads.push_back(
+            MakeSpeArray({ ir::Expr(mb * out_c_phys * output_bytes), ir::Expr(out_c_phys * output_bytes) }));
+        mmt4d_reads.push_back(mmt4d_m);
+        mmt4d_reads.push_back(n_count);
+        mmt4d_reads.push_back(ir::Expr(K));
+        mmt4d_reads.push_back(mmt4d_m_start);
+        mmt4d_reads.push_back(ConvGroupLocalChannel(c_global, group_index, group_plan.geometry));
+        mmt4d_reads.push_back(epilogue_init);
+
+        const std::string kernel_name = has_binary
+                                            ? (quant.enabled ? "spe_mmt4d_add_quantize_v2" : "spe_mmt4d_add_v2")
+                                            : (quant.enabled ? "spe_mmt4d_quantize_v2" : "spe_mmt4d_v2");
         const ir::Expr mmt4d_call =
-            MakeSpeCall(quant.enabled ? "spe_mmt4d_quantize" : (perm_inner ? "spe_mmt4d_transb" : "spe_mmt4d"),
-                        { ir::Expr(temp_pack), ir::Expr(int64_t(0)),
-                          MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
-                          rhs_arg, rhs_offset_bytes,
-                          MakeSpeArray({ ir::Expr(kc * nb * kb * elem_bytes), ir::Expr(nb * kb * elem_bytes) }),
-                          ir::Expr(out), out_offset_bytes,
-                          MakeSpeArray({ ir::Expr(mb * out_c_phys * output_bytes), ir::Expr(out_c_phys * output_bytes) }),
-                          mmt4d_m, n_count, ir::Expr(K), mmt4d_m_start,
-                          ConvGroupLocalChannel(c_global, group_index, group_plan.geometry), epilogue_init },
-                        { ir::Expr(out) },
+            MakeSpeCall(kernel_name, std::move(mmt4d_reads), { ir::Expr(out) },
                         { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype },
                           { "spe.lhs_dtype", dtype }, { "spe.rhs_dtype", dtype }, { "spe.out_dtype", output_dtype },
                           { "spe.mb", static_cast<int>(mb) }, { "spe.nb", static_cast<int>(nb) },
-                          { "spe.kb", static_cast<int>(kb) }, { "spe.epilogue_type", epilogue } });
+                          { "spe.kb", static_cast<int>(kb) }, { "spe.perm_inner", perm_inner ? 1 : 0 },
+                          { "spe.epilogue_type", epilogue } });
 
         // Attach the real kernel calls to the declarer's facts by id — deps / writes
         // / reads / numel / scale stay the declarer's single source of truth and are
@@ -1337,17 +1425,18 @@ ir::stmt::BlockRef LowerConv2dExpandIm2colMmt4d(const OpTileInvocation & invocat
     const ir::Expr in_iw_stride    = window.stride_w_elements;
     const ir::Expr zero(int64_t{ 0 });
     const ir::Expr im2col_pack_call = MakeSpeCall(
-        "spe_im2col_pack_2d",
-        { ir::Expr(input_view.tensor), in_offset_bytes,
+        "spe_im2col_pack_2d_v2",
+        { MakeSpePackedView(ir::Expr(input_view.tensor), in_offset_bytes, SpePackInViewType(elem_bytes)),
           MakeSpeArray({ ir::Mul::Make(in_ih_stride, ir::Expr(elem_bytes)),
                          ir::Mul::Make(in_iw_stride, ir::Expr(elem_bytes)) }),
-          ir::Expr(temp_pack), ir::Expr(int64_t(0)),
+          MakeSpePackedView(ir::Expr(temp_pack), ir::Expr(int64_t(0)),
+                            SpePackOutViewType(elem_bytes, mb, kb, false, false)),
           MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
           // input_shape is the readable window; output_shape is THIS tile's
           // output plane, because the kernel decodes the row ordinal as
           // `mz / output_shape[1]` against a window-local base.
-          MakeSpeArrayPointer({ WindowReadableH(window), WindowReadableW(window) }),
-          MakeSpeArrayPointer({ h_count, w_count }), zero, zero, zero, zero, zero, output_count, pad_arg },
+          MakeSpeArray({ WindowReadableH(window), WindowReadableW(window) }),
+          MakeSpeArray({ h_count, w_count }), zero, zero, zero, zero, zero, output_count, pad_arg },
         { ir::Expr(temp_pack) },
         { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype }, { "spe.lhs_dtype", dtype },
           { "spe.rhs_dtype", dtype }, { "spe.out_dtype", dtype }, { "spe.mb", static_cast<int>(mb) },
@@ -1416,19 +1505,20 @@ ir::stmt::BlockRef LowerConv2dExpandIm2colMmt4d(const OpTileInvocation & invocat
     const ir::Expr out_offset_bytes = out_view.ByteOffset(output_point);
 
     const ir::Expr mmt4d_call =
-        MakeSpeCall(quant.enabled ? "spe_mmt4d_quantize" : "spe_mmt4d",
-                    { ir::Expr(temp_pack), ir::Expr(int64_t(0)),
-                      MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }), rhs_arg,
-                      rhs_offset_bytes,
+        MakeSpeCall(quant.enabled ? "spe_mmt4d_quantize_v2" : "spe_mmt4d_v2",
+                    { MakeSpePackedView(ir::Expr(temp_pack), ir::Expr(int64_t(0)),
+                                        SpeMmt4dLhsViewType(dtype, mb, kb)),
+                      MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
+                      MakeSpePackedView(rhs_arg, rhs_offset_bytes, SpeMmt4dRhsViewType(dtype, nb, kb, false)),
                       MakeSpeArray({ ir::Expr(kc * nb * kb * elem_bytes), ir::Expr(nb * kb * elem_bytes) }),
-                      ir::Expr(out), out_offset_bytes,
+                      MakeSpePackedView(ir::Expr(out), out_offset_bytes, SpeMmt4dOutViewType(dtype)),
                       MakeSpeArray({ ir::Expr(mb * out_c_phys * elem_bytes), ir::Expr(out_c_phys * elem_bytes) }),
                       output_count, n_count, ir::Expr(K), m_start, ir::Expr(int64_t(0)), epilogue_init },
                     { ir::Expr(out) },
                     { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype }, { "spe.lhs_dtype", dtype },
                       { "spe.rhs_dtype", dtype }, { "spe.out_dtype", dtype }, { "spe.mb", static_cast<int>(mb) },
                       { "spe.nb", static_cast<int>(nb) }, { "spe.kb", static_cast<int>(kb) },
-                      { "spe.epilogue_type", epilogue } });
+                      { "spe.perm_inner", 0 }, { "spe.epilogue_type", epilogue } });
 
     // Attach the real kernel calls to the declarer's facts by id — deps /
     // writes / reads / numel / scale stay the declarer's single source of truth.
@@ -1877,31 +1967,41 @@ ir::stmt::BlockRef LowerConv2dDirect(const OpTileInvocation & invocation, const 
 // with a null bias or unbounded clip when absent. Quantized paths preserve the
 // specialization's complete requant, HP or dequant epilogue mask.
 ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
-    const auto mm = invocation.op->dyn_cast<::paddle::dialect::MatmulMmt4dConstantOp>();
+    const auto mm         = invocation.op->dyn_cast<::paddle::dialect::MatmulMmt4dConstantOp>();
+    const auto mm_bin     = invocation.op->dyn_cast<::paddle::dialect::MatmulMmt4dConstantWithBinaryOp>();
+    const bool has_binary = static_cast<bool>(mm_bin);
+    PADDLE_ENFORCE_EQ(
+        static_cast<bool>(mm) || has_binary, true,
+        ::common::errors::InvalidArgument(
+            "LowerMatmulMmt4dConstant requires MatmulMmt4dConstantOp or MatmulMmt4dConstantWithBinaryOp"));
     const auto & lhs_view = BoundOperand(invocation, 0);
     const auto & lhs = lhs_view.tensor;
     const auto & rhs_view = BoundOperand(invocation, 1);
     const auto & rhs = rhs_view.tensor;
+    const TileStorageView * res_view = has_binary ? &BoundOperand(invocation, 9) : nullptr;
     const auto & tile_output = RequireOutput(invocation, 0);
     const auto & out_view = tile_output.storage;
     const auto & out = out_view.tensor;
 
     // Epilogue slots preserve their original PIR identities. Absent bias and
     // clip operands do not shift any later parameter's binding.
-    const auto * op = mm.operation();
+    const auto * op = invocation.op;
     ir::Tensor   bias;  // undefined == absent
     if (op->operand_source(2)) bias = BoundOperand(invocation, 2).tensor;
     const EpilogueBound minb = ResolveEpilogueBound(invocation, 3);
     const EpilogueBound maxb = ResolveEpilogueBound(invocation, 4);
     // Matmul retains the original pad slot although its feature access has no spatial padding.
-    (void) ResolvePadFillVector(invocation, 5, "pd_op.matmul_mmt4d_constant");
+    (void) ResolvePadFillVector(invocation, 5,
+                                has_binary ? "pd_op.matmul_mmt4d_constant_with_binary" : "pd_op.matmul_mmt4d_constant");
     const auto quant = ResolveDenseQuantization(invocation, minb, maxb);
-    PADDLE_ENFORCE_EQ(!quant.enabled || !mm.perm_inner(), true,
+    const bool perm_inner = mm ? mm.perm_inner() : mm_bin.perm_inner();
+    PADDLE_ENFORCE_EQ(!quant.enabled || !perm_inner, true,
         ::common::errors::InvalidArgument("quantized mmt4d requires packed [nc,kc,nb,kb] weights"));
 
-    const int64_t mb = mm.mb();
-    const int64_t nb = mm.nb();
-    const int64_t kb = mm.kb();
+    const int64_t mb = mm ? mm.mb() : mm_bin.mb();
+    const int64_t nb = mm ? mm.nb() : mm_bin.nb();
+    const int64_t kb = mm ? mm.kb() : mm_bin.kb();
+    const int64_t op_epi = mm ? mm.epilogue() : mm_bin.epilogue();
     const int64_t elem_bytes = lhs->type().bits() / 8;
     const int64_t out_elem_bytes = out->type().bits() / 8;
 
@@ -1913,11 +2013,15 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
     const auto N_stride = out_view.strides_elements[m_axis];
     PADDLE_ENFORCE_EQ(out_view.strides_elements[n_axis].as_int64() == 1, true,
                       ::common::errors::InvalidArgument("matmul output columns must be contiguous"));
+    if (has_binary) {
+        PADDLE_ENFORCE_EQ(res_view->strides_elements[n_axis].as_int64(), 1,
+                          ::common::errors::InvalidArgument("matmul residual columns must be contiguous"));
+    }
     const auto extent = RegionSizes(tile_output.iteration_region);
     const std::string dtype = SpeDtypeName(lhs->type());
 
     const auto declare = [&](bool staged) {
-        return DeclareMatmulMmt4dConstantSchedule(mm, K, kc, N_full, extent, elem_bytes, ctx.TcmCapacity(), staged,
+        return DeclareMatmulMmt4dConstantSchedule(*op, K, kc, N_full, extent, elem_bytes, ctx.TcmCapacity(), staged,
                                                   lhs_view.residency == Residency::kTcmScratch,
                                                   framework::MakeTargetCapabilities(ctx.target).KernelTarget());
     };
@@ -1926,7 +2030,7 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
         decision = *ctx.external_loop_schedule;
     } else {
         std::vector<LoopScheduleProblem> candidates{ declare(false).problem };
-        if (!mm.perm_inner()) {
+        if (!perm_inner) {
             candidates.push_back(declare(true).problem);
         }
         decision = SolveLoopScheduleCandidates(candidates, ctx.TcmCapacity()).result.decision;
@@ -1941,11 +2045,11 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
     PADDLE_ENFORCE_EQ(m_tile >= mb && m_tile % mb == 0 && n_tile >= nb && n_tile % nb == 0, true,
                       ::common::errors::InvalidArgument("MatMul macro steps must be positive microblock multiples"));
     const int64_t mc        = m_tile / mb;
-    const auto    temp_pack = MakeTempTensor(TempName("mm_lhs_pack", mm.operation()),
+    const auto    temp_pack = MakeTempTensor(TempName("mm_lhs_pack", op),
                                              { ir::Expr(mc), ir::Expr(kc), ir::Expr(mb), ir::Expr(kb) }, lhs->type());
     ir::Tensor    weight_tcm;
     if (stage_rhs) {
-        weight_tcm = MakeTempTensor(TempName("mm_rhs_stage", mm.operation()),
+        weight_tcm = MakeTempTensor(TempName("mm_rhs_stage", op),
                                     { ir::Expr(n_tile / nb), ir::Expr(kc), ir::Expr(nb), ir::Expr(kb) }, rhs->type());
     }
     const auto mi = ScheduledAxis(schedule_decl.problem, "mi");
@@ -1973,20 +2077,18 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
     // end. M=1 wastes mb-1 rows in the packed tile; spe_mmt4d only reads them back
     // up to `m`.
     const ir::Expr pack_call =
-        MakeSpeCall("spe_pack",
+        MakeSpeCall("spe_pack_v2",
                     {
-                        ir::Expr(lhs), lhs_offset,
+                        MakeSpePackedView(ir::Expr(lhs), lhs_offset, SpePackInViewType(elem_bytes)),
                         MakeSpeArray({ ir::Mul::Make(lhs_view.strides_elements[m_axis], ir::Expr(elem_bytes)),
-                                      ir::Mul::Make(lhs_view.strides_elements[n_axis], ir::Expr(elem_bytes)) }
-                        ),
-                        ir::Expr(temp_pack), ir::Expr(int64_t(0)),
-                        MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }
-                        ),
-                        MakeSpeArray({ active_m, ir::Expr(K) }
-                        ),
-                        MakeSpeArray({ ir::Expr(mc), ir::Expr(kc), ir::Expr(mb), ir::Expr(kb) }
-                        ), MakeSpePadZero()
-    },
+                                      ir::Mul::Make(lhs_view.strides_elements[n_axis], ir::Expr(elem_bytes)) }),
+                        MakeSpePackedView(ir::Expr(temp_pack), ir::Expr(int64_t(0)),
+                                          SpePackOutViewType(elem_bytes, mb, kb, false, false)),
+                        MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
+                        MakeSpeArray({ active_m, ir::Expr(K) }),
+                        MakeSpeArray({ ir::Expr(mc), ir::Expr(kc) }),
+                        MakeSpePadZero()
+                    },
                     { ir::Expr(temp_pack) },
                     { { "spe.name_space", "spekernel" },
                       { "spe.dtype", dtype },
@@ -1996,9 +2098,10 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
                       { "spe.perm_outer", 0 } });
 
     // Preserve the quantized specialization's complete mask (requant, HP or
-    // dequant). Float dispatch retains its universal bias+clip instance;
-    // absent parameters become a null bias and an unbounded clip.
-    const int epilogue = quant.enabled ? static_cast<int>(mm.epilogue()) : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+    // dequant), and preserve HP/Add epilogues on fused MatMul+Add. Ordinary
+    // float dispatch retains its universal bias+clip instance; absent
+    // parameters become a null bias and an unbounded clip.
+    const int epilogue = (quant.enabled || has_binary) ? static_cast<int>(op_epi) : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
     // The mmt4d epilogue reads nb bias values per n-block REGARDLESS of the
     // tail clamp (only the output writes are clamped to valid_n) — that is the
     // kernel ABI, so the CALLER must hand it a bias readable to the nb block
@@ -2010,7 +2113,7 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
     ir::Expr      bias_stage_call;
     if (bias.defined() && N_full % nb != 0) {
         const int64_t padded_n = ((N_full + nb - 1) / nb) * nb;
-        bias_operand           = MakeTempTensor(TempName("mm_bias_pad", mm.operation()), { ir::Expr(padded_n) },
+        bias_operand           = MakeTempTensor(TempName("mm_bias_pad", op), { ir::Expr(padded_n) },
                                                 bias->type());
         // See LowerConv2dIm2colMmt4d's bias_pad: the copy spans the bias's own
         // element width, not the lhs dtype's.
@@ -2025,20 +2128,27 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
     const ir::Expr bias_arg = bias_operand.defined()
         ? (bias_stage_call.defined() ? ir::Expr(bias_operand) : ParameterPointer(invocation, 2))
         : ir::Expr(int64_t(0));
-    const ir::Expr min_arg  = EpilogueBoundExpr(minb, quant.dequant ? "float" : dtype, true);
-    const ir::Expr max_arg  = EpilogueBoundExpr(maxb, quant.dequant ? "float" : dtype, false);
+    const ir::Expr min_arg  = EpilogueBoundExpr(minb, (quant.dequant || has_binary) ? "float" : dtype, true);
+    const ir::Expr max_arg  = EpilogueBoundExpr(maxb, (quant.dequant || has_binary) ? "float" : dtype, false);
     // Epilogue parameter pack (bias + min/max clip), sunk into IR as a
     // immutable epilogue chain. Ordinary FC bias is optional; HP preparation
     // materializes a bias even when the source FC omits it. The block stride
     // follows the prepared bias's storage width.
     const std::string epi_name = TempName("mmt4d_epi", op);
-    const ir::Expr epilogue_base = MakeSpeEpilogue("bias_minmax", "float", epi_name);
+    const ir::Expr epilogue_base = MakeSpeEpilogue(
+        "bias_minmax", (!quant.enabled && (epilogue & ::paddle::dialect::SpineEpilogue::kHpAddBias)) ? "_spe_fp16_" : "float",
+        epi_name);
     const ir::Expr epilogue_bias = MakeSpeEpilogueUpdate(epilogue_base, "AddBias.bias", bias_arg);
     const ir::Expr epilogue_stride = MakeSpeEpilogueUpdate(
         epilogue_bias, "AddBias.bias_stride_0", ir::Expr(bias.defined() ? nb * bias->type().bytes() : int64_t(0)));
     const ir::Expr epilogue_min = MakeSpeEpilogueUpdate(epilogue_stride, "MinMaxClip.f_min_value", min_arg);
     const ir::Expr epilogue_float = MakeSpeEpilogueUpdate(epilogue_min, "MinMaxClip.f_max_value", max_arg);
-    const ir::Expr epilogue_init = QuantizedEpilogue(quant.enabled && !quant.dequant ? epilogue_stride : epilogue_float, quant, nb);
+    ir::Expr epilogue_init = QuantizedEpilogue(
+        quant.enabled && !quant.dequant && !has_binary ? epilogue_stride : epilogue_float, quant, nb,
+        ir::Expr(int64_t(0)), has_binary);
+    if (has_binary && quant.enabled) {
+        epilogue_init = AttachResidualEpilogue(epilogue_init, invocation);
+    }
 
     // --- byte-unit offsets/strides, sunk from codegen (dtype + block known here) ---
     const ir::Expr rhs_offset_bytes = ir::Add::Make(
@@ -2057,32 +2167,47 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
                         { ir::Expr(weight_tcm) }, { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype } });
     }
     const ir::Expr out_offset_bytes = out_view.ByteOffset(output_point);
+    const std::string out_dtype_name = SpeDtypeName(out->type());
+    std::vector<ir::Expr> mmt4d_reads{
+        MakeSpePackedView(ir::Expr(temp_pack), ir::Expr(int64_t(0)), SpeMmt4dLhsViewType(dtype, mb, kb)),
+        MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
+        MakeSpePackedView(ir::Expr(stage_rhs ? weight_tcm : rhs),
+                          stage_rhs ? ir::Expr(int64_t(0)) : rhs_offset_bytes,
+                          SpeMmt4dRhsViewType(dtype, nb, kb, perm_inner)),
+        MakeSpeArray({ ir::Expr(kc * nb * kb * elem_bytes), ir::Expr(nb * kb * elem_bytes) }),
+    };
+    if (has_binary) {
+        const auto     res_row_stride   = res_view->strides_elements[m_axis];
+        const ir::Expr res_offset_bytes = res_view->ByteOffset(output_point);
+        mmt4d_reads.push_back(
+            MakeSpePackedView(ir::Expr(res_view->tensor), res_offset_bytes, SpeMmt4dResidualViewType(out_dtype_name)));
+        mmt4d_reads.push_back(MakeSpeArray({ ir::Mul::Make(res_row_stride, ir::Expr(mb * out_elem_bytes)),
+                                             ir::Mul::Make(res_row_stride, ir::Expr(out_elem_bytes)) }));
+    }
+    mmt4d_reads.push_back(MakeSpePackedView(ir::Expr(out), out_offset_bytes, SpeMmt4dOutViewType(out_dtype_name)));
+    mmt4d_reads.push_back(MakeSpeArray({ ir::Mul::Make(N_stride, ir::Expr(mb * out_elem_bytes)),
+                                         ir::Mul::Make(N_stride, ir::Expr(out_elem_bytes)) }));
+    mmt4d_reads.push_back(active_m);
+    mmt4d_reads.push_back(n_count);
+    mmt4d_reads.push_back(ir::Expr(K));
+    mmt4d_reads.push_back(m_start);
+    mmt4d_reads.push_back(n_start);
+    mmt4d_reads.push_back(epilogue_init);
+
+    const std::string kernel_name = has_binary
+                                        ? (quant.enabled ? "spe_mmt4d_add_quantize_v2" : "spe_mmt4d_add_v2")
+                                        : (quant.enabled ? "spe_mmt4d_quantize_v2" : "spe_mmt4d_v2");
     const ir::Expr mmt4d_call =
-        // The packed rhs inner-block layout decides the kernel: [nc,kc,nb,kb]
-        // -> spe_mmt4d, [nc,kc,kb,nb] -> spe_mmt4d_transb. This mirrors conv
-        // (LowerConv2dIm2colMmt4d); hard-coding spe_mmt4d here requested a
-        // non-instantiated template for the fp32 mb8/nb32/kb8 blocking.
-        MakeSpeCall(quant.enabled ? "spe_mmt4d_quantize" : (mm.perm_inner() ? "spe_mmt4d_transb" : "spe_mmt4d"),
-                    {
-                        ir::Expr(temp_pack), ir::Expr(int64_t(0)),
-                        MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }
-                        ),
-                        ir::Expr(stage_rhs ? weight_tcm : rhs), stage_rhs ? ir::Expr(int64_t(0)) : rhs_offset_bytes,
-                        MakeSpeArray({ ir::Expr(kc * nb * kb * elem_bytes), ir::Expr(nb * kb * elem_bytes) }
-                        ),
-                        ir::Expr(out), out_offset_bytes,
-                        MakeSpeArray({ ir::Mul::Make(N_stride, ir::Expr(mb * out_elem_bytes)),
-                                      ir::Mul::Make(N_stride, ir::Expr(out_elem_bytes)) }
-                        ),
-                        active_m, n_count, ir::Expr(K), m_start, n_start, epilogue_init
-    },
-                    { ir::Expr(out) },
+        MakeSpeCall(kernel_name, std::move(mmt4d_reads), { ir::Expr(out) },
                     { { "spe.name_space", "spekernel" },
                       { "spe.dtype", dtype },
+                      { "spe.lhs_dtype", dtype },
+                      { "spe.rhs_dtype", dtype },
                       { "spe.mb", static_cast<int>(mb) },
                       { "spe.nb", static_cast<int>(nb) },
                       { "spe.kb", static_cast<int>(kb) },
-                      { "spe.out_dtype", SpeDtypeName(out->type()) },
+                      { "spe.perm_inner", perm_inner ? 1 : 0 },
+                      { "spe.out_dtype", out_dtype_name },
                       { "spe.epilogue_type", epilogue } });
 
     // Replay the selected residency and macro geometry; call placement and
@@ -2225,22 +2350,27 @@ ir::stmt::BlockRef LowerMatmulMmt4d(const OpTileInvocation & invocation, const T
     const bool pack_kn = contiguous_n && noncontiguous_k &&
         backends::SelectSpePackNs(framework::MakeTargetCapabilities(ctx.target).KernelTarget(), elem_bytes,
                                   kb, nb, !mm.perm_inner(), true).arch != backends::SpeKernelArch::kScalar;
+    const int64_t rhs_pack_mb         = pack_kn ? kb : nb;
+    const int64_t rhs_pack_kb         = pack_kn ? nb : kb;
+    const bool    rhs_pack_perm_inner = pack_kn ? !mm.perm_inner() : mm.perm_inner();
     const ir::Expr rhs_pack_call =
-        MakeSpeCall("spe_pack",
-                    { ir::Expr(rhs), rhs_base,
+        MakeSpeCall("spe_pack_v2",
+                    { MakeSpePackedView(ir::Expr(rhs), rhs_base, SpePackInViewType(elem_bytes)),
                       pack_kn ? MakeSpeArray({ rhs_stride_k, rhs_stride_n }) :
                                 MakeSpeArray({ rhs_stride_n, rhs_stride_k }),
-                      ir::Expr(rhs_pack), ir::Expr(int64_t(0)),
+                      MakeSpePackedView(ir::Expr(rhs_pack), ir::Expr(int64_t(0)),
+                                        SpePackOutViewType(elem_bytes, rhs_pack_mb, rhs_pack_kb, rhs_pack_perm_inner,
+                                                           pack_kn)),
                       MakeSpeArray({ ir::Expr(kc * nb * kb * elem_bytes), ir::Expr(nb * kb * elem_bytes) }),
                       pack_kn ? MakeSpeArray({ ir::Expr(K), extent.back() }) :
                                 MakeSpeArray({ extent.back(), ir::Expr(K) }),
-                      MakeSpeArray({ ir::Expr(rhs_nc), ir::Expr(kc), ir::Expr(nb), ir::Expr(kb) }), MakeSpePadZero() },
+                      MakeSpeArray({ ir::Expr(rhs_nc), ir::Expr(kc) }), MakeSpePadZero() },
                     { ir::Expr(rhs_pack) },
                     { { "spe.name_space", "spekernel" },
                       { "spe.dtype", dtype },
-                      { "spe.mb", static_cast<int>(pack_kn ? kb : nb) },
-                      { "spe.kb", static_cast<int>(pack_kn ? nb : kb) },
-                      { "spe.perm_inner", (pack_kn ? !mm.perm_inner() : mm.perm_inner()) ? 1 : 0 },
+                      { "spe.mb", static_cast<int>(rhs_pack_mb) },
+                      { "spe.kb", static_cast<int>(rhs_pack_kb) },
+                      { "spe.perm_inner", rhs_pack_perm_inner ? 1 : 0 },
                       { "spe.perm_outer", pack_kn ? 1 : 0 } });
 
     // --- lhs pack: [1,kc,mb,kb], one call per (batch, m-block) ---------------
@@ -2256,13 +2386,14 @@ ir::stmt::BlockRef LowerMatmulMmt4d(const OpTileInvocation & invocation, const T
     ir::Tensor lhs_pack = MakeTempTensor(TempName("mm_lhs_pack", op),
                                          { ir::Expr(int64_t(1)), ir::Expr(kc), ir::Expr(mb), ir::Expr(kb) }, lhs->type());
     const ir::Expr lhs_pack_call =
-        MakeSpeCall("spe_pack",
-                    { ir::Expr(lhs), lhs_base,
+        MakeSpeCall("spe_pack_v2",
+                    { MakeSpePackedView(ir::Expr(lhs), lhs_base, SpePackInViewType(elem_bytes)),
                       MakeSpeArray({ lhs_stride_m, lhs_stride_k }),
-                      ir::Expr(lhs_pack), ir::Expr(int64_t(0)),
+                      MakeSpePackedView(ir::Expr(lhs_pack), ir::Expr(int64_t(0)),
+                                        SpePackOutViewType(elem_bytes, mb, kb, false, false)),
                       MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
                       MakeSpeArray({ active_m, ir::Expr(K) }),
-                      MakeSpeArray({ ir::Expr(1), ir::Expr(kc), ir::Expr(mb), ir::Expr(kb) }), MakeSpePadZero() },
+                      MakeSpeArray({ ir::Expr(1), ir::Expr(kc) }), MakeSpePadZero() },
                     { ir::Expr(lhs_pack) },
                     { { "spe.name_space", "spekernel" },
                       { "spe.dtype", dtype },
@@ -2307,20 +2438,25 @@ ir::stmt::BlockRef LowerMatmulMmt4d(const OpTileInvocation & invocation, const T
     // Packed RHS starts at the tile's N origin; epilogue uses global N.
     const ir::Expr rhs_pack_offset = fold(ir::Mul::Make(ir::Expr(ni), ir::Expr(kc * nb * kb * elem_bytes)));
     const ir::Expr mmt4d_call =
-        MakeSpeCall(mm.perm_inner() ? "spe_mmt4d_transb" : "spe_mmt4d",
-                    { ir::Expr(lhs_pack), ir::Expr(int64_t(0)),
+        MakeSpeCall("spe_mmt4d_v2",
+                    { MakeSpePackedView(ir::Expr(lhs_pack), ir::Expr(int64_t(0)), SpeMmt4dLhsViewType(dtype, mb, kb)),
                       MakeSpeArray({ ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
-                      ir::Expr(rhs_pack), rhs_pack_offset,
+                      MakeSpePackedView(ir::Expr(rhs_pack), rhs_pack_offset,
+                                        SpeMmt4dRhsViewType(dtype, nb, kb, mm.perm_inner())),
                       MakeSpeArray({ ir::Expr(kc * nb * kb * elem_bytes), ir::Expr(nb * kb * elem_bytes) }),
-                      ir::Expr(out), out_offset,
+                      MakeSpePackedView(ir::Expr(out), out_offset, SpeMmt4dOutViewType(dtype)),
                       MakeSpeArray({ ir::Mul::Make(N_stride, ir::Expr(mb * elem_bytes)), ir::Mul::Make(N_stride, ir::Expr(elem_bytes)) }),
                       active_m, n_count, ir::Expr(K), m_start, n_start, epilogue_init },
                     { ir::Expr(out) },
                     { { "spe.name_space", "spekernel" },
                       { "spe.dtype", dtype },
+                      { "spe.lhs_dtype", dtype },
+                      { "spe.rhs_dtype", dtype },
+                      { "spe.out_dtype", dtype },
                       { "spe.mb", static_cast<int>(mb) },
                       { "spe.nb", static_cast<int>(nb) },
                       { "spe.kb", static_cast<int>(kb) },
+                      { "spe.perm_inner", mm.perm_inner() ? 1 : 0 },
                       { "spe.epilogue_type", kUniversalEpilogue } });
 
     const LoopScheduleDecision decision = ctx.external_loop_schedule.has_value()

@@ -128,6 +128,9 @@ const char * Conv2dGdwPackWeightOp::attributes_name[Conv2dGdwPackWeightOp::attri
 const char * MatmulMmt4dConstantOp::attributes_name[MatmulMmt4dConstantOp::attributes_num]       = {
     "mb", "nb", "kb", "epilogue", "transB", "perm_inner", "precision", "transA"
 };
+const char * MatmulMmt4dConstantWithBinaryOp::attributes_name[MatmulMmt4dConstantWithBinaryOp::attributes_num] = {
+    "mb", "nb", "kb", "epilogue", "transB", "perm_inner", "precision", "transA", "binary_type"
+};
 const char * MatmulMmt4dOp::attributes_name[MatmulMmt4dOp::attributes_num] = {
     "mb", "nb", "kb", "transA", "transB", "perm_inner", "epilogue", "precision"
 };
@@ -471,11 +474,18 @@ Types MatmulMeta(const std::string & name, Inputs inputs, pir::AttributeMap & at
         ReadInt64Array(attrs, "logical_weight_shape");
     // Older hand-built packed IR stores the logical N only on the result.
     // Its symbolic interface preserves N and derives M from the current lhs.
-    if (rhs.empty() && name == MatmulMmt4dConstantOp::name()) return {};
+    if (rhs.empty() &&
+        (name == MatmulMmt4dConstantOp::name() || name == MatmulMmt4dConstantWithBinaryOp::name())) return {};
     SPINE_EXPECT(lhs.size() >= 2 && rhs.size() >= 2, "Algorithm MatMul requires matrix operands");
     const bool trans_a = attrs.count("transA") && attrs.at("transA").dyn_cast<pir::BoolAttribute>().data();
     const bool trans_b = attrs.count("transB") && attrs.at("transB").dyn_cast<pir::BoolAttribute>().data();
-    return AlgorithmResult(inputs[0], phi::MatMulOutputDims(lhs, rhs, trans_a, trans_b));
+    const auto out_dims = phi::MatMulOutputDims(lhs, rhs, trans_a, trans_b);
+    if (name == MatmulMmt4dConstantWithBinaryOp::name()) {
+        SPINE_EXPECT(inputs.size() == 14 && inputs[9] &&
+                     inputs[9].type().cast<DenseTensorType>().dims() == ::common::make_ddim(out_dims),
+                     "MatMul Add redispatch requires equal residual/output shapes; recompile a broadcasting graph");
+    }
+    return AlgorithmResult(inputs[0], out_dims);
 }
 
 Types IdentityMeta(const std::string &, Inputs inputs, pir::AttributeMap &) {
@@ -575,6 +585,7 @@ DEFINE_ALGORITHM_META(Pool3DMaxOp, PoolMeta)
 DEFINE_ALGORITHM_META(PoolNdGlobalAvgOp, PoolMeta)
 DEFINE_ALGORITHM_META(PoolNdGlobalMaxOp, PoolMeta)
 DEFINE_ALGORITHM_META(MatmulMmt4dConstantOp, MatmulMeta)
+DEFINE_ALGORITHM_META(MatmulMmt4dConstantWithBinaryOp, MatmulMeta)
 DEFINE_ALGORITHM_META(MatmulMmt4dOp, MatmulMeta)
 DEFINE_ALGORITHM_META(CopyOp, IdentityMeta)
 DEFINE_ALGORITHM_META(SEModuleOp, IdentityMeta)
@@ -1115,15 +1126,37 @@ void Conv2dIm2colMmt4dWithBinaryOp::Build(pir::Builder &                  builde
                           binary->second.dyn_cast<pir::StrAttribute>().AsString() == "add",
                       true, ::common::errors::InvalidArgument("Conv Add binary_type must be add"));
     const auto output = result_type.dyn_cast<DenseTensorType>();
-    PADDLE_ENFORCE_EQ(output && output.dtype().isa<pir::Int8Type>() && output.dims().size() == 4, true,
-                      ::common::errors::InvalidArgument("Conv Add requires rank-four INT8 output"));
+    const auto dtype  = output ? output.dtype() : pir::Type{};
+    PADDLE_ENFORCE_EQ(output && output.dims().size() == 4 &&
+                          (dtype.isa<pir::Int8Type>() || dtype.isa<pir::Float16Type>() || dtype.isa<pir::Float32Type>()),
+                      true, ::common::errors::InvalidArgument("Conv Add requires rank-four INT8/FP16/FP32 output"));
     for (auto slot : { 0U, 1U, kResidual }) {
         const auto type = operands[slot] ? operands[slot].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
-        PADDLE_ENFORCE_EQ(type && type.dtype().isa<pir::Int8Type>(), true,
-                          ::common::errors::InvalidArgument("Conv Add data must be INT8"));
+        PADDLE_ENFORCE_EQ(type && type.dtype() == dtype, true,
+                          ::common::errors::InvalidArgument("Conv Add data dtypes must match output dtype"));
     }
     PADDLE_ENFORCE_EQ(operands[kResidual].type() == result_type, true,
                       ::common::errors::InvalidArgument("Conv Add does not broadcast its residual"));
+    const auto precision = String(attributes, "precision", "float");
+    PADDLE_ENFORCE_EQ(precision == (dtype.isa<pir::Int8Type>() ? "int8" : "float"), true,
+                      ::common::errors::InvalidArgument("Conv Add precision must match data dtype"));
+    if (precision == "float") {
+        for (auto slot : { 6U, 7U, 8U, kResidualScale, kResidualZero, kOutputScale, kOutputZero }) {
+            PADDLE_ENFORCE_EQ(!operands[slot], true,
+                              ::common::errors::InvalidArgument("float Conv Add quantization operands must be empty"));
+        }
+        const auto epilogue = Int(attributes, "epilogue");
+        if (epilogue & SpineEpilogue::kHpAddBias) {
+            const auto bias_type = operands[2] ? operands[2].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
+            PADDLE_ENFORCE_EQ(bias_type && bias_type.dtype().isa<pir::Float16Type>(), true,
+                              ::common::errors::InvalidArgument("HP Conv Add bias must be f16"));
+        }
+    } else {
+        for (auto slot : { kResidualScale, kResidualZero, kOutputScale, kOutputZero }) {
+            PADDLE_ENFORCE_EQ(static_cast<bool>(operands[slot]), true,
+                              ::common::errors::InvalidArgument("int8 Conv Add requires residual/output encoding"));
+        }
+    }
     for (auto value : operands) {
         argument.AddInput(value);
     }
@@ -1133,6 +1166,21 @@ void Conv2dIm2colMmt4dWithBinaryOp::Build(pir::Builder &                  builde
     argument.AddOutput(result_type);
     (void) builder;
 }
+
+int64_t Conv2dIm2colMmt4dWithBinaryOp::mb() const { return ReadInt64Attr(*operation(), "mb"); }
+int64_t Conv2dIm2colMmt4dWithBinaryOp::nb() const { return ReadInt64Attr(*operation(), "nb"); }
+int64_t Conv2dIm2colMmt4dWithBinaryOp::kb() const { return ReadInt64Attr(*operation(), "kb"); }
+int64_t Conv2dIm2colMmt4dWithBinaryOp::epilogue() const { return ReadInt64Attr(*operation(), "epilogue"); }
+std::string Conv2dIm2colMmt4dWithBinaryOp::data_format() const { return ReadStrAttr(*operation(), "data_format"); }
+std::vector<int64_t> Conv2dIm2colMmt4dWithBinaryOp::strides() const { return ReadInt64Array(*operation(), "strides"); }
+std::vector<int64_t> Conv2dIm2colMmt4dWithBinaryOp::paddings() const { return ReadInt64Array(*operation(), "paddings"); }
+std::vector<int64_t> Conv2dIm2colMmt4dWithBinaryOp::dilations() const { return ReadInt64Array(*operation(), "dilations"); }
+std::vector<int64_t> Conv2dIm2colMmt4dWithBinaryOp::kernel_size() const { return ReadInt64Array(*operation(), "kernel_size"); }
+int64_t Conv2dIm2colMmt4dWithBinaryOp::group() const { return ReadInt64Attr(*operation(), "group"); }
+bool    Conv2dIm2colMmt4dWithBinaryOp::perm_inner() const { return ReadBoolAttr(*operation(), "perm_inner"); }
+int64_t Conv2dIm2colMmt4dWithBinaryOp::output_channels() const { return ReadInt64Attr(*operation(), "output_channels"); }
+std::string Conv2dIm2colMmt4dWithBinaryOp::precision() const { return ReadStrAttr(*operation(), "precision"); }
+std::string Conv2dIm2colMmt4dWithBinaryOp::binary_type() const { return ReadStrAttr(*operation(), "binary_type"); }
 
 bool Conv2dIm2colMmt4dWithBinaryOp::InferSymbolicShape(pir::InferSymbolicShapeContext * context) {
     return InferConvAlgorithmShape(operation(), context);
@@ -2988,6 +3036,89 @@ bool MatmulMmt4dConstantOp::InferSymbolicShape(pir::InferSymbolicShapeContext * 
     return true;
 }
 
+// ---- MatmulMmt4dConstantWithBinaryOp ---------------------------------------
+
+void MatmulMmt4dConstantWithBinaryOp::Build(pir::Builder &                  builder,
+                                            pir::OperationArgument &        argument,
+                                            const std::vector<pir::Value> & operands,
+                                            const pir::AttributeMap &       attributes,
+                                            pir::Type                       result_type) {
+    PADDLE_ENFORCE_EQ(operands.size(), kOperandCount,
+                      ::common::errors::InvalidArgument("MatMul Add requires fourteen operands"));
+    const auto binary = attributes.find("binary_type");
+    PADDLE_ENFORCE_EQ(binary != attributes.end() && binary->second.isa<pir::StrAttribute>() &&
+                          binary->second.dyn_cast<pir::StrAttribute>().AsString() == "add",
+                      true, ::common::errors::InvalidArgument("MatMul Add binary_type must be add"));
+    const auto output = result_type.dyn_cast<DenseTensorType>();
+    const auto dtype  = output ? output.dtype() : pir::Type{};
+    PADDLE_ENFORCE_EQ(output && output.dims().size() >= 2 &&
+                          (dtype.isa<pir::Int8Type>() || dtype.isa<pir::Float16Type>() || dtype.isa<pir::Float32Type>()),
+                      true, ::common::errors::InvalidArgument("MatMul Add requires rank>=2 INT8/FP16/FP32 output"));
+    for (auto slot : { 0U, 1U, kResidual }) {
+        const auto type = operands[slot] ? operands[slot].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
+        PADDLE_ENFORCE_EQ(type && type.dtype() == dtype, true,
+                          ::common::errors::InvalidArgument("MatMul Add data dtypes must match output dtype"));
+    }
+    PADDLE_ENFORCE_EQ(operands[kResidual].type() == result_type, true,
+                      ::common::errors::InvalidArgument("MatMul Add does not broadcast its residual"));
+    const auto precision = String(attributes, "precision", "float");
+    PADDLE_ENFORCE_EQ(precision == (dtype.isa<pir::Int8Type>() ? "int8" : "float"), true,
+                      ::common::errors::InvalidArgument("MatMul Add precision must match data dtype"));
+    if (precision == "float") {
+        for (auto slot : { 6U, 7U, 8U, kResidualScale, kResidualZero, kOutputScale, kOutputZero }) {
+            PADDLE_ENFORCE_EQ(
+                !operands[slot], true,
+                ::common::errors::InvalidArgument("float MatMul Add quantization operands must be empty"));
+        }
+        const auto epilogue = Int(attributes, "epilogue");
+        if (epilogue & SpineEpilogue::kHpAddBias) {
+            const auto bias_type = operands[2] ? operands[2].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
+            PADDLE_ENFORCE_EQ(bias_type && bias_type.dtype().isa<pir::Float16Type>(), true,
+                              ::common::errors::InvalidArgument("HP MatMul Add bias must be f16"));
+        }
+    } else {
+        for (auto slot : { kResidualScale, kResidualZero, kOutputScale, kOutputZero }) {
+            PADDLE_ENFORCE_EQ(static_cast<bool>(operands[slot]), true,
+                              ::common::errors::InvalidArgument("int8 MatMul Add requires residual/output encoding"));
+        }
+    }
+    for (auto value : operands) {
+        argument.AddInput(value);
+    }
+    for (const auto & attribute : attributes) {
+        argument.AddAttribute(attribute.first, attribute.second);
+    }
+    argument.AddOutput(result_type);
+    (void) builder;
+}
+
+std::string MatmulMmt4dConstantWithBinaryOp::precision() const { return ReadStrAttr(*operation(), "precision"); }
+std::string MatmulMmt4dConstantWithBinaryOp::binary_type() const { return ReadStrAttr(*operation(), "binary_type"); }
+int64_t     MatmulMmt4dConstantWithBinaryOp::mb() const { return ReadInt64Attr(*operation(), "mb"); }
+int64_t     MatmulMmt4dConstantWithBinaryOp::nb() const { return ReadInt64Attr(*operation(), "nb"); }
+int64_t     MatmulMmt4dConstantWithBinaryOp::kb() const { return ReadInt64Attr(*operation(), "kb"); }
+int64_t     MatmulMmt4dConstantWithBinaryOp::epilogue() const { return ReadInt64Attr(*operation(), "epilogue"); }
+bool        MatmulMmt4dConstantWithBinaryOp::transB() const { return ReadBoolAttr(*operation(), "transB"); }
+bool        MatmulMmt4dConstantWithBinaryOp::perm_inner() const { return ReadBoolAttr(*operation(), "perm_inner"); }
+
+bool MatmulMmt4dConstantWithBinaryOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
+    auto x = GetSymShape(infer_context, operand_source(0));
+    if (x.size() < 2) return false;
+    const auto trans_a = operation()->attribute<pir::BoolAttribute>("transA");
+    if (trans_a && trans_a.data()) std::iter_swap(x.end() - 2, x.end() - 1);
+    const auto weight = ReadInt64Array(operation()->attributes(), "logical_weight_shape");
+    if (weight.empty()) {
+        const auto type = result(0).type().cast<DenseTensorType>();
+        if (type.dims().size() < 2) return false;
+        x.back() = SymC(type.dims()[type.dims().size() - 1]);
+    } else {
+        if (weight.size() != 2) return false;
+        x.back() = SymC(weight[transB() ? 0 : 1]);
+    }
+    SetSymShape(infer_context, result(0), x);
+    return true;
+}
+
 // ---- MatmulMmt4dOp ---------------------------------------------------------
 
 void MatmulMmt4dOp::Build(pir::Builder &               builder,   // NOLINT
@@ -3448,6 +3579,7 @@ IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dMmt4dPackWeightOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dDirectPackWeightOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dDirectPackWeightOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulMmt4dConstantOp)
+IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulMmt4dConstantWithBinaryOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulMmt4dOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::MatmulMmt4dPackWeightOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::SEModuleOp)

@@ -121,9 +121,13 @@ std::vector<EntryCase> AllRegisteredCases() {
     const std::string kWinDef = "float, 1, 1, 1, 1, 1, 1, 1, EPILOGUE_TYPE_NONE";
     const std::string kWinExp = "_spe_fp16_, 17, 5, 7, 2, 3, 4, 6, EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
     const std::string kMmtDef =
-        "float, float, float, spe_kernel_block_m16n1k1, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP";
+        "mlir::speir::ConstPackedPtr<float, mlir::speir::Tile2D<16, 1>>, "
+        "mlir::speir::ConstPackedPtr<float, mlir::speir::Tile2D<1, 1>>, "
+        "mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP";
     const std::string kMmtExp =
-        "int8_t, uint8_t, int64_t, spe_kernel_block_m32n17k19, false, EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
+        "mlir::speir::ConstPackedPtr<int8_t, mlir::speir::Tile2D<32, 19>>, "
+        "mlir::speir::ConstPackedPtr<uint8_t, mlir::speir::Tile2D_T<17, 19>>, "
+        "mlir::speir::PackedPtr<int64_t, mlir::speir::Tile2D<1, 1>>, EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
     const std::string kDirDef =
         "float, float, float, spe_kernel_block_m16n1k1, 1, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP";
     const std::string kDirExp =
@@ -189,12 +193,20 @@ std::vector<EntryCase> AllRegisteredCases() {
         { "spekernel",     "spe_fill_n",                             false, {},              "4",                                      {},              "2"                                              },
         { "spekernel",     "spe_cast",                               false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
         { "spekernel",     "spe_permute",                            false, {},              "4",                                      {},              "2"                                              },
-        { "spekernel",     "spe_pack",                               false, {},              "4, 4, 1, 1, false, false",               {},              "2, 2, 32, 19, true, true"                       },
         { "spekernel",
-         "spe_im2col_pack_2d",                                       false,
+         "spe_pack_v2",                                              false,
          {},
-         "4, 4, 16, 16, 1, 1, 1, 1, 1, 1",                                                                                             {},
-         "2, 2, 32, 17, 5, 7, 2, 3, 4, 6"                                                                                                                                                                },
+         "mlir::speir::ConstPackedPtr<std::array<std::byte, 4>, mlir::speir::Tile2D<1, 1>>, "
+          "mlir::speir::PackedPtr<std::array<std::byte, 4>, mlir::speir::Tile2D<1, 1>, mlir::speir::RowMajor>",                        {},
+         "mlir::speir::ConstPackedPtr<std::array<std::byte, 2>, mlir::speir::Tile2D<1, 1>>, "
+          "mlir::speir::PackedPtr<std::array<std::byte, 2>, mlir::speir::Tile2D_T<32, 19>, mlir::speir::ColMajor>"                                                                                       },
+        { "spekernel",
+         "spe_im2col_pack_2d_v2",                                    false,
+         {},
+         "mlir::speir::ConstPackedPtr<std::array<std::byte, 4>, mlir::speir::Tile2D<1, 1>>, "
+          "mlir::speir::PackedPtr<std::array<std::byte, 4>, mlir::speir::Tile2D<16, 16>>, 1, 1, 1, 1, 1, 1",                           {},
+         "mlir::speir::ConstPackedPtr<std::array<std::byte, 2>, mlir::speir::Tile2D<1, 1>>, "
+          "mlir::speir::PackedPtr<std::array<std::byte, 2>, mlir::speir::Tile2D<32, 17>>, 5, 7, 2, 3, 4, 6"                                                                                              },
         { "spekernel",
          "spe_binary",                                               false,
          {},
@@ -241,10 +253,11 @@ std::vector<EntryCase> AllRegisteredCases() {
         { "spekernel",     "spe_softmax_cn",                         false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel_ext", "spe_softmax_nc",                         false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel_ext", "spe_softmax_cn",                         false, {},              "float",                                  {},              "_spe_fp16_"                                     },
-        { "spekernel",     "spe_mmt4d",                              false, {},              kMmtDef,                                  {},              kMmtExp                                          },
-        { "spekernel",     "spe_mmt4d_transb",                       false, {},              kMmtDef,                                  {},              kMmtExp                                          },
+        { "spekernel",     "spe_mmt4d_v2",                           false, {},              kMmtDef,                                  {},              kMmtExp                                          },
+        { "spekernel",     "spe_mmt4d_add_v2",                       false, {},              kMmtDef,                                  {},              kMmtExp                                          },
         { "spekernel",     "spe_direct_conv2d",                      false, {},              kDirDef,                                  {},              kDirExp                                          },
-        { "spekernel",     "spe_mmt4d_quantize",                     false, {},              kMmtDef,                                  {},              kMmtExp                                          },
+        { "spekernel",     "spe_mmt4d_quantize_v2",                  false, {},              kMmtDef,                                  {},              kMmtExp                                          },
+        { "spekernel",     "spe_mmt4d_add_quantize_v2",              false, {},              kMmtDef,                                  {},              kMmtExp                                          },
         { "spekernel",     "spe_direct_conv2d_quantize_channel",     false, {},              kDirDef,                                  {},              kDirExp                                          },
         { "spekernel",     "spe_quantize",                           false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
         { "spekernel",
@@ -347,7 +360,7 @@ std::string EmitSingleCallForwardSource(const std::string &               name_s
 
 TEST(KernelAbiTemplateTest, AllRegisteredEntriesMatchTemplatesAndCrossNamespaceLookup) {
     const auto cases = AllRegisteredCases();
-    ASSERT_EQ(cases.size(), 78u);
+    ASSERT_EQ(cases.size(), 79u);
     std::set<std::pair<std::string, std::string>> seen;
 
     for (const auto & item : cases) {
@@ -555,8 +568,8 @@ TEST(KernelAbiTemplateTest, SubtleDefaultsEmptyOverridesAndEpilogueAsymmetry) {
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(call.As<ir::Call>()); }, "unsupported SPE epilogue type 0");
     }
-    for (const char * fn : { "spe_mmt4d", "spe_mmt4d_transb", "spe_mmt4d_quantize", "spe_direct_conv2d",
-                             "spe_direct_conv2d_quantize_channel" }) {
+    for (const char * fn : { "spe_mmt4d_v2", "spe_mmt4d_add_v2", "spe_mmt4d_quantize_v2", "spe_mmt4d_add_quantize_v2",
+                             "spe_direct_conv2d", "spe_direct_conv2d_quantize_channel" }) {
         const ir::Expr call = MakeRawCall(fn, {
                                                   { "spe.name_space", std::string("spekernel") }
         });
@@ -819,15 +832,18 @@ TEST(KernelAbiTemplateTest, CodeGenCSpineEmitsTemplatesAndPreservesEmptyTemplate
     }
     {
         const std::string src = EmitSingleCallForwardSource(
-            "spekernel", "spe_mmt4d",
+            "spekernel", "spe_mmt4d_v2",
             {
                 { "spe.dtype", std::string("float") },
                 { "spe.mb",    16                   },
                 { "spe.nb",    16                   },
                 { "spe.kb",    8                    }
         });
-        EXPECT_NE(src.find("mlir::speir::spekernel::scalar::spe_mmt4d<float, float, float, "
-                           "spe_kernel_block_m16n16k8, false, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>("),
+        EXPECT_NE(src.find("mlir::speir::spekernel::scalar::spe_mmt4d_v2<"
+                           "mlir::speir::ConstPackedPtr<float, mlir::speir::Tile2D<16, 8>>, "
+                           "mlir::speir::ConstPackedPtr<float, mlir::speir::Tile2D<16, 8>>, "
+                           "mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>, "
+                           "EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>("),
                   std::string::npos)
             << src;
     }

@@ -1102,18 +1102,17 @@ ir::stmt::BlockRef LowerMatmulPackWeight(const OpTileInvocation & invocation, co
     const bool    perm_outer = false;
 
     const ir::Expr call = MakeSpeCall(
-        "spe_pack",
+        "spe_pack_v2",
         {
-            WholeBase(input_view), ir::Expr(int64_t(0)), MakeSpeArray({ ir::Expr(in_stride0), ir::Expr(in_stride1) }
-              ),
-            WholeBase(output_view), ir::Expr(int64_t(0)),
-            MakeSpeArray({ ir::Expr(kc * pack_mb * pack_nb * elem_bytes), ir::Expr(pack_mb * pack_nb * elem_bytes) }
-              ),
-            MakeSpeArray({ ir::Expr(in_rows), ir::Expr(in_cols) }
-              ),
-            MakeSpeArray({ ir::Expr(nc), ir::Expr(kc), ir::Expr(pack_mb), ir::Expr(pack_nb) }
-              ), MakeSpePadZero()
-    },
+            MakeSpePackedView(WholeBase(input_view), ir::Expr(int64_t(0)), SpePackInViewType(elem_bytes)),
+            MakeSpeArray({ ir::Expr(in_stride0), ir::Expr(in_stride1) }),
+            MakeSpePackedView(WholeBase(output_view), ir::Expr(int64_t(0)),
+                              SpePackOutViewType(elem_bytes, pack_mb, pack_nb, perm_inner, perm_outer)),
+            MakeSpeArray({ ir::Expr(kc * pack_mb * pack_nb * elem_bytes), ir::Expr(pack_mb * pack_nb * elem_bytes) }),
+            MakeSpeArray({ ir::Expr(in_rows), ir::Expr(in_cols) }),
+            MakeSpeArray({ ir::Expr(nc), ir::Expr(kc) }),
+            MakeSpePadZero()
+        },
         { ir::Expr(output_view.tensor) },
         { { "spe.name_space", "spekernel" },
           { "spe.dtype", dtype },
