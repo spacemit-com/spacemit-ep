@@ -28,30 +28,18 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         SPINE_EXPECT(inputs.size() == 9 && inputs[0].shape.size() == 3 && output.shape.size() == 3,
                      "Conv1D Direct requires rank-three activations and nine operand slots");
         const auto & c = config_;
-        SPINE_EXPECT(c.kernel.size() == 1 && !c.perm_inner && c.strides[0] == 1 && inputs[0].shape.back() > 0 &&
+        SPINE_EXPECT(c.kernel.size() == 1 && !c.perm_inner && c.strides[0] == 1 &&
+                         (output.dtype == core::dtype::kInt8 || dequant_) && inputs[0].shape.back() > 0 &&
                          output.shape.back() > 0 && inputs[0].shape.back() % c.groups == 0 &&
                          output.shape.back() % c.groups == 0,
                      "Conv1D Direct geometry/dtype is unsupported");
-        const SpineArchInfoDef arch{ options.arch };
-        const bool             narrow = (arch.fields.core_arch_id == SpineCoreArchID::CoreArchA60 ||
-                             arch.fields.core_arch_id == SpineCoreArchID::CoreArchX100) &&
-                            options.vector_bits == 256;
-        const bool wide  = arch.fields.core_arch_id == SpineCoreArchID::CoreArchA100 && options.vector_bits == 1024;
         const auto flags = item.GetIntAttribute("epilogue");
-        const auto kw = c.kernel[0], dilation = c.dilations[0];
-        const bool requant_epilogue =
-            output.dtype == core::dtype::kInt8 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
-        const bool dequant_epilogue = dequant_ && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
-        SPINE_EXPECT((narrow && requant_epilogue && (kw == 3 || kw == 5 || kw == 7 || kw == 11) && dilation == 1 &&
-                      c.mb == 8 && c.nb == 16 && c.kb == 8) ||
-                         (wide && (dequant_epilogue || requant_epilogue) && kw >= 2 && dilation >= 1 &&
-                          dilation <= 16 && c.mb == 16 && c.nb == 32 && c.kb == 16),
-                     "Conv1D Direct tuple is outside the kernel contract");
-        ic_  = inputs[0].shape.back();
-        oc_  = output.shape.back();
-        icg_ = ic_ / c.groups;
-        n_   = oc_ / c.groups;
-        kc_  = detail::CeilDivide(icg_, c.kb);
+        const auto kw    = c.kernel[0];
+        ic_              = inputs[0].shape.back();
+        oc_              = output.shape.back();
+        icg_             = ic_ / c.groups;
+        n_               = oc_ / c.groups;
+        kc_              = detail::CeilDivide(icg_, c.kb);
         const SpineDims packed{ c.groups, detail::CeilDivide(n_, c.nb), kc_, kw, c.nb, c.kb };
         SPINE_EXPECT(inputs[1].shape == packed, "Conv1D Direct packed weight must be [G,NC,KC,KW,NB,KB]");
         SPINE_EXPECT(
