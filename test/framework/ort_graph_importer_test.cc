@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <onnx/onnx_pb.h>
 
 #include "frontend/onnxruntime/ort_graph_importer.h"
 #include "frontend/onnxruntime/spacemit_ep.h"
@@ -622,6 +625,48 @@ TEST_F(OrtGraphImportTest, GetCapabilityHandlesConstantSizesResize) {
                                                           reinterpret_cast<const OrtNode *>(resize) }));
     }
 
+    // Upsampling factors across the 32/33 boundary are admitted for both scales and sizes.
+    for (bool use_sizes : { false, true }) {
+        for (int64_t factor : { int64_t{ 32 }, int64_t{ 33 } }) {
+            graph               = {};
+            auto * x            = Value("x", { 1, 2, 2, 2 });
+            auto * w            = Value("w", { 1, 2, 2, 2 });
+            auto * mmo          = Value("mm_out", { 1, 2, 2, 2 });
+            auto * out          = Value("out", { 1, 2, 2 * factor, 2 * factor });
+            graph.inputs        = { x, w };
+            graph.outputs       = { out };
+            auto * matmul       = Node(0, { x, w }, { mmo });
+            matmul->op          = "MatMul";
+            matmul->name        = "mm_before_boundary_resize";
+            ImportNode * resize = nullptr;
+            if (use_sizes) {
+                auto *        sz      = Value("sizes", { 4 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
+                const int64_t sz_v[4] = { 1, 2, 2 * factor, 2 * factor };
+                TypedInitializer(*sz, { 4 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, sz_v, sizeof(sz_v), true);
+                graph.initializers.push_back(sz);
+                resize = Node(1, { mmo, nullptr, nullptr, sz }, { out });
+            } else {
+                auto *      sc      = Value("scales", { 4 }, {}, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+                const float sc_v[4] = { 1.f, 1.f, static_cast<float>(factor), static_cast<float>(factor) };
+                TypedInitializer(*sc, { 4 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, sc_v, sizeof(sc_v), true);
+                graph.initializers.push_back(sc);
+                resize = Node(1, { mmo, nullptr, sc }, { out });
+            }
+            resize->op      = "Resize";
+            resize->name    = "boundary_resize";
+            resize->version = 11;
+            SpaceMITExecutionProviderInfo info({
+                { "SPACEMIT_EP_IMPL_BACKEND", "default" }
+            });
+            SpacemitEp                    provider(api, ep_api, info);
+            std::vector<const OrtNode *>  claimed;
+            CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                            reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+            EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(matmul),
+                                                              reinterpret_cast<const OrtNode *>(resize) }));
+        }
+    }
+
     // Invalid 4-input sizes Resize variants must fall back to CPU on Default.
     {
         struct InvalidResizeCase {
@@ -675,6 +720,240 @@ TEST_F(OrtGraphImportTest, GetCapabilityHandlesConstantSizesResize) {
             CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
                                             reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
             EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(matmul) }));
+        }
+    }
+}
+
+std::string ResolveSpacemitEpLibraryPath() {
+    namespace fs = std::filesystem;
+    if (const char * env_path = std::getenv("SPACEMIT_EP_LIB"); env_path && *env_path && fs::exists(env_path)) {
+        return env_path;
+    }
+    std::error_code ec;
+    const fs::path  exe_path = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+        const fs::path sibling_lib = exe_path.parent_path().parent_path() / "lib" / "libonnxruntime_ep_spacemit.so";
+        if (fs::exists(sibling_lib)) {
+            return sibling_lib.string();
+        }
+    }
+#ifdef SPACEMIT_EP_TEST_EP_LIB_PATH
+    if (fs::exists(SPACEMIT_EP_TEST_EP_LIB_PATH)) {
+        return SPACEMIT_EP_TEST_EP_LIB_PATH;
+    }
+#endif
+    return {};
+}
+
+std::string BuildNchwAsymmetricSizesResizeModel() {
+    ONNX_NAMESPACE::ModelProto model;
+    model.set_ir_version(8);
+    auto * opset = model.add_opset_import();
+    opset->set_domain("");
+    opset->set_version(13);
+
+    auto * g = model.mutable_graph();
+    g->set_name("nchw_asymmetric_sizes_resize");
+
+    auto add_value_info = [](ONNX_NAMESPACE::ValueInfoProto * info, const char * name,
+                             std::initializer_list<int64_t> dims) {
+        info->set_name(name);
+        auto * tensor = info->mutable_type()->mutable_tensor_type();
+        tensor->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+        auto * shape = tensor->mutable_shape();
+        for (int64_t d : dims) {
+            shape->add_dim()->set_dim_value(d);
+        }
+    };
+
+    add_value_info(g->add_input(), "x", { 1, 2, 3, 5 });
+    add_value_info(g->add_output(), "y", { 1, 2, 6, 15 });
+
+    // 1x1 identity Conv preserves [1, 2, 3, 5] while lifting the partition score above threshold.
+    auto * conv_w = g->add_initializer();
+    conv_w->set_name("conv_w");
+    conv_w->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    for (int64_t d : { 2, 2, 1, 1 }) {
+        conv_w->add_dims(d);
+    }
+    for (float v : { 1.f, 0.f, 0.f, 1.f }) {
+        conv_w->add_float_data(v);
+    }
+
+    // NCHW constant INT64 sizes: H x2 (3 -> 6), W x3 (5 -> 15).
+    auto * sizes = g->add_initializer();
+    sizes->set_name("sizes");
+    sizes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    sizes->add_dims(4);
+    for (int64_t d : { 1, 2, 6, 15 }) {
+        sizes->add_int64_data(d);
+    }
+
+    auto * conv = g->add_node();
+    conv->set_name("identity_conv");
+    conv->set_op_type("Conv");
+    conv->add_input("x");
+    conv->add_input("conv_w");
+    conv->add_output("conv_out");
+
+    auto * resize = g->add_node();
+    resize->set_name("sizes_resize");
+    resize->set_op_type("Resize");
+    resize->add_input("conv_out");
+    resize->add_input("");
+    resize->add_input("");
+    resize->add_input("sizes");
+    resize->add_output("y");
+    auto add_str_attr = [](ONNX_NAMESPACE::NodeProto * node, const char * key, const char * val) {
+        auto * attr = node->add_attribute();
+        attr->set_name(key);
+        attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_STRING);
+        attr->set_s(val);
+    };
+    add_str_attr(resize, "mode", "nearest");
+    add_str_attr(resize, "coordinate_transformation_mode", "asymmetric");
+    add_str_attr(resize, "nearest_mode", "floor");
+
+    std::string serialized;
+    if (!model.SerializeToString(&serialized)) {
+        throw std::runtime_error("Failed to serialize NCHW Resize ModelProto");
+    }
+    return serialized;
+}
+
+std::vector<float> RunOrtSessionFloat(OrtSession * session, const std::vector<float> & input_data) {
+    const auto &    api = Api();
+    OrtMemoryInfo * mem = nullptr;
+    CheckApi(api.CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem));
+    std::unique_ptr<OrtMemoryInfo, decltype(api.ReleaseMemoryInfo)> mem_guard(mem, api.ReleaseMemoryInfo);
+
+    const std::vector<int64_t> input_shape{ 1, 2, 3, 5 };
+    std::vector<float>         mutable_input = input_data;
+    OrtValue *                 input_tensor  = nullptr;
+    CheckApi(api.CreateTensorWithDataAsOrtValue(mem, mutable_input.data(), mutable_input.size() * sizeof(float),
+                                                input_shape.data(), input_shape.size(),
+                                                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &input_tensor));
+    std::unique_ptr<OrtValue, decltype(api.ReleaseValue)> input_guard(input_tensor, api.ReleaseValue);
+
+    const char * input_names[]  = { "x" };
+    const char * output_names[] = { "y" };
+    OrtValue *   output_tensor  = nullptr;
+    CheckApi(api.Run(session, nullptr, input_names, &input_tensor, 1, output_names, 1, &output_tensor));
+    std::unique_ptr<OrtValue, decltype(api.ReleaseValue)> output_guard(output_tensor, api.ReleaseValue);
+
+    OrtTensorTypeAndShapeInfo * out_info = nullptr;
+    CheckApi(api.GetTensorTypeAndShape(output_tensor, &out_info));
+    std::unique_ptr<OrtTensorTypeAndShapeInfo, decltype(api.ReleaseTensorTypeAndShapeInfo)> info_guard(
+        out_info, api.ReleaseTensorTypeAndShapeInfo);
+    size_t dim_count = 0;
+    CheckApi(api.GetDimensionsCount(out_info, &dim_count));
+    std::vector<int64_t> out_dims(dim_count);
+    CheckApi(api.GetDimensions(out_info, out_dims.data(), dim_count));
+    EXPECT_EQ(out_dims, (std::vector<int64_t>{ 1, 2, 6, 15 }));
+
+    float * out_ptr = nullptr;
+    CheckApi(api.GetTensorMutableData(output_tensor, reinterpret_cast<void **>(&out_ptr)));
+    return std::vector<float>(out_ptr, out_ptr + 180);
+}
+
+TEST(OrtEndToEndResizeTest, ConstantSizesNchwToNhwcAsymmetricHwRunsOnDefaultEp) {
+    const std::string ep_lib_path = ResolveSpacemitEpLibraryPath();
+    ASSERT_FALSE(ep_lib_path.empty()) << "libonnxruntime_ep_spacemit.so not found for end-to-end ORT Resize test";
+
+    const std::string  model_bytes = BuildNchwAsymmetricSizesResizeModel();
+    std::vector<float> input_data(1 * 2 * 3 * 5);
+    for (size_t i = 0; i < input_data.size(); ++i) {
+        input_data[i] = static_cast<float>(i) * 0.25f - 3.5f;
+    }
+
+    const auto & api = Api();
+    OrtEnv *     env = nullptr;
+    CheckApi(api.CreateEnv(ORT_LOGGING_LEVEL_WARNING, "ort_resize_sizes_e2e", &env));
+    std::unique_ptr<OrtEnv, decltype(api.ReleaseEnv)> env_guard(env, api.ReleaseEnv);
+
+    // 1. CPU reference execution.
+    std::vector<float> cpu_output;
+    {
+        OrtSessionOptions * cpu_opts = nullptr;
+        CheckApi(api.CreateSessionOptions(&cpu_opts));
+        std::unique_ptr<OrtSessionOptions, decltype(api.ReleaseSessionOptions)> opts_guard(cpu_opts,
+                                                                                           api.ReleaseSessionOptions);
+        OrtSession *                                                            cpu_session = nullptr;
+        CheckApi(api.CreateSessionFromArray(env, model_bytes.data(), model_bytes.size(), cpu_opts, &cpu_session));
+        std::unique_ptr<OrtSession, decltype(api.ReleaseSession)> session_guard(cpu_session, api.ReleaseSession);
+        cpu_output = RunOrtSessionFloat(cpu_session, input_data);
+    }
+
+    // 2. SpacemiT Default EP execution with CPU fallback disabled.
+    const char * ep_reg_name = "spacemit_ep_resize_e2e";
+    CheckApi(api.RegisterExecutionProviderLibrary(env, ep_reg_name, ep_lib_path.c_str()));
+
+    struct UnregisterEpGuard {
+        const OrtApi & api;
+        OrtEnv *       env;
+        const char *   name;
+
+        ~UnregisterEpGuard() {
+            if (auto * status = api.UnregisterExecutionProviderLibrary(env, name)) {
+                api.ReleaseStatus(status);
+            }
+        }
+    } ep_reg_guard{ api, env, ep_reg_name };
+
+    const OrtEpDevice * const * devices     = nullptr;
+    size_t                      num_devices = 0;
+    CheckApi(api.GetEpDevices(env, &devices, &num_devices));
+    const OrtEpDevice * spacemit_device = nullptr;
+    for (size_t i = 0; i < num_devices; ++i) {
+        const char * ep_name = api.EpDevice_EpName(devices[i]);
+        if (ep_name && std::string(ep_name) == "SpacemiTExecutionProvider") {
+            spacemit_device = devices[i];
+            break;
+        }
+    }
+    ASSERT_NE(spacemit_device, nullptr) << "SpacemiTExecutionProvider device not registered";
+
+    OrtSessionOptions * ep_opts = nullptr;
+    CheckApi(api.CreateSessionOptions(&ep_opts));
+    std::unique_ptr<OrtSessionOptions, decltype(api.ReleaseSessionOptions)> ep_opts_guard(ep_opts,
+                                                                                          api.ReleaseSessionOptions);
+    CheckApi(api.AddSessionConfigEntry(ep_opts, "session.disable_cpu_ep_fallback", "1"));
+    const char * keys[]   = { "SPACEMIT_EP_IMPL_BACKEND", "SPACEMIT_EP_INTRA_THREAD_NUM" };
+    const char * values[] = { "default", "1" };
+    CheckApi(api.SessionOptionsAppendExecutionProvider_V2(ep_opts, env, &spacemit_device, 1, keys, values, 2));
+
+    OrtSession * ep_session = nullptr;
+    CheckApi(api.CreateSessionFromArray(env, model_bytes.data(), model_bytes.size(), ep_opts, &ep_session));
+    std::unique_ptr<OrtSession, decltype(api.ReleaseSession)> ep_session_guard(ep_session, api.ReleaseSession);
+
+    const std::vector<float> ep_output = RunOrtSessionFloat(ep_session, input_data);
+    ASSERT_EQ(ep_output.size(), cpu_output.size());
+    for (size_t i = 0; i < cpu_output.size(); ++i) {
+        EXPECT_FLOAT_EQ(ep_output[i], cpu_output[i]) << "Mismatch at flat index " << i;
+    }
+
+    // 3. Negative control: disabling Resize on SpacemiT EP with CPU fallback disabled must fail
+    // session creation, proving Resize was genuinely assigned to Default EP above.
+    {
+        OrtSessionOptions * neg_opts = nullptr;
+        CheckApi(api.CreateSessionOptions(&neg_opts));
+        std::unique_ptr<OrtSessionOptions, decltype(api.ReleaseSessionOptions)> neg_opts_guard(
+            neg_opts, api.ReleaseSessionOptions);
+        CheckApi(api.AddSessionConfigEntry(neg_opts, "session.disable_cpu_ep_fallback", "1"));
+        const char * neg_keys[]   = { "SPACEMIT_EP_IMPL_BACKEND", "SPACEMIT_EP_INTRA_THREAD_NUM",
+                                      "SPACEMIT_EP_DISABLE_OP_TYPE_FILTER" };
+        const char * neg_values[] = { "default", "1", "Resize" };
+        CheckApi(
+            api.SessionOptionsAppendExecutionProvider_V2(neg_opts, env, &spacemit_device, 1, neg_keys, neg_values, 3));
+        OrtSession * neg_session = nullptr;
+        OrtStatus *  neg_status =
+            api.CreateSessionFromArray(env, model_bytes.data(), model_bytes.size(), neg_opts, &neg_session);
+        if (neg_session) {
+            api.ReleaseSession(neg_session);
+        }
+        EXPECT_NE(neg_status, nullptr) << "Expected CPU fallback rejection when Resize is disabled on Default EP";
+        if (neg_status) {
+            api.ReleaseStatus(neg_status);
         }
     }
 }

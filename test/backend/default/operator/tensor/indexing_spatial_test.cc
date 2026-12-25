@@ -866,5 +866,49 @@ TEST(OperatorResizeSizes, RejectsMismatchedSizesOrDualScalesAndSizes) {
                      std::exception);
     }
 }
+
+TEST(OperatorResizeScaleBoundary, Supports32xAnd33xForBothScalesAndSizes) {
+    const Dims          input{ 1, 2, 2, 4 };
+    const Dims          output{ 1, 64, 66, 4 };  // H x32, W x33 across the 32/33 boundary
+    std::vector<double> values(ResizeCount(input));
+    for (int64_t i = 0; i < ResizeCount(input); ++i) {
+        values[i] = double(i % 29 - 14) / 4.0;
+    }
+    const Tensor x = MakeTensor(core::dtype::kFloat32, input, values);
+
+    for (bool use_sizes : { false, true }) {
+        for (bool linear : { false, true }) {
+            GraphBuilder builder("resize_32_33_boundary");
+            TensorMap    initializers;
+            builder.AddInput("x", input, core::dtype::kFloat32);
+            builder.AddOutput("y", output, core::dtype::kFloat32);
+            if (use_sizes) {
+                const std::vector<double> sizes_vals(output.begin(), output.end());
+                AddInitializer(builder, initializers, "sizes", core::dtype::kInt64, { 4 }, sizes_vals);
+                auto & node     = builder.AddNode("resize", "Resize", { "x", "", "", "sizes" }, { "y" });
+                node.OpDomain() = framework::kMSInternalNHWCDomain;
+                node.AddAttribute("mode", std::string(linear ? "linear" : "nearest"));
+                node.AddAttribute("coordinate_transformation_mode", std::string(linear ? "half_pixel" : "asymmetric"));
+                node.AddAttribute("nearest_mode", std::string("floor"));
+            } else {
+                AddInitializer(builder, initializers, "scales", core::dtype::kFloat32, { 4 }, { 1.0, 32.0, 33.0, 1.0 });
+                auto & node     = builder.AddNode("resize", "Resize", { "x", "", "scales" }, { "y" });
+                node.OpDomain() = framework::kMSInternalNHWCDomain;
+                node.AddAttribute("mode", std::string(linear ? "linear" : "nearest"));
+                node.AddAttribute("coordinate_transformation_mode", std::string(linear ? "half_pixel" : "asymmetric"));
+                node.AddAttribute("nearest_mode", std::string("floor"));
+            }
+
+            const ResizeCase ref_case{ 2, core::dtype::kFloat32, linear, linear, true, false, true };
+            const auto       expected = ResizeReference(ref_case, x, output);
+            const auto       result   = RunGraph(builder.Build(),
+                                                 {
+                                             { "x", x }
+            },
+                                                 initializers, 3, "resize2d");
+            ExpectTensorNear(result.at("y"), core::dtype::kFloat32, output, expected, 2e-5);
+        }
+    }
+}
 }  // namespace
 }  // namespace spacemit::test
