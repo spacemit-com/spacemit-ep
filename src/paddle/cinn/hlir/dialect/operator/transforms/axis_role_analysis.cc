@@ -20,6 +20,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/pir/include/core/block.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
@@ -618,6 +619,16 @@ bool IsConstantMatmul(const Operation * op) {
     return IsModuleInitOp(op->operand_source(1).defining_op());
 }
 
+bool IsResidualBinaryOp(const Operation * op) {
+    const auto name = OpNameView(*op);
+    return name == "pd_op.conv2d_im2col_mmt4d_with_binary" ||
+           name == "pd_op.matmul_mmt4d_constant_with_binary";
+}
+
+constexpr uint32_t kResidualOperandIndex = ::paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp::kResidual;
+static_assert(::paddle::dialect::MatmulMmt4dConstantWithBinaryOp::kResidual == kResidualOperandIndex,
+              "fused binary residual operand index mismatch");
+
 bool IsRuntimeMatmul(const Operation * op) {
     const auto name = OpNameView(*op);
     return (name == "pd_op.matmul" || name == "pd_op.matmul_mmt4d") && !IsConstantMatmul(op);
@@ -666,6 +677,18 @@ std::vector<std::optional<AxisRole>> PartialConstantMatmulRoles(Operation * op, 
     std::vector<std::optional<AxisRole>> roles(out_dims.size());
     for (size_t axis = 0; axis + 1 < in_dims.size(); ++axis) {
         roles[axis] = ProjectionAxisRole(lhs, axis, map);
+    }
+    if (OpNameView(*op) == "pd_op.matmul_mmt4d_constant_with_binary" && op->num_operands() > kResidualOperandIndex &&
+        op->operand_source(kResidualOperandIndex)) {
+        const auto res = op->operand_source(kResidualOperandIndex);
+        if (auto * res_def = res.defining_op()) {
+            const auto it = map.operations.find(res_def);
+            if (it != map.operations.end() && it->second.size() == out_dims.size()) {
+                for (size_t axis = 0; axis + 1 < in_dims.size(); ++axis) {
+                    if (!roles[axis]) roles[axis] = it->second[axis];
+                }
+            }
+        }
     }
     roles.back() = AxisRole::kChannel;  // New output feature N, not the contracted K.
     return roles;
@@ -977,10 +1000,13 @@ std::optional<std::vector<AxisRole>> BackwardFold(Operation * /*op*/, uint32_t /
     return FoldRoles(out_dims, out_roles, operand_dims, nullptr);
 }
 
-std::optional<std::vector<AxisRole>> BackwardConstantMatmul(Operation * /*op*/, uint32_t operand_index,
-                                                            const std::vector<int64_t> & /*operand_dims*/,
-                                                            const std::vector<int64_t> & /*out_dims*/,
+std::optional<std::vector<AxisRole>> BackwardConstantMatmul(Operation * op, uint32_t operand_index,
+                                                            const std::vector<int64_t> & operand_dims,
+                                                            const std::vector<int64_t> & out_dims,
                                                             const std::vector<AxisRole> & out_roles) {
+    if (OpNameView(*op) == "pd_op.matmul_mmt4d_constant_with_binary" && operand_index == kResidualOperandIndex) {
+        return BackwardAlignedRoles(operand_dims, out_dims, out_roles);
+    }
     if (operand_index != 0) {
         return std::nullopt;
     }
@@ -1320,7 +1346,40 @@ void ConstrainMatmulInputs(Operation * matrix, const std::vector<std::optional<A
 // graph-input fallback roles, directly or through a matrix's free coordinates.
 // Seed before propagation so every branch sees the same fact in any op order.
 void ConstrainExternalInputs(const std::vector<Operation *> & ops, RoleAssignments * map) {
+    const auto apply_constraint = [&](Value target, const std::vector<int64_t> & dims,
+                                      const std::vector<std::optional<AxisRole>> & roles) {
+        PADDLE_ENFORCE_EQ(roles.size(), dims.size(),
+                          ::common::errors::InvalidArgument("external input constraint has incorrect rank"));
+        if (auto * matrix = target.defining_op()) {
+            if (!IsSignatureOp(matrix)) ConstrainMatmulInputs(matrix, roles, map);
+        } else {
+            for (size_t axis = 0; axis < dims.size(); ++axis) {
+                // Unknown prefix coordinates are not rank-default facts.
+                if (roles[axis]) ConstrainInputAxis(target, axis, *roles[axis], map);
+            }
+        }
+    };
+    const auto signature_roles = [&](Operation * producer) -> std::optional<std::vector<std::optional<AxisRole>>> {
+        if (IsConstantMatmul(producer)) {
+            return PartialConstantMatmulRoles(producer, *map);
+        }
+        std::string reason;
+        const auto  complete = ResolveOpRoles(producer, *map, &reason);
+        if (!complete) return std::nullopt;
+        return std::vector<std::optional<AxisRole>>(complete->begin(), complete->end());
+    };
     for (auto * op : ops) {
+        if (IsResidualBinaryOp(op) && op->num_operands() > kResidualOperandIndex &&
+            op->operand_source(kResidualOperandIndex) && op->num_results() == 1) {
+            const auto dims = DenseDims(op->result(0));
+            const auto res  = op->operand_source(kResidualOperandIndex);
+            if (DenseDims(res) == dims) {
+                if (const auto roles = signature_roles(op)) {
+                    apply_constraint(ShapePreservingSource(res), dims, *roles);
+                }
+            }
+            continue;
+        }
         const auto * rule = FindOpRule(op);
         if (!rule || rule->input_constraint != InputConstraintKind::kSeed || op->num_operands() < 2 ||
             op->num_results() != 1) {
@@ -1333,24 +1392,8 @@ void ConstrainExternalInputs(const std::vector<Operation *> & ops, RoleAssignmen
             const auto signature = ShapePreservingSource(op->operand_source(1 - side));
             auto * producer = signature.defining_op();
             if (producer == nullptr || IsAnalysisSkipped(producer) || !IsSignatureOp(producer)) continue;
-            std::vector<std::optional<AxisRole>> roles;
-            if (IsConstantMatmul(producer)) {
-                roles = PartialConstantMatmulRoles(producer, *map);
-            } else {
-                std::string reason;
-                const auto complete = ResolveOpRoles(producer, *map, &reason);
-                if (!complete) continue;
-                roles.assign(complete->begin(), complete->end());
-            }
-            PADDLE_ENFORCE_EQ(roles.size(), dims.size(),
-                              ::common::errors::InvalidArgument("external input constraint has incorrect rank"));
-            if (auto * matrix = input.defining_op()) {
-                if (!IsSignatureOp(matrix)) ConstrainMatmulInputs(matrix, roles, map);
-            } else {
-                for (size_t axis = 0; axis < dims.size(); ++axis) {
-                    // Unknown prefix coordinates are not rank-default facts.
-                    if (roles[axis]) ConstrainInputAxis(input, axis, *roles[axis], map);
-                }
+            if (const auto roles = signature_roles(producer)) {
+                apply_constraint(input, dims, *roles);
             }
         }
     }
@@ -1385,9 +1428,12 @@ std::optional<std::vector<AxisRole>> BackwardRoles(Operation * op, uint32_t oper
         return rule->backward ? rule->backward(op, operand_index, operand_dims, out_dims, out_roles) : std::nullopt;
     }
     // A signature op states its activation operand's layout too. Operand 0 is
-    // the activation; the rest are weights and per-channel parameters, whose
-    // roles the analysis never needed.
-    if (operand_index == 0 && static_cast<bool>(op->dyn_cast<::paddle::dialect::AxisRoleInterface>())) {
+    // the activation (and operand kResidual is the same-shape residual for
+    // fused binary Conv); the rest are weights and per-channel parameters.
+    const bool is_conv_residual =
+        OpNameView(*op) == "pd_op.conv2d_im2col_mmt4d_with_binary" && operand_index == kResidualOperandIndex;
+    if ((operand_index == 0 || is_conv_residual) &&
+        static_cast<bool>(op->dyn_cast<::paddle::dialect::AxisRoleInterface>())) {
         return BackwardAlignedRoles(operand_dims, out_dims, out_roles);
     }
     return std::nullopt;

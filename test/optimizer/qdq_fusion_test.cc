@@ -146,11 +146,12 @@ TEST(OptimizerQdq, WeightAccumulationProofAndHpFoldedBiasFallback) {
         EXPECT_EQ(QuantizedConvForProof(2304, code, 64.f, 0.f).Forward("pd_op.quantize_linear").empty(), code == 0);
     }
 
-    // 3. HP falls back to col_sum when folded bias overflows FP16 (target-adaptive K3 vs K1/x86).
+    // 3. HP falls back to col_sum when folded bias overflows FP16 (aligned across K3/IME2 and K1/IME1).
     const auto caps = DefaultTestCapabilities();
     for (const int8_t code : { 0, 127 }) {
-        auto       g  = QuantizedConvForProof(1024, code, 1.f / 256.f, 10000.f);
-        const bool hp = caps.HasIme2() && caps.VlenBits() == 1024 && code == 0;
+        auto       g = QuantizedConvForProof(1024, code, 1.f / 256.f, 10000.f);
+        const bool hp =
+            ((caps.HasIme2() && caps.VlenBits() == 1024) || (caps.HasIme1() && caps.VlenBits() == 256)) && code == 0;
         EXPECT_EQ(g.Prepared("pd_op.colsum_colscale_hp").size(), hp ? 1u : 0u);
         EXPECT_EQ(g.Prepared("pd_op.col_sum").size(), hp ? 0u : 1u);
     }

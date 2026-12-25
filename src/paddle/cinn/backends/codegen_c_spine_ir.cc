@@ -890,7 +890,7 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
                                   ::common::errors::InvalidArgument("spe_pack_v2 second-axis capacity must be static, positive and nonoverflowing"));
                 capacity = count->value * block;
             }
-            PADDLE_ENFORCE_EQ(capacity > 0 && static_cast<uint64_t>(capacity) <= std::numeric_limits<size_t>::max() / sizeof(uint16_t), true,
+            PADDLE_ENFORCE_EQ(capacity > 0 && static_cast<uint64_t>(capacity) <= std::numeric_limits<size_t>::max() / sizeof(uint32_t), true,
                               ::common::errors::InvalidArgument("spe_pack_v2 pad byte capacity overflows"));
             max_pack_k = std::max(max_pack_k, capacity);
         }
@@ -1087,11 +1087,11 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
     // outer0_p1 walks 128 B per 64-channel block past the row pointer, so a
     // single scalar would be read out of bounds (saturating packed fp16 A to
     // ±65504). A zero-fill buffer sized to the region's largest pack K keeps
-    // every pad read inside a legal, all-zero row. Stored as uint16_t (the fp16
-    // bit width) rather than `_spe_fp16_` so the zero-initializer works on both
-    // the rv64 `_Float16` alias and the x86 struct (whose default ctor is
-    // explicit); all pad consumers reinterpret_cast the pointer anyway, and a
-    // zero-initialized array lands in .bss costing no image size.
+    // every pad read inside a legal, all-zero row. Stored as alignas(8)
+    // uint32_t so 1/2/4-byte pad loads (including FP32 K==1 and RVV v2's
+    // `pad % bytes == 0` alignment guard) stay in bounds and naturally aligned,
+    // while zero-initialization still works on both rv64 `_Float16` and x86
+    // `_spe_fp16_` and lands in .bss costing no image size.
     //
     // `static`, so each source that includes this header owns its own copy.
     // These are the only definitions the two sources share, and they must not be
@@ -1101,7 +1101,7 @@ SpineEmitCUnit CodeGenCSpine::CompileSpine(const ir::Module & module, const Spin
     // process -- would then read it through the GOT during their own init. They
     // would also collide: the names carry no region id, so two regions with
     // different fill values would share whichever definition was loaded first.
-    str_ += "static std::uint16_t kSpinePackPadZero[" + std::to_string(max_pack_k) + "] = {};\n";
+    str_ += "alignas(8) static std::uint32_t kSpinePackPadZero[" + std::to_string(max_pack_k) + "] = {};\n";
     for (const auto & [key, index] : fill_values_) {
         str_ += "static const " + key.second + " kSpineFillVal_" + std::to_string(index) + " = " +
                 FloatLiteral(key.first, key.second) + ";\n";

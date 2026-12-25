@@ -175,7 +175,7 @@ std::optional<InnerTile> DecideMmt4dAddTile(const TargetCapabilities & caps,
     if (dtype.isa<::pir::Int8Type>()) {
         const bool wide = caps.HasIme2() && vlen_bits == 1024;
         if (!wide && !(caps.HasIme1() && vlen_bits == 256)) return {};
-        const bool want_hp = !disable_float16_epilogue && wide &&
+        const bool want_hp = !disable_float16_epilogue &&
                              (matmul ? hp_scale_safe
                                      : (input_channels > 0 && input_channels <= kHpMaxInputChannels && hp_scale_safe));
         const auto candidate = [&](bool use_hp) -> std::optional<InnerTile> {
@@ -193,17 +193,15 @@ std::optional<InnerTile> DecideMmt4dAddTile(const TargetCapabilities & caps,
     }
     if (dtype.isa<::pir::Float16Type>()) {
         InnerTile base;
-        bool      wide = false;
         if (caps.HasIme2() && vlen_bits == 1024) {
             base = { 16, 32, 8, false };
-            wide = true;
         } else if (caps.HasRvv() && vlen_bits == 256) {
             base = { 8, 16, 8, true };
         } else {
             return {};
         }
         const bool want_hp =
-            !disable_float16_epilogue && wide && !matmul && input_channels > 0 && input_channels <= kHpMaxInputChannels;
+            !disable_float16_epilogue && !matmul && input_channels > 0 && input_channels <= kHpMaxInputChannels;
         const auto candidate = [&](bool use_hp) -> std::optional<InnerTile> {
             InnerTile tile   = base;
             tile.hp_epilogue = use_hp;
@@ -263,7 +261,7 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
                       ::common::errors::InvalidArgument("expanded mmt4d requires an int8 convolution"));
 
     InnerTile tile;
-    if ((op->name() == "pd_op.conv1d" || op->name() == "pd_op.conv2d" || op->name() == "pd_op.conv3d") && caps.HasIme2() && vlen_bits == 1024 &&
+    if ((op->name() == "pd_op.conv1d" || op->name() == "pd_op.conv2d" || op->name() == "pd_op.conv3d") &&
         (dtype.isa<::pir::Int8Type>() || dtype.isa<::pir::Float16Type>())) {
         const auto format = op->attribute<::pir::StrAttribute>("data_format");
         const bool last = !format || format.AsString() == "NWC" || format.AsString() == "NHWC" || format.AsString() == "NDHWC";
@@ -283,8 +281,7 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
         }
         tile.hp_epilogue = channels > 0 && channels <= kHpMaxInputChannels &&
                            (!dtype.isa<::pir::Int8Type>() || int8_hp_scale_safe);
-    } else if (op->name() == "pd_op.matmul" && caps.HasIme2() && vlen_bits == 1024 &&
-               dtype.isa<::pir::Int8Type>()) {
+    } else if (op->name() == "pd_op.matmul" && dtype.isa<::pir::Int8Type>()) {
         // The proof includes constant RHS and requant output eligibility.
         // MatMul uses logical K in the scale proof, not Conv's IC threshold.
         tile.hp_epilogue = int8_hp_scale_safe;
@@ -357,7 +354,7 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
     if (available()) return tile;
     if (tile.hp_epilogue) {
         tile.hp_epilogue = false;
-        if (dtype.isa<::pir::Int8Type>()) tile.mb = 16;
+        if (dtype.isa<::pir::Int8Type>() && caps.HasIme2() && vlen_bits == 1024) tile.mb = 16;
         if (available()) return tile;
     }
     PADDLE_THROW(::common::errors::InvalidArgument(

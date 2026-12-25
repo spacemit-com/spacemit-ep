@@ -793,6 +793,9 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
                                                            a_materialized_replay);
     ConstrainScratchOutputAxis(schedule_decl.problem.axes, out_view, static_cast<std::size_t>(h_axis));
     const bool    is_1x1_s1         = schedule_decl.is_1x1_s1;
+    PADDLE_ENFORCE_EQ(!has_binary || is_1x1_s1, true,
+                      ::common::errors::InvalidArgument(
+                          "conv2d_im2col_mmt4d_with_binary requires 1x1 stride-1 pad-0 ungrouped pointwise conv"));
     const bool    stage_rhs         = schedule_decl.stage_rhs;
     // A prepared weight IS the whole-weight residency (group_prepare staged the
     // full set once per worker): the whole-vs-per-block addressing below must

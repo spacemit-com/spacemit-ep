@@ -841,6 +841,128 @@ TEST(PitchedLayoutContract, DenseConvDepthwiseExpandedAndDirect) {
         }
         output.ExpectGuards();
     }
+
+    // Pointwise Conv1x1+Add and Constant-RHS MatMul+Add with independent input/residual/output pitches.
+    for (const bool is_matmul : { false, true }) {
+        for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16, core::dtype::kInt8 }) {
+            const bool quantized = dtype == core::dtype::kInt8;
+            const Dims x_shape   = is_matmul ? Dims{ 2, 5, 7 } : Dims{ 2, 3, 5, 7 };
+            const Dims out_shape = is_matmul ? Dims{ 2, 5, 9 } : Dims{ 2, 3, 5, 9 };
+            const Dims w_shape   = is_matmul ? Dims{ 7, 9 } : Dims{ 9, 7, 1, 1 };
+            Buffer     x(dtype, x_shape), w(dtype, w_shape), res(dtype, out_shape);
+            FillPattern(x, quantized ? 1 : .125, quantized ? 3 : 0);
+            FillPattern(w, quantized ? 1 : .0625);
+            FillPattern(res, quantized ? 1 : .25, quantized ? -2 : 0);
+            Buffer xs(core::dtype::kFloat32, { 1 }), xz(core::dtype::kInt8, { 1 }), ws(core::dtype::kFloat32, { 1 });
+            Buffer wz(core::dtype::kInt8, { 1 }), ms(core::dtype::kFloat32, { 1 }), mz(core::dtype::kInt8, { 1 });
+            Buffer rs(core::dtype::kFloat32, { 1 }), rz(core::dtype::kInt8, { 1 }), ys(core::dtype::kFloat32, { 1 });
+            Buffer yz(core::dtype::kInt8, { 1 });
+            xs.Set(0, .25);
+            xz.Set(0, 3);
+            ws.Set(0, .125);
+            wz.Set(0, 0);
+            ms.Set(0, .5);
+            mz.Set(0, -1);
+            rs.Set(0, .25);
+            rz.Set(0, -2);
+            ys.Set(0, .5);
+            yz.Set(0, -5);
+            Builder builder(is_matmul ? "pitched_mm_add" : "pitched_conv1x1_add");
+            builder.AddInput("x", x_shape, dtype);
+            builder.AddInput("res", out_shape, dtype);
+            builder.AddInitializer("w", w_shape, dtype);
+            builder.AddOutput("y", out_shape, dtype);
+            std::map<std::string, Buffer *> ports{
+                { "x",   &x   },
+                { "res", &res }
+            };
+            std::map<std::string, Buffer *> constants{
+                { "w", &w }
+            };
+            const auto add_prod = [&](const std::string & lhs_name, const std::string & w_name,
+                                      const std::string & out_name) {
+                if (is_matmul) {
+                    builder.AddNode("mm", "MatMul", { lhs_name, w_name }, { out_name });
+                } else {
+                    auto & conv     = builder.AddNode("conv", "Conv", { lhs_name, w_name }, { out_name });
+                    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+                    conv.AddAttribute("kernel_shape", Dims{ 1, 1 });
+                }
+            };
+            if (quantized) {
+                for (const auto & entry : std::map<std::string, Buffer *>{
+                         { "xs", &xs },
+                         { "xz", &xz },
+                         { "ws", &ws },
+                         { "wz", &wz },
+                         { "ms", &ms },
+                         { "mz", &mz },
+                         { "rs", &rs },
+                         { "rz", &rz },
+                         { "ys", &ys },
+                         { "yz", &yz }
+                }) {
+                    builder.AddInitializer(entry.first, { 1 }, entry.second->Type());
+                    constants.emplace(entry);
+                }
+                builder.AddTensor("xr", x_shape, core::dtype::kFloat32);
+                builder.AddTensor("wr", w_shape, core::dtype::kFloat32);
+                builder.AddTensor("pr", out_shape, core::dtype::kFloat32);
+                builder.AddTensor("pq", out_shape, core::dtype::kInt8);
+                builder.AddTensor("pd", out_shape, core::dtype::kFloat32);
+                builder.AddTensor("rd", out_shape, core::dtype::kFloat32);
+                builder.AddTensor("sr", out_shape, core::dtype::kFloat32);
+                builder.AddNode("dx", "DequantizeLinear", { "x", "xs", "xz" }, { "xr" });
+                builder.AddNode("dw", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" });
+                add_prod("xr", "wr", "pr");
+                builder.AddNode("qp", "QuantizeLinear", { "pr", "ms", "mz" }, { "pq" });
+                builder.AddNode("dp", "DequantizeLinear", { "pq", "ms", "mz" }, { "pd" });
+                builder.AddNode("dr", "DequantizeLinear", { "res", "rs", "rz" }, { "rd" });
+                builder.AddNode("add", "Add", { "pd", "rd" }, { "sr" });
+                builder.AddNode("qy", "QuantizeLinear", { "sr", "ys", "yz" }, { "y" });
+            } else {
+                builder.AddTensor("p", out_shape, dtype);
+                add_prod("x", "w", "p");
+                builder.AddNode("add", "Add", { "p", "res" }, { "y" });
+            }
+            auto         owner     = CompileGraph(builder.Build(), ports, constants);
+            const auto & prototype = DenseItem(*owner);
+            ASSERT_EQ(prototype.OpType(),
+                      is_matmul ? "pd_op.matmul_mmt4d_constant_with_binary" : "pd_op.conv2d_im2col_mmt4d_with_binary");
+            Buffer input(dtype, x_shape), residual(dtype, out_shape), output(dtype, out_shape);
+            auto   inputs                     = prototype.GetInputs();
+            inputs[0]                         = &input.view;
+            inputs[9]                         = &residual.view;
+            const auto                options = Options();
+            std::unique_ptr<Dispatch> dispatch;
+            CompactReference          reference;
+            for (int frame = 0; frame < 3; ++frame) {
+                input.Reset(frame == 1 ? 3 : frame == 2 ? 6 : 0);
+                residual.Reset(frame == 1 ? 5 : frame == 2 ? 13 : 0);
+                output.Reset(frame == 1 ? 7 : frame == 2 ? 11 : 0);
+                for (int64_t i = 0; i < x.Count(); ++i) {
+                    input.Set(i, x.Get(i));
+                }
+                for (int64_t i = 0; i < res.Count(); ++i) {
+                    residual.Set(i, res.Get(i));
+                }
+                const auto before_in  = input.Snapshot();
+                const auto before_res = residual.Snapshot();
+                if (!dispatch) {
+                    dispatch = DenseDispatch(prototype, Specs(inputs), Spec(&output.view), options);
+                } else {
+                    dispatch->ReDispatch(prototype, Specs(inputs), Spec(&output.view), options);
+                }
+                RunDispatch(*dispatch, inputs, output, options);
+                reference.Check(frame, { &output });
+                input.ExpectUnchanged(before_in);
+                residual.ExpectUnchanged(before_res);
+                input.ExpectGuards();
+                residual.ExpectGuards();
+                output.ExpectGuards();
+            }
+        }
+    }
 }
 
 // 4. Constant & Runtime MatMul (including transA/transB and asymmetric INT8 K-block tails).

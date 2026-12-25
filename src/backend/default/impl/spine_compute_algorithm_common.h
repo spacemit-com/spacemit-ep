@@ -193,8 +193,19 @@ class AlgorithmEpilogue {
         residual_add = item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary" ||
                        item.OpType() == "pd_op.matmul_mmt4d_constant_with_binary";
         if (residual_add) {
-            SPINE_EXPECT(inputs.size() == 14 && item.GetStringAttribute("binary_type") == "add",
+            SPINE_EXPECT(inputs.size() == 14 && item.HasInput(9) && item.GetStringAttribute("binary_type") == "add",
                          "native MMT4D Add has an invalid operand contract");
+            if (inputs[0].dtype == core::dtype::kInt8) {
+                SPINE_EXPECT(item.HasInput(10) && item.HasInput(11) && item.HasInput(12) && item.HasInput(13) &&
+                                 inputs[10].dtype == core::dtype::kFloat32 && inputs[11].dtype == core::dtype::kInt8 &&
+                                 inputs[12].dtype == core::dtype::kFloat32 && inputs[13].dtype == core::dtype::kInt8 &&
+                                 Product(inputs[10].shape) == 1 && Product(inputs[11].shape) == 1 &&
+                                 Product(inputs[12].shape) == 1 && Product(inputs[13].shape) == 1,
+                             "native INT8 MMT4D Add requires scalar residual and output quantization operands");
+            } else {
+                SPINE_EXPECT(!item.HasInput(10) && !item.HasInput(11) && !item.HasInput(12) && !item.HasInput(13),
+                             "native floating MMT4D Add must not bind quantization tail operands");
+            }
         }
         const int64_t per_group = Multiply(CeilDivide(channels / groups, nb), nb);
         padded_channels         = Multiply(groups, per_group);
@@ -252,7 +263,7 @@ class AlgorithmEpilogue {
         }
         for (size_t i = 1; i < inputs.size(); ++i) {
             if (residual_add && i == 9) {
-                SPINE_EXPECT(inputs[i].shape == output.shape, "Conv Add requires equal residual/output shapes");
+                SPINE_EXPECT(inputs[i].shape == output.shape, "native MMT4D Add requires equal residual/output shapes");
             } else if (inputs[i].shape != parameters_[i].shape) {
                 SPINE_THROW_INVALID_ARGUMENT("packed dense redispatch changes prepared operand");
             }
@@ -335,12 +346,17 @@ class AlgorithmEpilogue {
         SPINE_EXPECT(!std::isnan(min) && !std::isnan(max) && min <= max, "invalid algorithm clipping bounds");
         ep.parameters.MinMaxClip.f_min_value = min;
         ep.parameters.MinMaxClip.f_max_value = max;
-        ep.parameters.MinMaxClip.min_value   = static_cast<int32_t>(std::clamp(min, -128.0f, 127.0f));
-        ep.parameters.MinMaxClip.max_value   = static_cast<int32_t>(std::clamp(max, -128.0f, 127.0f));
+        ep.parameters.MinMaxClip.min_value =
+            residual_add ? -128 : static_cast<int32_t>(std::clamp(min, -128.0f, 127.0f));
+        ep.parameters.MinMaxClip.max_value =
+            residual_add ? 127 : static_cast<int32_t>(std::clamp(max, -128.0f, 127.0f));
         if (residual_add && inputs.size() >= 14 && detail::BufferData(inputs[10])) {
+            const float out_scale = Scalar(inputs, 12, 1);
+            SPINE_EXPECT(std::isfinite(out_scale) && out_scale > 0.0f && std::isfinite(1.0f / out_scale),
+                         "invalid native MMT4D Add output scale");
             ep.parameters.InplaceAddOrMul.rhs_scale      = Scalar(inputs, 10, 1);
             ep.parameters.InplaceAddOrMul.rhs_zero_point = static_cast<int32_t>(Scalar(inputs, 11, 0));
-            ep.parameters.InplaceAddOrMul.out_scale      = 1.0f / Scalar(inputs, 12, 1);
+            ep.parameters.InplaceAddOrMul.out_scale      = 1.0f / out_scale;
             ep.parameters.InplaceAddOrMul.out_zero_point = static_cast<int32_t>(Scalar(inputs, 13, 0));
         }
         return ep;

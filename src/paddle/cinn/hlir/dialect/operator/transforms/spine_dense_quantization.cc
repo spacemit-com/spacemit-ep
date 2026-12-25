@@ -148,13 +148,14 @@ std::optional<QuantizedDenseRecipe> ReadQuantizedMatmulRecipe(::pir::Operation *
     if (!encoding || !op->isa<MatmulMmt4dConstantOp>()) {
         return {};
     }
-    auto * pack = op->operand_source(1).defining_op();
-    if (!pack || !pack->isa<MatmulMmt4dPackWeightOp>() || pack->num_operands() != 1 || pack->num_results() != 1 ||
-        pack->result(0) != op->operand_source(1) || ::pir::IntAttr(pack, "nb") != ::pir::IntAttr(op, "nb") ||
-        ::pir::IntAttr(pack, "kb") != ::pir::IntAttr(op, "kb") || !constants.IsInitializer(pack->operand_source(0))) {
+    const auto mm      = op->dyn_cast<MatmulMmt4dConstantOp>();
+    auto *     pack    = op->operand_source(1).defining_op();
+    const auto pack_op = pack ? pack->dyn_cast<MatmulMmt4dPackWeightOp>() : MatmulMmt4dPackWeightOp();
+    if (!pack_op || pack->num_operands() != 1 || pack->num_results() != 1 ||
+        pack->result(0) != op->operand_source(1) || pack_op.nb() != mm.nb() || pack_op.kb() != mm.kb() ||
+        pack_op.transB() != mm.transB() || pack_op.perm_inner() || !constants.IsInitializer(pack->operand_source(0))) {
         return {};
     }
-    const auto mm           = op->dyn_cast<MatmulMmt4dConstantOp>();
     const auto weight_shape = ::pir::ValueDims(pack->operand_source(0));
     if (weight_shape.size() != 2) {
         return {};

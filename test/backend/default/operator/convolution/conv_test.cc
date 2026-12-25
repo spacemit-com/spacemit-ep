@@ -2010,11 +2010,12 @@ TEST(OperatorConv, PointwiseConvAddFusionClipBeforeAddAllDtypesAndDynamic) {
         }
     }
 
-    // 3. INT8 HP pointwise Conv + Add with sub-normal real-domain xs*ws (2.5e-5 < 6.1e-5),
-    //    verifying output-quantization-domain normalization (scale_hp = xs*ws/ys = 0.005 >= 2^-8) stays accurate.
+    // 3. INT8 HP pointwise Conv + Add with sub-normal real-domain xs*ws (2.5e-5 < 6.1e-5) and active
+    //    pre-Add saturation bounds, verifying output-quantization-domain normalization (scale_hp = 0.005)
+    //    and Clip-before-Add semantics.
     {
         const int64_t N = 1, H = 3, W = 5, IC = 16, OC = 35;
-        const float   xs = 0.005f, ws = 0.005f, os = 0.005f, rs = 0.005f, ys = 0.005f;
+        const float   xs = 0.005f, ws = 0.005f, os = 0.0005f, rs = 0.005f, ys = 0.005f;
         const int8_t  xz = 3, wz = 0, oz = -4, rz = 5, yz = -2;
         GraphBuilder  builder("int8_pw_conv_add_hp_norm");
         TensorMap     initializers;
@@ -2022,10 +2023,10 @@ TEST(OperatorConv, PointwiseConvAddFusionClipBeforeAddAllDtypesAndDynamic) {
         builder.AddInput("res", { N, H, W, OC }, kInt8);
         std::vector<double> w_vals(OC * IC), b_vals(OC);
         for (int64_t i = 0; i < OC * IC; ++i) {
-            w_vals[i] = static_cast<double>(((i * 7) % 9) - 4);
+            w_vals[i] = static_cast<double>(((i * 7) % 17) - 8);
         }
         for (int64_t c = 0; c < OC; ++c) {
-            b_vals[c] = (c % 2 == 0) ? -0.02 : 0.015;
+            b_vals[c] = (c % 2 == 0) ? -0.10 : 0.10;
         }
         AddInitializer(builder, initializers, "w", kInt8, { OC, IC, 1, 1 }, w_vals);
         AddInitializer(builder, initializers, "b", kFloat32, { OC }, b_vals);
@@ -2060,15 +2061,16 @@ TEST(OperatorConv, PointwiseConvAddFusionClipBeforeAddAllDtypesAndDynamic) {
 
         std::vector<double> x_vals(N * H * W * IC), res_vals(N * H * W * OC);
         for (int64_t i = 0; i < static_cast<int64_t>(x_vals.size()); ++i) {
-            x_vals[i] = static_cast<double>(((i * 5) % 15) - 7);
+            x_vals[i] = static_cast<double>(((i * 11) % 61) - 30);
         }
         for (int64_t i = 0; i < static_cast<int64_t>(res_vals.size()); ++i) {
             res_vals[i] = static_cast<double>(((i * 3) % 17) - 8);
         }
-        auto                tx      = MakeTensor(kInt8, { N, H, W, IC }, x_vals);
-        auto                tr      = MakeTensor(kInt8, { N, H, W, OC }, res_vals);
-        const double        clip_lo = static_cast<double>(-128 - oz) * os;
-        const double        clip_hi = static_cast<double>(127 - oz) * os;
+        auto                tx            = MakeTensor(kInt8, { N, H, W, IC }, x_vals);
+        auto                tr            = MakeTensor(kInt8, { N, H, W, OC }, res_vals);
+        const double        clip_lo       = static_cast<double>(-128 - oz) * os;
+        const double        clip_hi       = static_cast<double>(127 - oz) * os;
+        int                 clipped_count = 0;
         std::vector<double> expected(N * H * W * OC, 0.0);
         for (int64_t m = 0; m < N * H * W; ++m) {
             for (int64_t oc = 0; oc < OC; ++oc) {
@@ -2076,11 +2078,15 @@ TEST(OperatorConv, PointwiseConvAddFusionClipBeforeAddAllDtypesAndDynamic) {
                 for (int64_t ic = 0; ic < IC; ++ic) {
                     acc += (x_vals[m * IC + ic] - xz) * xs * (w_vals[oc * IC + ic] - wz) * ws;
                 }
-                const double clipped  = std::clamp(acc, clip_lo, clip_hi);
+                const double clipped = std::clamp(acc, clip_lo, clip_hi);
+                if (clipped != acc) {
+                    ++clipped_count;
+                }
                 const double sum      = clipped + (res_vals[m * OC + oc] - rz) * rs;
                 expected[m * OC + oc] = std::clamp(std::nearbyint(sum / ys + yz), -128.0, 127.0);
             }
         }
+        ASSERT_GT(clipped_count, 0);
         const auto out = RunGraph(builder.Build(),
                                   {
                                       { "x",   std::move(tx) },

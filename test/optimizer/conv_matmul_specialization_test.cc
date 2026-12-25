@@ -317,6 +317,13 @@ TEST(OptimizerConvMatmul, ConvAddResidualFusionPolicyAndAliasSafety) {
         OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/true);
         EXPECT_EQ(pir::IntAttr(OutputByName(opt.imported, "y").defining_op(), "epilogue"), 140);
     }
+    {
+        // max(|-128 - r_zero|, |127 - r_zero|) * (r_scale / y_scale) = 135 * (64.0 / 0.125) = 69120 > 65504 -> 140.
+        auto src            = MakeResidualGraph();
+        src.data["r_scale"] = Bytes<float>({ 64.f });
+        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/true);
+        EXPECT_EQ(pir::IntAttr(OutputByName(opt.imported, "y").defining_op(), "epilogue"), 140);
+    }
 
     // 3. Exported residual and late view reader fuse safely without mutating residual; 3x3 or dynamic batch stays unfused.
     {
@@ -596,7 +603,9 @@ TEST(OptimizerConvMatmul, PointwiseConvAndConstantMatmulAddFusionAllDtypesAndDyn
         const auto     fused = opt.Forward("pd_op.matmul_mmt4d_constant_with_binary");
         ASSERT_EQ(fused.size(), 1u);
         EXPECT_TRUE(opt.Forward("pd_op.add").empty());
-        const bool expect_hp = DefaultTestCapabilities().HasIme2() && DefaultTestCapabilities().VlenBits() == 1024;
+        const auto caps = DefaultTestCapabilities();
+        const bool expect_hp =
+            (caps.HasIme2() && caps.VlenBits() == 1024) || (caps.HasIme1() && caps.VlenBits() == 256);
         EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), expect_hp ? 224 : 140);
     }
 
@@ -667,6 +676,36 @@ TEST(OptimizerConvMatmul, PointwiseConvAndConstantMatmulAddFusionAllDtypesAndDyn
         OptimizedGraph opt(b.Build(), {}, /*default_consumer=*/true);
         EXPECT_TRUE(opt.Forward("pd_op.matmul_mmt4d_constant_with_binary").empty());
         EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
+    }
+    // Non-pointwise 1x1 Conv (stride > 1, pad > 0, or group > 1) + Add must NOT fuse.
+    for (const int mode : { 0, 1, 2 }) {
+        SpineGraphTestBuilder b("non_pw_1x1_conv_add_reject");
+        InitializerData       data;
+        const int64_t         groups = mode == 2 ? 2 : 1;
+        const SpineDims       in_s   = mode == 0 ? SpineDims{ 1, 8, 8, 16 } : SpineDims{ 1, 4, 4, 16 };
+        const SpineDims       out_s  = mode == 1 ? SpineDims{ 1, 6, 6, 16 } : SpineDims{ 1, 4, 4, 16 };
+        b.AddInput("x", in_s, kFloat32);
+        b.AddInput("res", out_s, kFloat32);
+        b.AddInitializer("w", { 16, 16 / groups, 1, 1 }, kFloat32);
+        data["w"] = Bytes(std::vector<float>(16 * (16 / groups), 0.0625f));
+        b.AddTensor("c_out", out_s, kFloat32);
+        b.AddOutput("y", out_s, kFloat32);
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w" }, { "c_out" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", SpineDims{ 1, 1 });
+        if (mode == 0) {
+            conv.AddAttribute("strides", SpineDims{ 2, 2 });
+        }
+        if (mode == 1) {
+            conv.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+        }
+        if (mode == 2) {
+            conv.AddAttribute("group", static_cast<int>(groups));
+        }
+        b.AddNode("add", "Add", { "c_out", "res" }, { "y" });
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        EXPECT_TRUE(opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary").empty()) << "mode=" << mode;
+        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u) << "mode=" << mode;
     }
 }
 

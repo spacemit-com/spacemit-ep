@@ -136,7 +136,8 @@ std::vector<double> ReadBiasValues(::pir::Value value, int64_t channels, const :
 // quantization domain by 1 / ys) stays finite and accurate in binary16:
 //   - scale_hp[c]    = half(xs * ws[c] / ys) passes IsInt8HpRequantScaleSafe
 //   - bias_hp[c]     = half((-xz * sum(W[c])) * scale + bias[c] / ys) is finite
-//   - norm_rhs_scale = half(rs / ys) is finite normal binary16 (> 0)
+//   - norm_rhs_scale = half(rs / ys) is finite normal binary16 (> 0) and
+//     (residual - rz) * norm_rhs_scale stays finite across int8 [-128, 127]
 //   - norm_min/max   = half(((lo/hi - oz) * os) / ys) are finite and ordered
 bool IsFusedInt8HpSafe(const QuantizedDenseRecipe &     recipe,
                        const ::pir::TensorDataContext & context,
@@ -151,6 +152,7 @@ bool IsFusedInt8HpSafe(const QuantizedDenseRecipe &     recipe,
                        double                           lo,
                        double                           hi,
                        double                           rs,
+                       double                           rz,
                        double                           ys) {
     const int64_t channels = recipe.channels;
     if (channels <= 0 || input_channels <= 0 || input_channels > std::numeric_limits<int64_t>::max() / 128 ||
@@ -160,10 +162,14 @@ bool IsFusedInt8HpSafe(const QuantizedDenseRecipe &     recipe,
     if (ws.size() != 1u && ws.size() != static_cast<size_t>(channels)) {
         return false;
     }
-    const float norm_rhs_scale = static_cast<float>(rs) / static_cast<float>(ys);
-    const float half_rhs_scale = static_cast<float>(phi::dtype::float16(norm_rhs_scale));
+    const float     norm_rhs_scale     = static_cast<float>(rs) / static_cast<float>(ys);
+    const float     half_rhs_scale     = static_cast<float>(phi::dtype::float16(norm_rhs_scale));
     constexpr float kMinNormalBinary16 = 0x1p-14f;
     if (!std::isfinite(norm_rhs_scale) || !std::isfinite(half_rhs_scale) || half_rhs_scale < kMinNormalBinary16) {
+        return false;
+    }
+    const float max_rhs_delta = static_cast<float>(std::max(std::abs(-128.0 - rz), std::abs(127.0 - rz)));
+    if (!std::isfinite(static_cast<float>(phi::dtype::float16(max_rhs_delta * half_rhs_scale)))) {
         return false;
     }
     const float norm_min = (static_cast<float>(lo - oz) * static_cast<float>(os)) / static_cast<float>(ys);
@@ -350,8 +356,13 @@ class ConvAddFusionPass final : public ::pir::Pass {
                 return false;
             }
         } else if (is_float) {
-            if (add->num_operands() != 2) {
+            if (add->num_operands() < 2) {
                 return false;
+            }
+            for (uint32_t i = 2; i < add->num_operands(); ++i) {
+                if (add->operand_source(i)) {
+                    return false;
+                }
             }
         } else {
             return false;
@@ -493,6 +504,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
             const auto xz = ReadScalar(recipe->feature_zero, context);
             const auto ys = ReadScalar(add->operand_source(6), context);
             const auto rs = ReadScalar(add->operand_source(rhs_scale), context);
+            const auto rz = ReadScalar(add->operand_source(rhs_scale + 1), context);
             const auto ws = context.Read(recipe->weight_scale);
             const auto os = ReadScalar(recipe->output_scale, context);
             const auto oz = ReadScalar(recipe->output_zero, context);
@@ -500,7 +512,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
                                                         : std::optional<double>(-128);
             const auto hi = producer->operand_source(4) ? ReadScalar(producer->operand_source(4), context)
                                                         : std::optional<double>(127);
-            if (!xs || !xz || !ys || !rs || ws.empty() || !os || !oz || !lo || !hi || !std::isfinite(*lo) ||
+            if (!xs || !xz || !ys || !rs || !rz || ws.empty() || !os || !oz || !lo || !hi || !std::isfinite(*lo) ||
                 !std::isfinite(*hi) || *lo < -128 || *hi > 127 || *lo > *hi || std::trunc(*lo) != *lo ||
                 std::trunc(*hi) != *hi) {
                 return false;
@@ -512,7 +524,7 @@ class ConvAddFusionPass final : public ::pir::Pass {
             }
             const bool trans_b = is_matmul && producer->dyn_cast<MatmulMmt4dConstantOp>().transB();
             const bool hp_safe = IsFusedInt8HpSafe(*recipe, context, input_channels, is_matmul, trans_b, *xs, *xz, ws,
-                                                   *os, *oz, *lo, *hi, *rs, *ys);
+                                                   *os, *oz, *lo, *hi, *rs, *rz, *ys);
             const auto tile =
                 hlir::framework::DecideMmt4dAddTile(caps_, dtype, input_channels, is_matmul, hp_safe, disable_hp_);
             if (!tile || tile->nb != old_nb || tile->kb != old_kb || tile->perm_inner != old_perm_inner) {

@@ -3,8 +3,7 @@
 ## 实数输出的 INT8 MatMul
 
 `pd_op.matmul` 可以同时具备 `precision=int8`、`out_dtype=FLOAT16/FLOAT32` 和空的输出编码槽位。
-常量权重算法使用现有的 15 参数 `spe_mmt4d_quantize<int8_t,int8_t,out_type,m16n32k16,false,
-EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>` ABI。
+常量权重算法使用 12 参数 v2 打包视图接口 `spe_mmt4d_quantize_v2<ConstPackedPtr<int8_t,Tile2D<mb,kb>>,ConstPackedPtr<int8_t,Tile2D<nb,kb>>,PackedPtr<out_type,Tile2D<1,1>>,EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>` ABI。
 `spe.out_dtype` 独立于 `spe.dtype`（INT8）选择实际模板和产物。
 
 缩放因子和偏置数据保留 FP32。缩放因子为 `F_scale*W_scale`，偏置使用实数单位。仍附带 INT32 列和校正。
@@ -183,11 +182,12 @@ template <size_t element_bytes> void* spe_fill_n(void* dst, int64_t size, const 
 | `spe_memcpy2d` | `spekernel` | 是 | 是 | 否 | 否 | [spe_memcpy2d](#spe_memcpy2d) |
 | `spe_memcpy2d_quantize` | `spekernel` | 是 | 是 | 否 | 否 | [spe_memcpy2d_quantize](#spe_memcpy2d_quantize) |
 | `spe_permute` | `spekernel` | 是 | 是 | 否 | 是 | [spe_permute](#spe_permute) |
-| `spe_pack` | `spekernel` | 是 | 是 | 否 | 是 | [spe_pack](#spe_pack) |
-| `spe_im2col_pack_2d` | `spekernel` | 是 | 是 | 否 | 是 | [融合 im2col 打包](#spe_im2col_pack_2d-融合-im2colpack-spekernel-ime2) |
-| `spe_mmt4d` | `spekernel` | 是 | 否 | 量化 | 是 | [spe_mmt4d](#spe_mmt4d) |
-| `spe_mmt4d_quantize` | `spekernel` | 是 | 否 | 是 | 是 | [量化 mmt4d 分派](#spe_mmt4d) |
-| `spe_mmt4d_transb` | `spekernel` | 是 | 是 | 否 | 否 | [spe_mmt4d_transb](#spe_mmt4d_transb) |
+| `spe_pack_v2` | `spekernel` | 是 | 是 | 否 | 是 | [spe_pack_v2](#spe_pack) |
+| `spe_im2col_pack_2d_v2` | `spekernel` | 是 | 是 | 否 | 是 | [融合 im2col 打包](#spe_im2col_pack_2d-融合-im2colpack-spekernel-ime2) |
+| `spe_mmt4d_v2` | `spekernel` | 是 | 是（`Tile2D_T`） | 否 | 是（`Tile2D`） | [spe_mmt4d_v2](#spe_mmt4d) |
+| `spe_mmt4d_quantize_v2` | `spekernel` | 是 | 否 | 是 | 是 | [量化 mmt4d 分派](#spe_mmt4d) |
+| `spe_mmt4d_add_v2` | `spekernel` | 是 | 是（`Tile2D_T`） | 否 | 是（`Tile2D`） | [残差融合 mmt4d](#spe_mmt4d) |
+| `spe_mmt4d_add_quantize_v2` | `spekernel` | 是 | 否 | 是 | 是 | [残差融合量化 mmt4d](#spe_mmt4d) |
 | `spe_col2im_2d_nc` | `spekernel_ext` | 是 | F16/F16、F16/F32、F32/F32、I32/I32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
 | `spe_col2im_2d_nc_common` | `spekernel_ext` | 是 | F16/F16、F16/F32、F32/F32、I32/I32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
 | `spe_conv2d_transpose_mmt4d_pack_weight` | `spekernel_ext` | 是 | FP16/FP32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
@@ -355,9 +355,9 @@ Col2im、权重打包和最终处理使用**元素步幅**，列数据行距按 
 | `spe_conv2d_transpose_mmt4d_pack_weight<T,nb,kb,perm_inner>` | 7 | `packed_weight` |
 | `spe_conv2d_transpose_finalize<T>` | 9 | `output` |
 | `spe_conv2d_transpose_finalize_quantize` | 9 | `output` (i8) |
-| 公共 `spe_mmt4d_quantize<i8,i8,i32,block,false,NONE>` | 15 | `col`（i32） |
-| `spe_pack<bytes,bytes,mb,kb,false,false>`（公共） | 9 | `packed_lhs` |
-| 公共 `spe_mmt4d` / `spe_mmt4d_transb`，NONE | 15 | `col` |
+| 公共 `spe_mmt4d_quantize_v2<...,NONE>` | 12 | `col`（i32） |
+| `spe_pack_v2<in_view,out_view>`（公共） | 7 | `packed_lhs` |
+| 公共 `spe_mmt4d_v2`（`Tile2D` / `Tile2D_T`），NONE | 12 | `col` |
 
 Col2im 选择只接受四种 `(in_type,out_type)` 组合，即 F16/F16、F16/F32、F32/F32 和 I32/I32。
 lowering 同时设置 `spe.dtype` 和 `spe.out_dtype`，ABI 注册表渲染这两个模板参数。
@@ -515,112 +515,73 @@ ABI 选择器只清除目标副本的 IME 字段，再使用现有编译产物�
 ---
 
 <a id="spe_pack"></a>
-## spe_pack（scalar / rvv / ime2）
+## spe_pack_v2（scalar / rvv / ime2）
 
-公共 RVV 的 `<2,2,8,8,false,false>` 和 `<4,4,8,8,false,false>` 支持动态 VL、两个输入字节步幅和完整物理填充，其他 RVV/IME2 实例仍要求 K 连续。
-ABI 选择器检查 lowering 的 `reads[2]` 字节步幅，将第二项是否已证明等于 dtype 字节数传给 `SelectSpePackNs`。
-产物选择器只允许上述两组实例在 K 步幅非连续或未知时使用 RVV，旧实例回退至标量。
+公共 RVV 的 `Tile2D<8,8>`（FP16/FP32）支持动态 VL、两个输入字节步幅和完整物理填充，其他 RVV/IME2 实例仍要求 K 连续。
+ABI 选择器检查 lowering 的 `reads[1]` 字节步幅，将第二项是否已证明等于 dtype 字节数传给 `SelectSpePackNs`。
+产物选择器只允许上述两组实例在 K 步幅非连续或未知时使用 RVV，其他实例回退至标量。
 此规则同时覆盖运行时 MatMul 的两个操作数和初始化权重打包，不从形状或转置标志推导步幅。
 直接调用 `SelectSpePackNs` 默认 `contiguous_inner=true`，沿用原调用方的连续性前提。
-公共运行时工厂没有步幅参数，旧实例仍由调用方保证连续。
 
 ### 接口定义
 
 ```cpp
-// thirdparty/spine-kernel/src/scalar/spe_pack.cc
-template <size_t in_element_bytes, size_t out_element_bytes, size_t mb, size_t nb,
-          bool perm_inner, bool perm_outer>
-void spe_pack(MEMREF_ARGDEF_STRIDEN_CXX(in_type,  in,  2),
-              MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
-              STATIC_RANGE_ARGS(in_size, 2),     // [M, K]
-              STATIC_RANGE_ARGS(out_size, 4),    // [.., .., mb, nb]
-              void* pad_raw);
+// thirdparty/spine-kernel/inc/spe_kernel_decl.h
+template <typename in_type, typename out_type>
+void spe_pack_v2(in_type in, STATIC_RANGE_ARGS(in_stride, 2),
+                 out_type out, STATIC_RANGE_ARGS(out_stride, 2),
+                 STATIC_RANGE_ARGS(in_size, 2),      // [M, K]
+                 STATIC_RANGE_ARGS(out_size, 2),     // [mc, kc]（perm_outer=true 时为 [kc, mc]）
+                 const void* pad_raw);
 ```
 
-### 参考实现
+视图类型直接编码元素宽度与四种 `perm` 布局（`RowMajor`/`ColMajor` 与 `Tile2D`/`Tile2D_T`）：
 
-```cpp
-pad_val = reinterpret_cast<out_type*>(pad_raw)[0]    // 无条件读，见下方坑
-src = in + in_offset; dst = out + out_offset
-// 四种 perm 组合选择布局（以 !perm_inner && !perm_outer 为例）：
-//   [m, n] -> [m//mb, n//nb, mb, nb]
-for mc in [0, out_size[0]):                    // m block
-  for nc in [0, out_size[1]):                  // n block
-    for mi in [0, mb):
-      for ni in [0, nb):
-        m_idx = mc*mb + mi; n_idx = nc*nb + ni
-        dst[mi*nb + ni] = (m_idx<M && n_idx<K) ? src[m_idx*in_stride[0] + n_idx*in_stride[1]]
-                                               : pad_val
-```
-
-四种 `perm` 布局：
-
-| perm_inner | perm_outer | 输出布局 |
-|---|---|---|
-| false | false | `[m//mb, n//nb, mb, nb]`（行主序分块，供 A 矩阵使用） |
-| true | false | `[m//mb, n//nb, nb, mb]`（块内转置，供 f32/f16 的 B 矩阵使用） |
-| false | true | `[n//nb, m//mb, mb, nb]` |
-| true | true | `[n//nb, m//mb, nb, mb]` |
+| perm_inner | perm_outer | 输入视图 | 输出视图 | 输出布局 |
+|---|---|---|---|---|
+| false | false | `ConstPackedPtr<T, Tile2D<1,1>>` | `PackedPtr<T, Tile2D<mb,kb>>` | `[mc, kc, mb, kb]` |
+| true | false | `ConstPackedPtr<T, Tile2D<1,1>>` | `PackedPtr<T, Tile2D_T<mb,kb>>` | `[mc, kc, kb, mb]` |
+| false | true | `ConstPackedPtr<T, Tile2D<1,1>, ColMajor>` | `PackedPtr<T, Tile2D<mb,kb>>` | `[kc, mc, mb, kb]` |
+| true | true | `ConstPackedPtr<T, Tile2D<1,1>, ColMajor>` | `PackedPtr<T, Tile2D_T<mb,kb>>` | `[kc, mc, kb, mb]` |
 
 ### ir::Call
 
-- 卷积 A 打包的 lowering 显式装配全部 9 个运行时参数（偏移和步幅均为字节单位），即 `read = [temp_im2col, 0, {K*bytes, bytes}, temp_pack, 0, {kc*mb*kb*bytes, mb*kb*bytes},
-  {m_tile, K}, {mc, kc, mb, kb}, pad]`、`write = [temp_pack]`，属性为 `{name_space=spekernel, dtype, mb, kb, perm_inner, perm_outer}`。
-- 代码生成只按 lowering 中 `reads` 的顺序渲染。
-  ```cpp
-  spe_pack<bytes, bytes, mb, kb, false, false>(
-      in, 0, {in_cols*bytes, bytes},             // im2col [mb, K] 行主序
-      out, 0, {kc*mb*kb*bytes, mb*kb*bytes},     // [nc,kc,mb,kb]
-      {in_rows, in_cols}, {out_nc, out_kc, mb, kb}, &kSpinePackPadZero)
-  ```
-- **注意**，入口通过 `reinterpret_cast<out_type*>(pad_raw)[0]` 无条件读取 `pad_raw` 的填充值，因此即使分块整除也**不能传 `nullptr`**。
-  lowering 用 `MakeSpePadZero()` 表达该参数，渲染为文件级 `&kSpinePackPadZero`（float 零值，兼容 fp32/fp16）。
+- 卷积 A 打包的 lowering 显式装配全部 7 个运行时参数（偏移封装在 `spe_packed_view` 内，步幅均为字节单位），即 `read = [in_view, {K*bytes, bytes}, out_view, {kc*mb*kb*bytes, mb*kb*bytes}, {m_tile, K}, {mc, kc}, pad]`、`write = [temp_pack]`，属性为 `{name_space=spekernel, dtype, mb, kb, perm_inner, perm_outer}`。
+- **注意**：`pad_raw` 不可传 `nullptr`，且 RVV v2 校验 `reinterpret_cast<uintptr_t>(pad) % bytes == 0`；lowering 用 `MakeSpePadZero()` 表达该参数，CodeGen 生成 `alignas(8) static std::uint32_t kSpinePackPadZero[max_pack_k] = {};`（位于 `.bss`）覆盖 1/2/4 字节填充读取与对齐要求。
 
-对 `spe_pack`，生成的零填充行覆盖输入的第二维。
+对 `spe_pack_v2`，生成的零填充行覆盖输入的第二维。
 运行时 KN 打包可能使该维度包含有效列尾块，此时代码生成采用静态打包容量 `out_size[perm_outer ? 0 : 1] * spe.kb` 作为上界。
-几何尺寸必须为静态正值，容量运算须通过检查，无法证明上界时仍会报错。打包布局和九参数内核 ABI 均不变。
+几何尺寸必须为静态正值，容量运算须通过检查，无法证明上界时仍会报错。
 
 ---
 
 <a id="spe_mmt4d"></a>
-## spe_mmt4d（scalar / ime2）
+## spe_mmt4d_v2 / spe_mmt4d_quantize_v2 / spe_mmt4d_add_v2 / spe_mmt4d_add_quantize_v2
 
 ### 接口定义
 
 ```cpp
-// thirdparty/spine-kernel/src/scalar/spe_mmt4d.cc
-template <typename lhs_type, typename rhs_type, typename out_type,
-          typename kernel_block, bool blockwise_output, size_t epilogue_type>
-void spe_mmt4d(MEMREF_ARGDEF_STRIDEN_CXX(lhs_type, lhs, 2),
-               MEMREF_ARGDEF_STRIDEN_CXX(rhs_type, rhs, 2),
-               MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
-               int64_t m, int64_t n, int64_t k,
-               int64_t m_start, int64_t n_start,
-               void* epilogue);   // spe_epilogue_params_t<float>*，非裸 bias 指针
+// thirdparty/spine-kernel/inc/spe_kernel_decl.h
+template <typename lhs_type, typename rhs_type, typename out_type, size_t epilogue_type>
+void spe_mmt4d_v2(lhs_type lhs, STATIC_RANGE_ARGS(lhs_stride, 2),
+                  rhs_type rhs, STATIC_RANGE_ARGS(rhs_stride, 2),
+                  out_type out, STATIC_RANGE_ARGS(out_stride, 2),
+                  int64_t m, int64_t n, int64_t k,
+                  int64_t m_start, int64_t n_start, void* epilogue);
+
+template <typename lhs_type, typename rhs_type, typename out_type, size_t epilogue_type>
+void spe_mmt4d_add_v2(lhs_type lhs, STATIC_RANGE_ARGS(lhs_stride, 2),
+                      rhs_type rhs, STATIC_RANGE_ARGS(rhs_stride, 2),
+                      spe_mmt4d_input_t<out_type> out_rhs, STATIC_RANGE_ARGS(out_rhs_stride, 2),
+                      out_type out, STATIC_RANGE_ARGS(out_stride, 2),
+                      int64_t m, int64_t n, int64_t k,
+                      int64_t m_start, int64_t n_start, void* epilogue);
+// spe_mmt4d_quantize_v2 / spe_mmt4d_add_quantize_v2 具有相同的 12 / 14 参数签名。
 ```
 
-`kernel_block` 即 `spe_kernel_block_m{mb}n{nb}k{kb}`（`spe_kernel_def.h`），`mb/nb/kb` 由分块类型决定。
-
-### 参考实现
-
-```cpp
-kc = ceil(k/kb)
-bias = epilogue->parameters.AddBias.bias + (n_start/nb) * bias_stride_0   // 可能 null
-for mi, mc: mi += mb, lhs_ptr += lhs_stride[0], out_ptr += out_stride[0]:
-  valid_m = min(m-mi, mb)
-  for ni, nc: ni += nb, rhs_ptr += rhs_stride[0]:
-    valid_n = min(n-ni, nb)
-    accumulator[mb*nb] = 0
-    for ki in [0, kc):                          // K 规约
-      // C[mc, nc] += A[mc, ki] @ B[ki, nc]，块内 [mb,kb]x[kb,nb]
-      ...
-    out_val = accumulator  // 再按 epilogue_type 走 bias / MinMaxClip / inplace_add / mul_scalar ...
-```
-
-- 字节步幅（`[nc,kc,mb,kb]` 布局）按下列元素数乘以元素字节数得到。左操作数 M 块为 `kc*mb*kb`，行为 `mb*kb`。
-  右操作数 N 块为 `kc*nb*kb`，行为 `nb*kb`。输出 M 块为 `mb*oc`，行为 `oc`。
-- **后处理末参为 `spe_epilogue_params_t<float>*` 指针**，不能直接传偏置指针。
-  标量实现经 `reinterpret_cast` 后按结构体解引用 `AddBias.bias` / `bias_stride_0` / `MinMaxClip.f_*`。
+- 块尺寸与块内转置直接由 `lhs_type`/`rhs_type`（`ConstPackedPtr<T, Tile2D<mb,kb>>`、`ConstPackedPtr<T, Tile2D<nb,kb>>` 或 `Tile2D_T<nb,kb>`）编码，不再使用旧版 `spe_kernel_block_*` 标签类型或独立的 `spe_mmt4d_transb`。
+- 字节步幅（`[nc,kc,mb,kb]` 布局）：左操作数 M 块为 `kc*mb*kb*bytes`、行为 `mb*kb*bytes`；右操作数 N 块为 `kc*nb*kb*bytes`、行为 `nb*kb*bytes`；输出与残差 M 块为 `mb*row_stride`、行为 `row_stride`。
+- **后处理末参为 `spe_epilogue_params_t<fp_type>*` 指针**（FP16 HP 用 `_spe_fp16_`，其余用 `float`），不能直接传裸偏置指针。
 
 ### ir::Call（v2 矩阵与残差相加接口）
 
@@ -739,19 +700,20 @@ for g in [0, group):
 
 <a id="spe_im2col_pack_2d-融合-im2colpack-spekernel-ime2"></a>
 
-## spe_im2col_pack_2d（融合 im2col + pack，spekernel，ime2）
+## spe_im2col_pack_2d_v2（融合 im2col + pack，spekernel，ime2）
 
 ### 接口定义
 
 ```cpp
-template <size_t in_element_bytes, size_t out_element_bytes, size_t mb, size_t kb,
+// thirdparty/spine-kernel/inc/spe_kernel_decl.h
+template <typename in_type, typename out_type,
           size_t kernel_h, size_t kernel_w, size_t stride_h, size_t stride_w,
           size_t dilation_h, size_t dilation_w>
-void spe_im2col_pack_2d(void* in, int64_t in_offset, const std::array<int64_t, 2>& in_stride,
-                        void* out, int64_t out_offset, const std::array<int64_t, 2>& out_stride,
-                        const int64_t* input_shape, const int64_t* output_shape,
-                        int64_t pad_left, int64_t pad_right, int64_t pad_top, int64_t pad_bottom,
-                        int64_t output_start, int64_t output_count, void* pad_raw);
+void spe_im2col_pack_2d_v2(in_type in, STATIC_RANGE_ARGS(in_stride, 2),
+                           out_type out, STATIC_RANGE_ARGS(out_stride, 2),
+                           const int64_t* input_shape, const int64_t* output_shape,
+                           int64_t pad_left, int64_t pad_right, int64_t pad_top, int64_t pad_bottom,
+                           int64_t output_start, int64_t output_count, const void* pad_raw);
 ```
 
 把 im2col 聚集读取和 A 矩阵打包合成一次调用。
@@ -772,7 +734,7 @@ K 轴顺序与 `spe_im2col_2d_nc` + `spe_pack` 完全一致，依次为 **kh、�
 
 ### ir::Call
 
-- lowering（`LowerConv2dExpandIm2colMmt4d`）在 `spe_im2col_pack_2d` 之后调用 `spe_mmt4d_quantize`，循环嵌套只有 `[n, oh]`（见[算子策略](op_strategy.md#pd_opconv2d_expand_im2col_mmt4d)）。
+- lowering（`LowerConv2dExpandIm2colMmt4d`）在 `spe_im2col_pack_2d_v2` 之后调用 `spe_mmt4d_quantize_v2`，循环嵌套只有 `[n, oh]`（见[算子策略](op_strategy.md#pd_opconv2d_expand_im2col_mmt4d)）。
 - `input_shape` / `output_shape` 是 `const int64_t*` 参数，lowering 用 `MakeSpeArrayPointer` 生成 `std::array<int64_t,2>{...}.data()`。
   临时量存活到包含该内核调用的完整表达式结束，指针恰好在此次调用期间有效。
 
@@ -1749,23 +1711,18 @@ f_max_value, min_value, max_value }`、`MulScalar`、`LeakyRelu`、`PReLU` 等�
 
 ## 标量显式实例化矩阵（对比测试须使用这些组合，否则链接失败）
 
-| dtype | mmt4d 分块（标量已实例化） |
+| dtype | mmt4d v2 分块（标量已实例化） |
 |---|---|
-| fp32 | `{16,32,8}` + `ADD_BIAS_MINMAXCLIP(136)`；transb `{8,32,8}` + `ADD_BIAS_MINMAXCLIP(136)` |
-| fp16 | `{16,32,8}` + `ADD_BIAS_MINMAXCLIP(136)`、`ADD_BIAS_MINMAXCLIP_INPLACE_ADD` 等 |
-| int8 | `{8,16,8}` 再量化(140)/反量化(138)/无后处理(1)、`{8,8,8}`（`spe_mmt4d_quantize.cc`） |
-
-> 第 1 阶段 x86 模拟器报告 vlen=1024，`DecideInnerTile` 生成 `{16,32,8}`，与上表一致。
-> 历史上，标量只实例化了 `{16,32,8}`，缺少 vlen256 的 `{8,16,8}`，导致首版端到端（e2e）测试报错
-> `undefined symbol: spe_mmt4d<...,spe_kernel_block_m8n16k8,...>`。修复方法是让分块决策与
-> 标量实例（`{16,32,8}`）一致，并补充 `ADD_BIAS` 实例。
+| fp32 | `Tile2D_T` `{8,32,8}` / `{8,16,8}` + `ADD_BIAS_MINMAXCLIP(136)`（普通与 `spe_mmt4d_add_v2`）、`NONE(1)` |
+| fp16 | `Tile2D` `{16,32,8}` + `ADD_BIAS_MINMAXCLIP(136)` / `HP_ADD_BIAS_MINMAXCLIP(192)`、`Tile2D_T` `{8,16,8}` + `136`（普通与 `spe_mmt4d_add_v2`） |
+| int8 | `Tile2D` `{8,16,8}` 再量化(140)/HP(224)/反量化(138)/无后处理(1)、`{16,32,16}`(140/138/1)、`{32,32,16}` HP(224)（含 `spe_mmt4d_add_quantize_v2`） |
 
 ## 代码生成的强制规则与实测问题
 
-1. **`spe_pack` 无条件读 `pad_raw[0]`** → 传 `nullptr` 会 SIGSEGV。lowering 用
-   `MakeSpePadZero()` 占位，渲染为 `&kSpinePackPadZero`。
-2. **`spe_mmt4d` 的末参必须是结构体指针**。直接传偏置指针时，内核会按结构体解引用 `bias_stride_0`，导致非法访问。
-   后处理由 lowering 以不可变链（`MakeSpeEpilogue` 和 `MakeSpeEpilogueUpdate`）装配，代码生成按链结构渲染 `spe_epilogue_params_t<float>` 声明及逐字段赋值。
+1. **`spe_pack_v2` 无条件读 `pad_raw` 并校验对齐** → 传 `nullptr` 会 SIGSEGV，未按元素宽度对齐会导致 RVV v2 回退标量。lowering 用
+   `MakeSpePadZero()` 占位，CodeGen 渲染为 `alignas(8) static std::uint32_t kSpinePackPadZero[max_pack_k] = {};` 的地址。
+2. **`spe_mmt4d*_v2` 的末参必须是结构体指针**。直接传偏置指针时，内核会按结构体解引用 `bias_stride_0`，导致非法访问。
+   后处理由 lowering 以不可变链（`MakeSpeEpilogue` 和 `MakeSpeEpilogueUpdate`）装配，代码生成按链结构渲染 `spe_epilogue_params_t<fp_type>` 声明及逐字段赋值。
 3. **输入缓冲区声明为非 const**。标量内核的 memref 指针为 `void*`，kernel-ext 为 `const T*`。
    非 const 来源能同时转换为这两种类型，const 来源则不能。
 4. **输入参数绑定使用 `arg.name().substr(1)`**，并检查槽位越界（EmitC 侧的 `%` 前缀约定）。
