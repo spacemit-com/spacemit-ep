@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <gtest/gtest.h>
 #include <limits>
 #include <string>
@@ -23,9 +22,6 @@ constexpr double kInputScale = 1.0 / 8, kOutputScale = 1.0 / 8;
 constexpr int    kInputZeroPoint = 3, kOutputZeroPoint = -9;
 
 bool SupportsDirectConv2dInt8() {
-    if (std::getenv("SPINE_DISABLE_DIRECT_CONV") != nullptr) {
-        return false;
-    }
     const auto backend = spert::backend_info(spert::default_backend());
     const auto arch    = SpineCoreArchID(backend.core_arch_id);
     return (arch == SpineCoreArchID::CoreArchA60 && backend.vlen == 32) ||
@@ -132,17 +128,11 @@ TEST(OperatorDynamicConv, UsesEachFramesActivationEncodingForWeightsBiasAndPaddi
     const TensorMap second{
         { "x", MakeTensor(kFloat32, x_shape, { -64, -.125, 1.125, 63.5 }) }
     };
-    const auto backend         = spert::backend_info(spert::default_backend());
-    const bool direct_disabled = [] {
-        const char * v = std::getenv("SPINE_DISABLE_DIRECT_CONV");
-        return v && *v && std::string_view(v) != "0";
-    }();
+    const auto backend = spert::backend_info(spert::default_backend());
+    const auto arch    = SpineCoreArchID(backend.core_arch_id);
     const bool direct =
-        ((SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA60 ||
-          SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchX100) &&
-             backend.vlen == 32 ||
-         (SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA100 && backend.vlen == 128)) &&
-        !direct_disabled;
+        ((arch == SpineCoreArchID::CoreArchA60 || arch == SpineCoreArchID::CoreArchX100) && backend.vlen == 32) ||
+        (arch == SpineCoreArchID::CoreArchA100 && backend.vlen == 128);
     const auto expected_dispatch = direct ? "conv2d_direct_int8" : "conv_nd_mmt4d_int8";
     const auto dynamic = RunGraphSequence(builder.Build(), { first, second }, initializers, 3, expected_dispatch);
     ExpectTensorNear(dynamic[0].at("y"), kFloat32, y_shape,
@@ -182,7 +172,7 @@ TEST(OperatorDynamicConv, DequantizesDilatedWindowsInTheDeclaredRealType) {
                 { "x",
                  MakeTensor(dtype, x, { -64, -64, -64, -.125, -.125, -.125, 1.125, 1.125, 1.125, 63.5, 63.5, 63.5 }) }
             };
-            const bool direct = k3 && rank == 1 && !std::getenv("SPINE_DISABLE_DIRECT_CONV");
+            const bool direct = k3 && rank == 1;
             const auto frames = RunGraphSequence(builder.Build(), { first, second }, initializers, 3,
                                                  direct ? "conv1d_direct_int8" : "conv_nd_mmt4d_int8");
             ExpectTensorNear(frames[0].at("y"), dtype, y, { -127.25, .25, 1.25, 127.75 }, 0);
@@ -218,10 +208,9 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
         { 17, 34, 11, 1, 5, 54, 236, kFloat16, 17 },
     };
     for (const auto & tc : cases) {
-        const auto icg = tc.ic / tc.groups;
-        const auto ocg = tc.oc / tc.groups;
-        const bool direct =
-            (k3 || (k1 && tc.dilation == 1 && tc.kw == 11)) && !std::getenv("SPINE_DISABLE_DIRECT_CONV");
+        const auto icg     = tc.ic / tc.groups;
+        const auto ocg     = tc.oc / tc.groups;
+        const bool direct  = k3 || (k1 && tc.dilation == 1 && tc.kw == 11);
         const bool requant = tc.out_dtype == kInt8;
         const bool half    = tc.out_dtype == kFloat16;
         SCOPED_TRACE(::testing::Message()
@@ -341,10 +330,6 @@ TEST(OperatorDynamicConv, Direct2dHandlesFp32AndFp16DequantAcrossGeometries) {
     const bool k1      = (SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA60 ||
                      SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchX100) &&
                     backend.vlen == 32;
-    const bool direct_disabled = [] {
-        const char * v = std::getenv("SPINE_DISABLE_DIRECT_CONV");
-        return v && *v && std::string_view(v) != "0";
-    }();
 
     struct Case {
         int64_t    ih, iw, ic, oc, k, s, p;
@@ -454,7 +439,7 @@ TEST(OperatorDynamicConv, Direct2dHandlesFp32AndFp16DequantAcrossGeometries) {
             }
         }
 
-        const bool expect_direct = !direct_disabled && (k3 || (k1 && tc.k == 3));
+        const bool expect_direct = k3 || (k1 && tc.k == 3);
         const auto result        = RunGraph(builder.Build(),
                                             {
                                          { "x", MakeTensor(kInt8, x_shape, x_vals) }
