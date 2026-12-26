@@ -70,7 +70,7 @@ data[C] 跨行复用，gamma[C] 和 beta[C] 存放每次调用只转换一次的
 
 ## ConvTranspose 与打包
 
-- `spe_conv2d_expand_mmt4d_pack_weight<int8_t,NB,KB,false>` 导出 NB16/KB8 和 NB32/KB16。
+- `spe_conv2d_expand_mmt4d_pack_weight<Panel<int8_t, NB, KB, false>>` 导出 NB16/KB8 和 NB32/KB16。
   两者在打包前都将 OIHW 的通道和宽度补零扩展至所需的 C4 归约形式，沿用原有填充和尾部约定。
 - `spe_conv2d_mmt4d_pack_weight` 也导出 K1 的 NB16/KB8 组合。
   FP32、FP16 使用转置的内部块，INT8 使用普通内部块。三者共用分组 OIHW 到 KH/KW/IC 的参考实现，各组 N/K 尾部分别填充。
@@ -82,10 +82,10 @@ data[C] 跨行复用，gamma[C] 和 beta[C] 存放每次调用只转换一次的
   `spe_col2im_2d_nc_common<in_type,out_type>` 覆盖运行时几何参数和膨胀率。
   两者均只支持 F16/F16、F16/F32、F32/F32 和 I32/I32，源与累加器的间距独立且以元素计。
   F16/F16 按顺序对每次累加舍入，F16/F32 保留 FP32 累加，I32/I32 全程不经浮点转换，且每个部分和都必须在有符号 I32 范围内。
-- `spe_conv2d_transpose_mmt4d_pack_weight<T,32,8,perm_inner>` 直接读取分组 IOHW，分别填充每个卷积核位置和通道块，支持两种内部顺序。
+- `spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, 32, 8, perm_inner>>` 直接读取分组 IOHW，分别填充每个卷积核位置和通道块，支持两种内部顺序。
 - `spe_conv2d_transpose_finalize<T>` 支持可选的 FP32 偏置、裁剪和一次输出类型转换，也处理仅含偏置的像素及带行距的输出。
 
-- `spe_conv2d_transpose_mmt4d_pack_weight<int8_t,32,16,false>` 将分组 IOHW 打包，各尾部独立对称补零。RVV 使用跨步字节加载。
+- `spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16, false>>` 将分组 IOHW 打包，各尾部独立对称补零。RVV 使用跨步字节加载。
 - 非模板函数 `spe_conv2d_transpose_finalize_quantize` 有九个参数，依次为 I32 累加器、可选的 F32 归一化偏置、F32 缩放系数、I8 输出、输出大小、累加器和输出的元素间距、有效通道数及 I8 输出零点。
   F32 乘加分开执行，先按 RNE 舍入，再加整数零点，最后安全饱和到 I8。输出空洞只做一次最终处理。
   RVV 使用 I32 向量加法、F32 向量乘加和动态 VL 下的显式 RNE 转换。
@@ -118,11 +118,11 @@ data[C] 跨行复用，gamma[C] 和 beta[C] 存放每次调用只转换一次的
 常量条件选择一次连续复制或重复填充一个元素，变化的条件逐元素选择来源。标量和 RVV 实例共用输出对齐与别名约定。
 参见 [Where ABI](../okf-helper/references/where.md)。
 
-- `spe_conv2d_direct_pack_weight` 导出 K1 的 INT8 NB16/KB8，以及 INT8 NB32/KB16 和 FP16 NB32/KB8。
+- `spe_direct_conv2d_pack_weight` 导出 K1 的 INT8 NB16/KB8，以及 INT8 NB32/KB16 和 FP16 NB32/KB8。
   每种组合都将 KH/KW 保留在各通道块内，分别填充组内 N/K 尾部。
-- `spe_conv2d_direct_pack` 对 INT8 M8K8、INT8 M16K16 及 FP16 M16K8 使用分类型的标量打包和滑移。
+- `spe_direct_conv2d_pack` 对 INT8 M8K8、INT8 M16K16 及 FP16 M16K8 使用分类型的标量打包和滑移。
   所有空间或通道尾部都使用调用方的标量填充值，包括图像外的完整块。
-  参见 [Direct 特征打包约定](../okf-helper/references/nn.md#spe_conv2d_direct_pack)。
+  参见 [Direct 特征打包约定](../okf-helper/references/nn.md#spe_direct_conv2d_pack)。
 
 为兼容 Default，二维标量实例包含 FP32/FP16 Celu 和 UINT8 到 FP16 的 Dequantize。
 Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后窄化一次。两者在 RVV 目标上均回退到标量实现。
@@ -157,7 +157,7 @@ LayerNorm 保留 FMA 平方累加、double 方差运算及 C=1 的 FP32 特例�
 
 ## INT8 MV
 
-`spe_mv<Lhs,Rhs,Out,NB,KB,Epilogue,perm_inner>` 的三个数据类型分别指定输入向量、权重和输出。
+`spe_mv_v2<Panel<const Rhs, NB, KB, perm_inner>, Out, Epilogue>` 由权重视图确定向量元素类型，Out 指定输出类型。
 本组实例使用 INT8 向量和 INT8 权重，`perm_inner=false`。向量和输出长度分别为 K、M。
 行主序权重为 `[M,K]`（1×1）。分块权重为 `[ceil(M/NB),ceil(K/KB),NB,KB]`，
 支持 16×8、32×16 和历史 32×8 布局。后端不可用时使用相同布局的 Scalar 实现。

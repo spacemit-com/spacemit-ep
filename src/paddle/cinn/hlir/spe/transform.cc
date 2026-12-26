@@ -907,7 +907,7 @@ ir::stmt::BlockRef LowerConv2dTransposePackWeight(const OpTileInvocation & invoc
     const auto shape = LogicalShape(input);
     PADDLE_ENFORCE_EQ(shape.size(), 4U, ::common::errors::InvalidArgument("ConvTranspose pack requires IOHW"));
     const auto call = MakeSpeCall("spe_conv2d_transpose_mmt4d_pack_weight",
-        {WholeBase(input), WholeBase(output), ir::Expr(shape[0]),
+        {WholeBase(input), MakeSpePackedView(WholeBase(output),ir::Expr(int64_t(0)),SpePanelViewType(SpeDtypeName(input.tensor->type()),pack.nb(),pack.kb(),pack.perm_inner())), ir::Expr(shape[0]),
          ir::Expr(::common::conv_transpose::CheckedProduct({shape[1], pack.group()}, "output channels")),
          ir::Expr(shape[2]), ir::Expr(shape[3]), ir::Expr(pack.group())}, {ir::Expr(output.tensor)},
         {{"spe.name_space", "spekernel_ext"}, {"spe.dtype", SpeDtypeName(input.tensor->type())},
@@ -966,7 +966,7 @@ ir::stmt::BlockRef LowerConv2dPackWeight(const OpTileInvocation & invocation, co
         { "spe.perm_inner",  perm_inner ? 1 : 0   }
     };
 
-    // spe_conv2d_mmt4d_pack_weight<T,nb,kb,perm_inner>(weight, packed, ic, kh,
+    // spe_conv2d_mmt4d_pack_weight<Dst>(weight, packed, ic, kh,
     // kw, oc, nc_start, nc_count, pad): packs the whole weight in one call
     // (nc_start=0, nc_count=nc). `oc` is the m-tail zero-pad guard — the last
     // row block's padding rows must not read past the [oc, ic, kh, kw] weight.
@@ -981,17 +981,17 @@ ir::stmt::BlockRef LowerConv2dPackWeight(const OpTileInvocation & invocation, co
     if (ic_expand == 0) {
         call = MakeSpeCall("spe_conv2d_mmt4d_pack_weight",
                            {
-                               WholeBase(input_view), WholeBase(output_view), ir::Expr(ic), ir::Expr(kh),
+                               WholeBase(input_view), MakeSpePackedView(WholeBase(output_view),ir::Expr(int64_t(0)),SpePanelViewType(dtype,nb,kb,perm_inner)), ir::Expr(ic), ir::Expr(kh),
                                ir::Expr(kw), ir::Expr(oc), ir::Expr(group), ir::Expr(int64_t(0)), ir::Expr(nc),
-                               MakeSpePadZero()
+                               MakeSpePadNull()
     },
                            { ir::Expr(output_view.tensor) }, attrs);
     } else {
         call = MakeSpeCall("spe_conv2d_expand_mmt4d_pack_weight",
                            {
-                               WholeBase(input_view), WholeBase(output_view), ir::Expr(ic), ir::Expr(ic_expand),
+                               WholeBase(input_view), MakeSpePackedView(WholeBase(output_view),ir::Expr(int64_t(0)),SpePanelViewType(dtype,nb,kb,perm_inner)), ir::Expr(ic), ir::Expr(ic_expand),
                                ir::Expr(kh), ir::Expr(kw), ir::Expr(kw_expand), ir::Expr(oc),
-                               ir::Expr(int64_t(0)), ir::Expr(nc), MakeSpePadZero()
+                               ir::Expr(int64_t(0)), ir::Expr(nc), MakeSpePadNull()
     },
                            { ir::Expr(output_view.tensor) }, attrs);
     }
@@ -1032,14 +1032,14 @@ ir::stmt::BlockRef LowerConv2dDirectPackWeight(const OpTileInvocation & invocati
     PADDLE_ENFORCE_EQ(output_shape[0], group, ::common::errors::InvalidArgument("packed weight group mismatch"));
     PADDLE_ENFORCE_EQ(output_shape[1], nc, ::common::errors::InvalidArgument("packed weight NC mismatch"));
 
-    // spe_conv2d_direct_pack_weight<T,nb,kb>(weight, packed, oc, ic, kh, kw,
+    // spe_direct_conv2d_pack_weight<Dst>(weight, packed, oc, ic, kh, kw,
     // group, nc_start, nc_count): packs the whole weight in one call
     // (nc_start=0, nc_count=nc). Geometry rides as call attrs.
     const ir::Expr call =
-        MakeSpeCall("spe_conv2d_direct_pack_weight",
+        MakeSpeCall("spe_direct_conv2d_pack_weight",
                     {
-                        WholeBase(input_view), WholeBase(output_view), ir::Expr(oc), ir::Expr(ic), ir::Expr(kh),
-                        ir::Expr(kw), ir::Expr(group), ir::Expr(int64_t(0)), ir::Expr(nc), MakeSpePadZero()
+                        WholeBase(input_view), MakeSpePackedView(WholeBase(output_view),ir::Expr(int64_t(0)),SpePanelViewType(dtype,nb,kb,false)), ir::Expr(oc), ir::Expr(ic), ir::Expr(kh),
+                        ir::Expr(kw), ir::Expr(group), ir::Expr(int64_t(0)), ir::Expr(nc), MakeSpePadNull()
     },
                     { ir::Expr(output_view.tensor) },
                     { { "spe.name_space", "spekernel_ext" },

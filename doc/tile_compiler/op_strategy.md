@@ -161,18 +161,18 @@ Copy、Cast 和 Requantize 保留输入轴和各自独立的 lowering。
 | `pd_op.conv2d_im2col_mmt4d` | `dyn_cast<Conv2dIm2colMmt4dOp>` | `spe_im2col_2d_nc` → `spe_pack_v2` → `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2` |
 | `pd_op.conv2d_im2col_mmt4d_with_binary` | `dyn_cast<Conv2dIm2colMmt4dWithBinaryOp>` | `spe_pack_v2`（1x1 点卷积直连）→ `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2` |
 | `pd_op.conv2d_expand_im2col_mmt4d` | `dyn_cast<Conv2dExpandIm2colMmt4dOp>` | `spe_im2col_pack_2d_v2`（融合 im2col 和打包）→ `spe_mmt4d_quantize_v2` |
-| `pd_op.conv2d_direct` | `dyn_cast<Conv2dDirectOp>` | `spe_conv2d_direct_pack` → `spe_direct_conv2d` |
+| `pd_op.conv2d_direct` | `dyn_cast<Conv2dDirectOp>` | `spe_direct_conv2d_pack` → `spe_direct_conv2d_v2` |
 | `pd_op.conv2d_dw` | `dyn_cast<Conv2dDwOp>` | `spe_memcpy2d`（权重块）→ 直接构造输入行表 → `spe_conv2d_dw_nc` |
 | `pd_op.conv2d_dw_pack_weight` | `dyn_cast<Conv2dDwPackWeightOp>` | `spe_conv2d_dw_pack_weight` |
 | `pd_op.conv2d_gdw` | `dyn_cast<Conv2dGdwOp>` | `spe_memcpy`（权重块）→ 直接构造输入行表 → `spe_conv2d_gdw_nc` |
 | `pd_op.conv2d_gdw_pack_weight` | `dyn_cast<Conv2dGdwPackWeightOp>` | `spe_conv2d_gdw_pack_weight` |
 | `pd_op.conv2d_mmt4d_pack_weight` | `dyn_cast<Conv2dMmt4dPackWeightOp>` | `spe_conv2d_mmt4d_pack_weight` |
-| `pd_op.conv2d_direct_pack_weight` | `dyn_cast<Conv2dDirectPackWeightOp>` | `spe_conv2d_direct_pack_weight` |
+| `pd_op.conv2d_direct_pack_weight` | `dyn_cast<Conv2dDirectPackWeightOp>` | `spe_direct_conv2d_pack_weight` |
 | `pd_op.pool2d_avg`（窗口） | `dyn_cast<Pool2DAvgOp>` | 直接构造输入行表 → `spe_pool2d_avg_nc` |
 | `pd_op.pool2d_max`（窗口） | `dyn_cast<Pool2DMaxOp>` | 直接构造输入行表 → `spe_pool2d_max_nc` |
 | `pd_op.poolnd_global_avg` | `dyn_cast<PoolNdGlobalAvgOp>` | `spekernel_ext::spe_reduce_nc<..., ReduceMean>`（浮点 NHWC） |
 | `pd_op.poolnd_global_max` | `dyn_cast<PoolNdGlobalMaxOp>` | `spekernel_ext::spe_reduce_nc<..., ReduceMax>`（NHWC） |
-| `pd_op.se_module` | `dyn_cast<SEModuleOp>` | 扩展 GAP → `spe_mv` → Activation0 → `spe_mv` → Activation1 → 分块调用 `spe_binary_2d(MUL)` |
+| `pd_op.se_module` | `dyn_cast<SEModuleOp>` | 扩展 GAP → `spe_mv_v2` → Activation0 → `spe_mv_v2` → Activation1 → 分块调用 `spe_binary_2d(MUL)` |
 | `pd_op.matmul_mmt4d_pack_weight` | `dyn_cast<MatmulMmt4dPackWeightOp>` | `spe_pack_v2` |
 | `pd_op.layer_norm` | `op->name()` | `spekernel_ext::spe_layernorm_nc` / `spe_layernorm_quantize_nc`（按各工作线程负责的完整归约行调用，见 [layer_norm 一节](#pd_oplayer_norm)） |
 | `pd_op.gather` | `op->name()` | 原生逻辑标量或多维索引，边界输入的 SPMD 映射和 spe_gather 跨步输出复制 |
@@ -384,7 +384,7 @@ Direct 导出的内核仍可用，一维 K1 KW5 S1 不受影响。该优化还�
 只有权重和特征打包均可用时才选择 Direct。Direct 候选不可用时，普通 MMT4D 路径仍可参与选择。
 
 共用 Stage2 还定义了使用 NWC/NCW 三阶激活的 `pd_op.conv1d_direct`，以及生成 `[G,NC,KC,KW,NB,KB]` 的 `pd_op.conv1d_direct_pack_weight`。
-K1 INT8（KW3/5/7/11、D1）和 K3 INT8（`KW >= 2`、`D ∈ [1, 16]`）均支持 REQUANT INT8 与 DEQUANT FP32/FP16，统一复用 `spe_direct_conv2d_quantize_channel` 的 `1xKW` ABI，并按膨胀余数逐组调用 `spe_pack_v2` / `spe_pack_slide_v2` 打包特征；单输入通道分组卷积优先使用符合条件的 DW/GDW 内核，其余情况按常规条件选择 Direct1D 或 MMT4D。静态输出宽为 1（无滑窗复用）的一维卷积不进入 Direct1D。
+K1 INT8（KW3/5/7/11、D1）和 K3 INT8（`KW ∈ {3, 5, 7, 11}`、`D ∈ [1, 16]`）均支持 REQUANT INT8 与 DEQUANT FP32/FP16，统一复用 `spe_direct_conv2d_quantize_v2` 的 `1xKW` ABI，并按膨胀余数逐组调用 `spe_pack_v2` / `spe_pack_slide_v2` 打包特征；单输入通道分组卷积优先使用符合条件的 DW/GDW 内核，其余情况按常规条件选择 Direct1D 或 MMT4D。静态输出宽为 1 或 KW 不在固定集合内时，在权重准备前改走普通算法。Direct1D 由 Default 执行。
 Default 有按宽度处理的消费者。
 与一维 MMT4D 一样，TileCompiler 下游仍不支持一维调度和 lowering，必须在不支持算子的边界报错，不能将其解释为四阶算子。
 
@@ -401,7 +401,7 @@ Direct 的 H/W halo 均由窗口基址携带。
 尾块长度按尚未偏移的序号截断。声明层与 lowering 共用该坐标约定。
 
 直接卷积与 im2col 族共用同一通道坐标契约。
-特征先由 `spe_conv2d_direct_pack` 生成 `[kc,mb,kb]` 滑动块，再由 `spe_direct_conv2d` 读取打包的 `[nc,kc,kh,kw,nb,kb]` 权重。
+特征先由 `spe_direct_conv2d_pack` 生成 `[kc,mb,kb]` 滑动块，再由 `spe_direct_conv2d_v2` 读取打包的 `[nc,kc,kh,kw,nb,kb]` 权重。
 每个输出 C 块按下式寻址。
 
 ```
@@ -703,13 +703,13 @@ perm_inner（读自 op 的 perm_inner()）：inner tile [nb,kb] ↔ [kb,nb]
 input W[oc, ic, kh, kw]
 output Wp[g, nc, kc, nb, kb]（perm_inner 时 [g, nc, kc, kb, nb]）
 
-spe_conv2d_mmt4d_pack_weight<nb, kb, perm_inner>(W, ic, kh, kw, oc, group,
-                                                 nc_start = 0, nc_count = nc) -> Wp
+spe_conv2d_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>(W, Wp, ic, kh, kw, oc, group,
+                                                 nc_start = 0, nc_count = nc, pad = nullptr)
 ```
 
 - 内核按 nb 块循环，`nc in [nc_start, nc_start+nc_count)`。
   每块打包一个 `[kc, nb, kb]` 切片（转置读取时为 `[kc, kb, nb]`），`k_idx = kci*kb + ki` 越界时填 0。
-- `perm_inner=true` 时，内部块从 `[nb,kb]` 转置为 `[kb,nb]`（供 `spe_mmt4d_transb` 读取），只交换索引顺序，`size = group*nc*kc*nb*kb*elem` 不变。
+- `perm_inner=true` 时，内部块从 `[nb,kb]` 转置为 `[kb,nb]`（供 MMT4D V2 的 Tile2D_T 视图读取），只交换索引顺序，`size = group*nc*kc*nb*kb*elem` 不变。
 - **分组**时按组打包，每组步长为 `nc*kc*nb*kb`。
   `nc`/`kc` 均为每组块数，`m` 尾部补零保护条件使用 `ocg`，不能使用 `oc`。
   因此消费者（`LowerConv2dIm2colMmt4d`）按 `g*nc + (c % ocg)/nb` 选块，`nb ∤ ocg` 时该值与 `c/nb` 不同。
@@ -734,8 +734,8 @@ ocg = oc/group, nc = ceil(ocg/nb), kc = ceil(ic/kb)
 ### 执行策略
 
 ```
-spe_conv2d_direct_pack_weight<nb, kb>(W, oc, ic, kh, kw, group,
-                                      nc_start = 0, nc_count = nc) -> Wp
+spe_direct_conv2d_pack_weight<Panel<T, nb, kb>>(W, Wp, oc, ic, kh, kw, group,
+                                      nc_start = 0, nc_count = nc, pad = nullptr)
 ```
 
 - 直接卷积将 kh/kw 保留为独立的滑窗维（归约轴 k = ic），因此 `kc` 索引**输入通道**，`[kh, kw]` 平面位于 `kc` 与内部块 `[nb, kb]` 之间。
@@ -964,7 +964,7 @@ for each inner tile / batch / output pixel:
     quantized Multiply(gate row, feature, GateS/GateZ, Fs/Fz, Os/Oz) -> i8
 ```
 
-fp16 `spe_mv<T,T,T,nb,kb,epilogue_type,perm_inner>` ABI 以 `T` 类型读取偏置。
+fp16 `spe_mv_v2<Panel<const T, nb, kb, perm_inner>, T, epilogue_type>` ABI 以 `T` 类型读取偏置。
 特化阶段为 QDQ SE 的两份偏置插入 fp16 `pd_op.cast` 操作数，常量准备将它们与打包权重一起提升至 `module_init`。
 前向执行直接使用已准备的操作数，无须偏置暂存区或运行时类型转换。MV 以 f32 累加、fp16 存储，两个选定激活也存储 fp16。
 匹配到的 SE 内部 QDQ 有意不回放。
@@ -1290,7 +1290,7 @@ lowering 驱动程序（`SpineGroupLoweringDriver::Run`）处理完所有 `paral
 // 无 tile loop，dispatch 时一次性执行的直通 prologue
 for each sub_op in module_init.body():        # 跳过 cf.yield
   if sub_op is conv2d_mmt4d_pack_weight:
-    emit spe_conv2d_mmt4d_pack_weight<nb, kb>(...)  # 见该 op 的 strategy
+    emit spe_conv2d_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>(...)  # 见该 op 的 strategy
 ```
 
 - 初始化的 Tensor/ViewId 和持久缓冲区容量由 Bufferization 提供，lowering 保留预处理 DAG 的调用顺序。

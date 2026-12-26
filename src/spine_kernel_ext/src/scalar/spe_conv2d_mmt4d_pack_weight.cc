@@ -24,34 +24,63 @@
 #include <cstdint>
 
 #include "spe_kernel_ext.h"
+#include <algorithm>
 
 namespace mlir::speir::spekernel_ext {
 namespace scalar {
 
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-inline void spe_conv2d_mmt4d_pack_weight(void *  weight,  // [oc, ic, kh, kw]
-                                         void *  packed,  // [g, nc, kc, nb, kb] or [g, nc, kc, kb, nb]
-                                         int64_t ic,      // per-group input channels (weight dim 1)
-                                         int64_t kh,
-                                         int64_t kw,
-                                         int64_t oc,        // FULL output channels (m-tail zero-pad guard)
-                                         int64_t group,     // number of groups
-                                         int64_t nc_start,  // per-group N block index (within [0, nc))
-                                         int64_t nc_count,
-                                         void *  pad) {
-    const T *     w           = static_cast<const T *>(weight);
-    T *           p           = static_cast<T *>(packed);
+template <class Dst>
+void spe_conv2d_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                  Dst                              dst,
+                                  int64_t                          ic,  // per-group input channels (weight dim 1)
+                                  int64_t                          kh,
+                                  int64_t                          kw,
+                                  int64_t oc,        // full output-channel count (m-tail zero-pad guard)
+                                  int64_t group,     // number of groups
+                                  int64_t nc_start,  // per-group N block index
+                                  int64_t nc_count,
+                                  const typename Dst::raw_elem_t * pad) {
+    using T             = typename Dst::raw_elem_t;
+    constexpr size_t nb = Dst::logical_tile_r, kb = Dst::logical_tile_c;
+    auto *           packed     = dst.data();
+    constexpr bool   perm_inner = !spekernel::is_row_major_tile<Dst>;
+    // Only 1x1 OIHW is already in the reduction order used by NHWC im2col.
+    // Keep this list in sync with the scalar pack instances.
+    constexpr bool   packable =
+        (std::is_same_v<T, float> && (nb == 16 || nb == 32) && kb == 8 && perm_inner) ||
+        (std::is_same_v<T, _spe_fp16_> && kb == 8 && ((nb == 16 && perm_inner) || (nb == 32 && !perm_inner))) ||
+        (std::is_same_v<T, int8_t> && !perm_inner && ((nb == 16 && kb == 8) || (nb == 32 && kb == 16)));
+    if constexpr (packable) {
+        if (kh == 1 && kw == 1) {
+            if (nc_count <= 0) {
+                return;
+            }
+            constexpr int64_t block = nb * kb, bytes = sizeof(T);
+            const int64_t     rows = oc / group, nc = (rows + nb - 1) / nb, kc = (ic + kb - 1) / kb;
+            const int64_t     start = nc_start * static_cast<int64_t>(nb);
+            const int64_t     valid = std::min(rows - start, nc_count * static_cast<int64_t>(nb));
+            T                 fill  = pad ? *pad : T{};
+            for (int64_t g = 0; g < group; ++g) {
+                using Src = ConstPackedPtr<T, Tile2D<1, 1>>;
+                spekernel::scalar::spe_pack_v2(Src(weight + (g * rows + start) * ic), { ic * bytes, bytes },
+                                               Dst(packed + (g * nc + nc_start) * kc * block),
+                                               { kc * block * bytes, block * bytes }, { valid, ic }, { nc_count, kc },
+                                               &fill);
+            }
+            return;
+        }
+    }
     const int64_t k           = kh * kw * ic;
     const int64_t kc          = (k + kb - 1) / kb;
     const int64_t kspan       = kh * kw;
     const int64_t ocg         = oc / group;
     const int64_t nc          = (ocg + nb - 1) / nb;
-    const T       pad_value   = pad == nullptr ? T{ 0 } : *static_cast<const T *>(pad);
+    const T       pad_value   = pad == nullptr ? T{ 0 } : *pad;
     // One group's packed volume: both inner-tile orders have the same size.
     const int64_t group_numel = nc * kc * static_cast<int64_t>(nb) * static_cast<int64_t>(kb);
     for (int64_t g = 0; g < group; ++g) {
-        const T * wg = w + g * ocg * ic * kspan;
-        T *       pg = p + g * group_numel;
+        const T * wg = weight + g * ocg * ic * kspan;
+        T *       pg = packed + g * group_numel;
         for (int64_t nci = 0; nci < nc_count; ++nci) {
             const int64_t nc_block = nc_start + nci;
             for (int64_t kci = 0; kci < kc; ++kci) {
@@ -92,23 +121,25 @@ inline void spe_conv2d_mmt4d_pack_weight(void *  weight,  // [oc, ic, kh, kw]
     }
 }
 
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-inline void spe_conv2d_expand_mmt4d_pack_weight(void *  weight,
-                                                void *  packed,
-                                                int64_t ic,
-                                                int64_t ic_expand,
-                                                int64_t kh,
-                                                int64_t kw,
-                                                int64_t kw_expand,
-                                                int64_t oc,
-                                                int64_t nc_start,
-                                                int64_t nc_count,
-                                                void *  pad) {
-    const T *     w         = static_cast<const T *>(weight);
-    T *           p         = static_cast<T *>(packed);
-    const int64_t k         = kh * kw_expand * ic_expand;
-    const int64_t kc        = (k + kb - 1) / kb;
-    const T       pad_value = pad == nullptr ? T{ 0 } : *static_cast<const T *>(pad);
+template <class Dst>
+void spe_conv2d_expand_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                         Dst                              dst,
+                                         int64_t                          ic,
+                                         int64_t                          ic_expand,
+                                         int64_t                          kh,
+                                         int64_t                          kw,
+                                         int64_t                          kw_expand,
+                                         int64_t                          oc,
+                                         int64_t                          nc_start,
+                                         int64_t                          nc_count,
+                                         const typename Dst::raw_elem_t * pad) {
+    using T             = typename Dst::raw_elem_t;
+    constexpr size_t nb = Dst::logical_tile_r, kb = Dst::logical_tile_c;
+    auto *           packed     = dst.data();
+    constexpr bool   perm_inner = !spekernel::is_row_major_tile<Dst>;
+    const int64_t    k          = kh * kw_expand * ic_expand;
+    const int64_t    kc         = (k + kb - 1) / kb;
+    const T          pad_value  = pad == nullptr ? T{ 0 } : *pad;
     for (int64_t nc = 0; nc < nc_count; ++nc) {
         const int64_t oc_base = (nc_start + nc) * nb;
         for (int64_t kci = 0; kci < kc; ++kci) {
@@ -128,12 +159,12 @@ inline void spe_conv2d_expand_mmt4d_pack_weight(void *  weight,
                         const int64_t hw = k_idx / ic_expand;
                         const int64_t h  = hw / kw_expand;
                         const int64_t x  = hw % kw_expand;
-                        val              = (c < ic && x < kw) ? w[((oc_row * ic) + c) * kh * kw + h * kw + x] : T{ 0 };
+                        val = (c < ic && x < kw) ? weight[((oc_row * ic) + c) * kh * kw + h * kw + x] : T{ 0 };
                     }
                     if constexpr (perm_inner) {
-                        p[(((nc * kc) + kci) * kb + ki) * nb + ni] = val;
+                        packed[(((nc * kc) + kci) * kb + ki) * nb + ni] = val;
                     } else {
-                        p[(((nc * kc) + kci) * nb + ni) * kb + ki] = val;
+                        packed[(((nc * kc) + kci) * nb + ni) * kb + ki] = val;
                     }
                 }
             }
@@ -144,9 +175,10 @@ inline void spe_conv2d_expand_mmt4d_pack_weight(void *  weight,
 }  // namespace scalar
 }  // namespace mlir::speir::spekernel_ext
 
-#define SPINE_INSTANTIATE_CONV2D_MMT4D_PACK_WEIGHT(T, NB, KB, PERM)                                  \
-    template void mlir::speir::spekernel_ext::scalar::spe_conv2d_mmt4d_pack_weight<T, NB, KB, PERM>( \
-        void *, void *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void *)
+#define SPINE_INSTANTIATE_CONV2D_MMT4D_PACK_WEIGHT(T, NB, KB, PERM)                                             \
+    template decltype(mlir::speir::spekernel_ext::scalar::spe_conv2d_mmt4d_pack_weight<                         \
+                      mlir::speir::spekernel_ext::Panel<T, NB, KB, PERM>>) mlir::speir::spekernel_ext::scalar:: \
+        spe_conv2d_mmt4d_pack_weight<mlir::speir::spekernel_ext::Panel<T, NB, KB, PERM>>
 
 SPINE_INSTANTIATE_CONV2D_MMT4D_PACK_WEIGHT(float, 1, 1, false);
 SPINE_INSTANTIATE_CONV2D_MMT4D_PACK_WEIGHT(float, 32, 8, true);
@@ -162,26 +194,10 @@ SPINE_INSTANTIATE_CONV2D_MMT4D_PACK_WEIGHT(int8_t, 32, 16, false);
 
 #undef SPINE_INSTANTIATE_CONV2D_MMT4D_PACK_WEIGHT
 
-template void mlir::speir::spekernel_ext::scalar::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 32, 16, false>(void *,
-                                                                                                             void *,
-                                                                                                             int64_t,
-                                                                                                             int64_t,
-                                                                                                             int64_t,
-                                                                                                             int64_t,
-                                                                                                             int64_t,
-                                                                                                             int64_t,
-                                                                                                             int64_t,
-                                                                                                             int64_t,
-                                                                                                             void *);
+template decltype(mlir::speir::spekernel_ext::scalar::spe_conv2d_expand_mmt4d_pack_weight<
+                  mlir::speir::spekernel_ext::Panel<int8_t, 32, 16>>) mlir::speir::spekernel_ext::scalar::
+    spe_conv2d_expand_mmt4d_pack_weight<mlir::speir::spekernel_ext::Panel<int8_t, 32, 16>>;
 
-template void mlir::speir::spekernel_ext::scalar::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 16, 8, false>(void *,
-                                                                                                            void *,
-                                                                                                            int64_t,
-                                                                                                            int64_t,
-                                                                                                            int64_t,
-                                                                                                            int64_t,
-                                                                                                            int64_t,
-                                                                                                            int64_t,
-                                                                                                            int64_t,
-                                                                                                            int64_t,
-                                                                                                            void *);
+template decltype(mlir::speir::spekernel_ext::scalar::spe_conv2d_expand_mmt4d_pack_weight<
+                  mlir::speir::spekernel_ext::Panel<int8_t, 16, 8>>) mlir::speir::spekernel_ext::scalar::
+    spe_conv2d_expand_mmt4d_pack_weight<mlir::speir::spekernel_ext::Panel<int8_t, 16, 8>>;

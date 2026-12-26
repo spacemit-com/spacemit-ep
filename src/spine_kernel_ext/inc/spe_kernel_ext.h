@@ -19,6 +19,15 @@
 
 namespace mlir::speir::spekernel_ext {
 
+// A writable pack destination and its read-only consumer share the same inner order.
+template <class T, size_t Rows, size_t Cols, bool Transposed = false>
+using Panel = PackedPtr<T, std::conditional_t<Transposed, Tile2D_T<Rows, Cols>, Tile2D<Rows, Cols>>>;
+
+template <class W> struct MvBiasTrait {
+    using type = std::conditional_t<std::is_same_v<typename W::raw_elem_t, int8_t>, float, typename W::raw_elem_t>;
+};
+template <class W> using MvBias = typename MvBiasTrait<W>::type;
+
 // One NHWC image and its NHWC (dy, dx) maps. Spatial pitches are in bytes.
 // The caller validates geometry and reserves [ceil(K/KB), MB, KB] for 0 < rows <= MB.
 struct DeformPack2D {
@@ -110,13 +119,13 @@ enum class spe_bitwise_op : int64_t {
 
 namespace mlir::speir::spekernel_ext::scalar {
 
-template <typename T, int MB, int KB>
-void spe_deform_im2col_pack_2d(const T *            image,
-                               const T *            offsets,
-                               const DeformPack2D & geometry,
-                               int64_t              first_pixel,
-                               int64_t              rows,
-                               T *                  packed_a);
+template <class Dst>
+void spe_deform_im2col_pack_2d(const typename Dst::raw_elem_t * image,
+                               const typename Dst::raw_elem_t * offsets,
+                               const DeformPack2D &             geometry,
+                               int64_t                          first_pixel,
+                               int64_t                          rows,
+                               Dst                              dst);
 
 template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
 void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
@@ -567,39 +576,39 @@ void spe_conv2d_gdw_pack_weight(void *  weight,
 // `ic` is the PER-GROUP input channel count (the weight's own dim 1) and `oc`
 // the FULL output channel count, while `nc`/`kc` and the packed group stride
 // are per group -- see the scalar source for the exact contract.
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_mmt4d_pack_weight(void *  weight,
-                                  void *  packed,
-                                  int64_t ic,  // per-group input channels (weight dim 1)
-                                  int64_t kh,
-                                  int64_t kw,
+template <class Dst>
+void spe_conv2d_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                  Dst                              dst,
+                                  int64_t                          ic,  // per-group input channels (weight dim 1)
+                                  int64_t                          kh,
+                                  int64_t                          kw,
                                   int64_t oc,        // full output-channel count (m-tail zero-pad guard)
                                   int64_t group,     // number of groups
                                   int64_t nc_start,  // per-group N block index
                                   int64_t nc_count,
-                                  void *  pad);
+                                  const typename Dst::raw_elem_t * pad);
 
 // Expanded variant for int8 NHWC im2col. The source is OIHW with `ic` input
 // channels and `kw` columns; the packed reduction domain uses `ic_expand`
 // channels and `kw_expand` columns, with zero/pad values for added lanes.
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_expand_mmt4d_pack_weight(void *  weight,
-                                         void *  packed,
-                                         int64_t ic,
-                                         int64_t ic_expand,
-                                         int64_t kh,
-                                         int64_t kw,
-                                         int64_t kw_expand,
-                                         int64_t oc,
-                                         int64_t nc_start,
-                                         int64_t nc_count,
-                                         void *  pad);
+template <class Dst>
+void spe_conv2d_expand_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                         Dst                              dst,
+                                         int64_t                          ic,
+                                         int64_t                          ic_expand,
+                                         int64_t                          kh,
+                                         int64_t                          kw,
+                                         int64_t                          kw_expand,
+                                         int64_t                          oc,
+                                         int64_t                          nc_start,
+                                         int64_t                          nc_count,
+                                         const typename Dst::raw_elem_t * pad);
 
 // See spe_conv2d_mmt4d_pack_weight for the grouped-conv contract: `ic` is the
 // per-group input channel count, `oc` the full output channel count.
-template <typename T, size_t nb, size_t kb>
-void spe_conv2d_direct_pack_weight(void *  weight,
-                                   void *  packed,
+template <class Dst>
+void spe_direct_conv2d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                   Dst                              dst,
                                    int64_t oc,  // full output-channel count (m-tail zero-pad guard)
                                    int64_t ic,  // per-group input channels (weight dim 1)
                                    int64_t kh,
@@ -607,32 +616,32 @@ void spe_conv2d_direct_pack_weight(void *  weight,
                                    int64_t group,     // number of groups
                                    int64_t nc_start,  // per-group N block index
                                    int64_t nc_count,
-                                   void *  pad);
+                                   const typename Dst::raw_elem_t * pad);
 
-template <typename T, size_t mb, size_t kb>
-void spe_conv2d_direct_pack(void *                 data_im,
-                            void *                 data_col,
-                            std::array<int64_t, 2> i_size,
-                            std::array<int64_t, 2> i_stride,
-                            std::array<int64_t, 2> o_start,
-                            std::array<int64_t, 3> o_size,
-                            int64_t                pad_t,
-                            int64_t                pad_l,
-                            int64_t                input_channels,
-                            void *                 pad);
+template <class Dst>
+void spe_direct_conv2d_pack(const typename Dst::raw_elem_t * data_im,
+                            Dst                              dst,
+                            std::array<int64_t, 2>           i_size,
+                            std::array<int64_t, 2>           i_stride,
+                            std::array<int64_t, 2>           o_start,
+                            std::array<int64_t, 3>           o_size,
+                            int64_t                          pad_t,
+                            int64_t                          pad_l,
+                            int64_t                          input_channels,
+                            const typename Dst::raw_elem_t * pad);
 
 // ConvTranspose IOHW [ic, oc/group, kh, kw] to
 // [group, kh*kw, ceil(oc/group/nb), ceil(ic/group/kb), nb, kb].
-// perm_inner transposes the final tile to [kb, nb]. Both channel counts are
+// Tile2D_T stores the final tile as [kb, nb]. Both channel counts are
 // global; each group and tap has independent zero-padded channel blocks.
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_transpose_mmt4d_pack_weight(const T * weight,
-                                            T *       packed,
-                                            int64_t   ic,
-                                            int64_t   oc,
-                                            int64_t   kh,
-                                            int64_t   kw,
-                                            int64_t   group);
+template <class Dst>
+void spe_conv2d_transpose_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                            Dst                              dst,
+                                            int64_t                          ic,
+                                            int64_t                          oc,
+                                            int64_t                          kh,
+                                            int64_t                          kw,
+                                            int64_t                          group);
 
 // Partial col contributions accumulated in out_type. Supported pairs: F16/F16,
 // F16/F32, F32/F32 and I32/I32. F16 rounds each add; I32 partial sums must fit.
@@ -737,10 +746,16 @@ void spe_im2col_2d_nc_common(void *                 data_im,
 // Signed INT8 MV uses per-channel FP32 scales and optional FP32 bias (explicit bias takes
 // precedence). Correction arrays, if present, start at this invocation's first row/column.
 // REQUANT writes INT8. DEQUANT writes FP16 or FP32 after real-domain clipping.
-// Explicit layout: false is row-major for nb=kb=1, otherwise [nc,kc,nb,kb].
-// true is packed [nc,kc,kb,nb]: FP32 16x8 / FP16 32x8.
-template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue);
+// Tile2D is row-major for nb=kb=1, otherwise [nc,kc,nb,kb].
+// Tile2D_T is packed [nc,kc,kb,nb]: FP32 16x8 / FP16 32x8.
+template <class W, class Out, size_t epilogue_type>
+void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
+               W                                                    weight_view,
+               const MvBias<W> *                                    bias,
+               Out *                                                out,
+               int64_t                                              k,
+               int64_t                                              m,
+               void *                                               epilogue);
 
 template <typename T, size_t rank>
 void spe_tile_cpy_nc(void *                    in,
@@ -1072,13 +1087,13 @@ void spe_layernorm_quantize_nc(void *  in,
 
 namespace mlir::speir::spekernel_ext::rvv {
 
-template <typename T, int MB, int KB>
-void spe_deform_im2col_pack_2d(const T *            image,
-                               const T *            offsets,
-                               const DeformPack2D & geometry,
-                               int64_t              first_pixel,
-                               int64_t              rows,
-                               T *                  packed_a);
+template <class Dst>
+void spe_deform_im2col_pack_2d(const typename Dst::raw_elem_t * image,
+                               const typename Dst::raw_elem_t * offsets,
+                               const DeformPack2D &             geometry,
+                               int64_t                          first_pixel,
+                               int64_t                          rows,
+                               Dst                              dst);
 
 template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
 void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
@@ -1109,17 +1124,17 @@ void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
                             float   out_scale,
                             int32_t out_zero_point);
 
-template <typename T, size_t mb, size_t kb>
-void spe_conv2d_direct_pack(void *                 data_im,
-                            void *                 data_col,
-                            std::array<int64_t, 2> i_size,
-                            std::array<int64_t, 2> i_stride,
-                            std::array<int64_t, 2> o_start,
-                            std::array<int64_t, 3> o_size,
-                            int64_t                pad_t,
-                            int64_t                pad_l,
-                            int64_t                input_channels,
-                            void *                 pad);
+template <class Dst>
+void spe_direct_conv2d_pack(const typename Dst::raw_elem_t * data_im,
+                            Dst                              dst,
+                            std::array<int64_t, 2>           i_size,
+                            std::array<int64_t, 2>           i_stride,
+                            std::array<int64_t, 2>           o_start,
+                            std::array<int64_t, 3>           o_size,
+                            int64_t                          pad_t,
+                            int64_t                          pad_l,
+                            int64_t                          input_channels,
+                            const typename Dst::raw_elem_t * pad);
 
 // Rank-independent compact valid-tap pooling. Counts are elements; every
 // active tap addresses `channels` contiguous elements. Padding is omitted.
@@ -1580,16 +1595,16 @@ void spe_pool2d_max_nc(const T * const * input_rows,
 
 // ConvTranspose IOHW [ic, oc/group, kh, kw] to
 // [group, kh*kw, ceil(oc/group/nb), ceil(ic/group/kb), nb, kb].
-// perm_inner transposes the final tile to [kb, nb]. Both channel counts are
+// Tile2D_T stores the final tile as [kb, nb]. Both channel counts are
 // global; each group and tap has independent zero-padded channel blocks.
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_transpose_mmt4d_pack_weight(const T * weight,
-                                            T *       packed,
-                                            int64_t   ic,
-                                            int64_t   oc,
-                                            int64_t   kh,
-                                            int64_t   kw,
-                                            int64_t   group);
+template <class Dst>
+void spe_conv2d_transpose_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                            Dst                              dst,
+                                            int64_t                          ic,
+                                            int64_t                          oc,
+                                            int64_t                          kh,
+                                            int64_t                          kw,
+                                            int64_t                          group);
 
 // Partial col contributions accumulated in out_type. Supported pairs: F16/F16,
 // F16/F32, F32/F32 and I32/I32. F16 rounds each add; I32 partial sums must fit.
@@ -1695,8 +1710,14 @@ void spe_im2col_2d_nc_common(void *                 data_im,
 
 // RVV supports row-major nb=kb=1 with perm_inner=false and packed inner-N
 // with perm_inner=true: FP32 16x8 / FP16 32x8. INT8 uses row-major weights only.
-template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue);
+template <class W, class Out, size_t epilogue_type>
+void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
+               W                                                    weight_view,
+               const MvBias<W> *                                    bias,
+               Out *                                                out,
+               int64_t                                              k,
+               int64_t                                              m,
+               void *                                               epilogue);
 
 template <typename T, size_t rank>
 void spe_tile_cpy_nc(void *                    in,
@@ -1925,33 +1946,45 @@ namespace mlir::speir::spekernel_ext {
 
 namespace ime1 {
 // INT8 weights use [nc, kc, 16, 8]. Vector, bias and output are unpadded.
-template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue);
+template <class W, class Out, size_t epilogue_type>
+void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
+               W                                                    weight_view,
+               const MvBias<W> *                                    bias,
+               Out *                                                out,
+               int64_t                                              k,
+               int64_t                                              m,
+               void *                                               epilogue);
 }  // namespace ime1
 
 namespace ime2 {
 
-template <typename T, size_t mb, size_t kb>
-void spe_conv2d_direct_pack(void *                 data_im,
-                            void *                 data_col,
-                            std::array<int64_t, 2> i_size,
-                            std::array<int64_t, 2> i_stride,
-                            std::array<int64_t, 2> o_start,
-                            std::array<int64_t, 3> o_size,
-                            int64_t                pad_t,
-                            int64_t                pad_l,
-                            int64_t                input_channels,
-                            void *                 pad);
+template <class Dst>
+void spe_direct_conv2d_pack(const typename Dst::raw_elem_t * data_im,
+                            Dst                              dst,
+                            std::array<int64_t, 2>           i_size,
+                            std::array<int64_t, 2>           i_stride,
+                            std::array<int64_t, 2>           o_start,
+                            std::array<int64_t, 3>           o_size,
+                            int64_t                          pad_t,
+                            int64_t                          pad_l,
+                            int64_t                          input_channels,
+                            const typename Dst::raw_elem_t * pad);
 
-// IME2 supports perm_inner=false. The nb/kb parameters select its weight layout:
+// IME2 uses the row-major inner tile of W to select the weight layout:
 //   nb=1, kb=1   row-major [m][k] weights (no packing); the kernel picks its
 //                own internal blocking.
 //   nb=32, kb=8 (FP16) or kb=16 (INT8) packed weights [nc][kc][nb][kb] with
 //                nc = ceil(m/nb) and kc = ceil(k/kb); the packer zero-pads
 //                the k tail of every row block and the m tail rows of the
 //                last row block. Only the leading m outputs are written.
-template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue);
+template <class W, class Out, size_t epilogue_type>
+void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
+               W                                                    weight_view,
+               const MvBias<W> *                                    bias,
+               Out *                                                out,
+               int64_t                                              k,
+               int64_t                                              m,
+               void *                                               epilogue);
 
 }  // namespace ime2
 }  // namespace mlir::speir::spekernel_ext

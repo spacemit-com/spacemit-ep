@@ -280,26 +280,24 @@ template <typename Src,
           spekernel::spe_pack_v2_function_def<Src, Dst> *       pack,
           spekernel::spe_pack_slide_v2_function_def<Src, Dst> * pack_slide,
           auto                                                  fill>
-void PackDirectConvRows(void *                 data_im,
-                        void *                 data_col,
-                        std::array<int64_t, 2> i_size,
-                        std::array<int64_t, 2> i_stride,
-                        std::array<int64_t, 2> o_start,
-                        std::array<int64_t, 3> o_size,
-                        int64_t                pad_t,
-                        int64_t                pad_l,
-                        int64_t                input_channels,
-                        void *                 pad) {
+void PackDirectConvRows(const void *                     data_im,
+                        void *                           data_col,
+                        std::array<int64_t, 2>           i_size,
+                        std::array<int64_t, 2>           i_stride,
+                        std::array<int64_t, 2>           o_start,
+                        std::array<int64_t, 3>           o_size,
+                        int64_t                          pad_t,
+                        int64_t                          pad_l,
+                        int64_t                          input_channels,
+                        const typename Dst::raw_elem_t * pad_value) {
     using T                 = typename Dst::raw_elem_t;
     const auto [kh, mc, kc] = o_size;
     if (kh <= 0 || mc <= 0 || kc <= 0) {
         return;
     }
 
-    T zero{ 0 };
-    if (pad == nullptr) {
-        pad = &zero;
-    }
+    T                 fill_value = pad_value ? *pad_value : T{};
+    T *               pad        = &fill_value;
     constexpr int64_t bytes = sizeof(T), mb = Dst::tile_r, tile_elems = Dst::tile_elems;
     const int64_t     row_elems = mc * kc * tile_elems;
     const int64_t     width     = mc * mb;
@@ -716,9 +714,10 @@ template <typename T> inline bool ValidateBatchNormSpatial(const BatchNormSpatia
     OP(NS, NB, KB, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT) \
     OP(NS, NB, KB, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)
 
-#define SPE_MV_INSTANTIATE_INT8(NS, NB, KB, OUT, EPI)                                              \
-    template void mlir::speir::spekernel_ext::NS::spe_mv<int8_t, int8_t, OUT, NB, KB, EPI, false>( \
-        void *, void *, void *, void *, int64_t, int64_t, void *);
+#define SPE_MV_INSTANTIATE_INT8(NS, NB, KB, OUT, EPI)                                     \
+    template decltype(mlir::speir::spekernel_ext::NS::spe_mv_v2<                          \
+                      mlir::speir::spekernel_ext::Panel<const int8_t, NB, KB>, OUT, EPI>) \
+        mlir::speir::spekernel_ext::NS::spe_mv_v2<mlir::speir::spekernel_ext::Panel<const int8_t, NB, KB>, OUT, EPI>;
 
 // Reductions. N is always the reduced axis. C indexes the result vector.
 // NC reads input[ni][ci], CN reads input[ci][ni]. Kernels accept (c, n).
@@ -841,9 +840,9 @@ template <typename O> inline O ConvertQuantizedReduction(int64_t centered_sum, f
         const IN *, OUT *, std::array<int64_t, 2>, std::array<int64_t, 2>, std::array<int64_t, 2>, \
         std::array<int64_t, 3>, int64_t, int64_t, std::array<int64_t, 2>, std::array<int64_t, 2>,  \
         std::array<int64_t, 2>, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-#define SPE_CONVTRANSPOSE_INSTANTIATE_PACK(T, NB, PI)                                                             \
-    template void spe_conv2d_transpose_mmt4d_pack_weight<T, NB, 8, PI>(const T *, T *, int64_t, int64_t, int64_t, \
-                                                                       int64_t, int64_t);
+#define SPE_CONVTRANSPOSE_INSTANTIATE_PACK(T, NB, PI)                              \
+    template decltype(spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, NB, 8, PI>>) \
+        spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, NB, 8, PI>>;
 #define SPE_CONVTRANSPOSE_INSTANTIATE_FINALIZE(T)                                                                  \
     template void spe_conv2d_transpose_finalize<T>(const float *, const float *, T *, std::array<int64_t, 2>,      \
                                                    std::array<int64_t, 2>, std::array<int64_t, 2>, int64_t, float, \

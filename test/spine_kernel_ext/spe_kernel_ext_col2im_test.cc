@@ -9,6 +9,8 @@
 
 #include "spe_kernel_ext.h"
 
+using mlir::speir::spekernel_ext::Panel;
+
 namespace ext = mlir::speir::spekernel_ext;
 
 namespace {
@@ -257,10 +259,10 @@ template <typename T, bool PI> void CheckWeightPack() {
         constexpr bool    UseRvv = decltype(rvv_tag)::value;
         constexpr int64_t G = 2, IC = 18, OC = 70, KH = 2, KW = 3, NB = 32, KB = 8;
         constexpr int64_t ICG = IC / G, OCG = OC / G, NC = (OCG + NB - 1) / NB, KC = (ICG + KB - 1) / KB;
-        auto              pack_fn = &ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<T, NB, KB, PI>;
+        auto              pack_fn = &ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, NB, KB, PI>>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            pack_fn = &ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<T, NB, KB, PI>;
+            pack_fn = &ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, NB, KB, PI>>;
         }
 #endif
         std::vector<T> weight(IC * OCG * KH * KW);
@@ -282,7 +284,7 @@ template <typename T, bool PI> void CheckWeightPack() {
                 }
             }
         }
-        pack_fn(weight.data(), actual.data(), IC, OC, KH, KW, G);
+        pack_fn(weight.data(), Panel<T, NB, KB, PI>(actual.data()), IC, OC, KH, KW, G);
         EXPECT_EQ(actual, expected) << "each group and tap has independently padded channel blocks";
         EXPECT_EQ(weight, before);
     });

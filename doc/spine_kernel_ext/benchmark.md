@@ -1,3 +1,5 @@
+> 下列跑分保留当时的接口拼写。当前 MV 使用 `spe_mv_v2<W, Out, Epilogue>`，向量和权重都用只读 PackedPtr。
+
 # Spine Kernel 扩展库 RVV 基准测试
 
 > **已移除弃用内核（2026-08-30）。** 内核库和编译器 ABI 已删除 v1 稠密整帧窗口内核 `spe_conv2d_dw_nc`、`spe_pool2d_avg_nc`、`spe_pool2d_max_nc` 及运行时形状变体 `spe_pool2d_{avg,max}_nc_common`。窗口算子现在只使用 v2 行表内核（`spe_conv2d_dw_nc`、`spe_pool2d_{avg,max}_nc`）。下文涉及已移除内核的章节仅保留作历史记录，其中的数据已不能代表编译器当前生成的调用。

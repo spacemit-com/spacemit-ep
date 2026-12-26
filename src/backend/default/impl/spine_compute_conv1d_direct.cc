@@ -13,7 +13,7 @@ namespace sk = mlir::speir::spekernel;
 using core::SpineDims;
 
 // Rank-one scheduling keeps M on output width. Both narrow (K1) and wide (K3)
-// paths call the unified 1xKW spe_direct_conv2d_quantize_channel interface and
+// paths call the unified 1xKW spe_direct_conv2d_quantize_v2 interface and
 // pack per-dilation residues with spe_pack_v2 / spe_pack_slide_v2.
 class SpineConv1dDirectDispatch final : public ComputeDispatch {
   public:
@@ -47,9 +47,8 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
             "Conv1D Direct requires an aligned-channel padding row or an INT8 DEQUANT scalar");
         SPINE_EXPECT(item.HasInput(6) && item.HasInput(7), "Conv1D Direct requires prepared scale and correction");
         const std::array<int, 3> block{ int(c.mb), int(c.nb), int(c.kb) };
-        kernel2d_ = sk::get_spe_direct_conv2d_quantize_channel_function(options.arch, typeid(int8_t), typeid(int8_t),
-                                                                        detail::PointwiseType(output.dtype), block, 1,
-                                                                        { 1, int(kw) }, { 1, 1 }, { 1, 1 }, flags);
+        kernel2d_ = detail::SelectDirectKernel(options.arch, inputs[0].dtype, output.dtype, block, { 1, int(kw) },
+                                               { 1, 1 }, flags);
         SPINE_EXPECT(kernel2d_, "Conv1D Direct kernel unavailable");
         const auto layout = detail::PackTileLayout(inputs[0].dtype, c.mb, c.kb);
         pack_             = sk::get_spe_pack_function_v2(options.arch, layout);

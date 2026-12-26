@@ -7,6 +7,8 @@
 #include <type_traits>
 #include <vector>
 
+using mlir::speir::spekernel_ext::Panel;
+
 namespace {
 namespace ext = mlir::speir::spekernel_ext;
 using Params  = mlir::speir::spekernel::spe_epilogue_params_t<float>;
@@ -35,16 +37,16 @@ template <typename T, size_t epilogue> void CheckPackedMV(bool rvv) {
                 Params params{};
                 params.parameters.MinMaxClip.f_min_value = -.25f;
                 params.parameters.MinMaxClip.f_max_value = .5f;
-                auto kernel                              = ext::scalar::spe_mv<T, T, T, nb, kb, epilogue, true>;
+                auto kernel = ext::scalar::spe_mv_v2<Panel<const T, nb, kb, true>, T, epilogue>;
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
                 if (rvv) {
-                    kernel = ext::rvv::spe_mv<T, T, T, nb, kb, epilogue, true>;
+                    kernel = ext::rvv::spe_mv_v2<Panel<const T, nb, kb, true>, T, epilogue>;
                 }
 #else
                 (void) rvv;
 #endif
-                kernel(input.data(), packed.data(), with_bias ? bias.data() : nullptr, output.data() + 1, k, m,
-                       &params);
+                kernel(Panel<const T, 1, 1>(input.data()), Panel<const T, nb, kb, true>(packed.data()),
+                       with_bias ? bias.data() : nullptr, output.data() + 1, k, m, &params);
                 for (int64_t n = 0; n < m; ++n) {
                     float expected = 0;
                     for (int64_t i = 0; i < k; ++i) {

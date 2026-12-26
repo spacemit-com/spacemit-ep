@@ -291,6 +291,7 @@ ir::Expr MakeSpePackedView(ir::Expr ptr, ir::Expr byte_offset, std::string view_
 
 std::string SpePackInViewType(int64_t elem_bytes);
 std::string SpePackOutViewType(int64_t elem_bytes, int64_t mb, int64_t kb, bool perm_inner, bool perm_outer);
+std::string SpePanelViewType(const std::string & dtype,int64_t rows,int64_t cols,bool transposed);
 std::string SpeMmt4dLhsViewType(const std::string & dtype, int64_t mb, int64_t kb);
 std::string SpeMmt4dRhsViewType(const std::string & dtype, int64_t nb, int64_t kb, bool perm_inner);
 std::string SpeMmt4dOutViewType(const std::string & dtype);
@@ -452,7 +453,7 @@ ir::stmt::BlockRef LowerConv2dExpandIm2colMmt4d(const OpTileInvocation & invocat
                                                 const TileLoweringContext & ctx);
 
 /// pd_op.conv2d_direct: stage the [kc,kh,kw,nb,kb] weight block, pack the feature
-/// (spe_conv2d_direct_pack), then spe_direct_conv2d.
+/// (spe_direct_conv2d_pack), then spe_direct_conv2d_v2.
 ir::stmt::BlockRef LowerConv2dDirect(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
 /// pd_op.conv2d_dw: copy the [KH,KW,nb] weight block into scratch and run
@@ -485,7 +486,7 @@ ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLowe
 /// shared NC/CN geometry and float workspace contract.
 ir::stmt::BlockRef LowerSoftmax(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
-/// pd_op.se_module: GAP (spe_reduce_nc<..., ReduceMean>) + two 1x1 FCs (spe_mv, weights
+/// pd_op.se_module: GAP (spe_reduce_nc<..., ReduceMean>) + two 1x1 FCs (spe_mv_v2, weights
 /// streamed from DDR) + independent activations (spe_unary_2d) + broadcast mul
 /// (spe_binary_2d). The scale vector is computed once per batch; only the final
 /// mul iterates the (tiled) spatial plane.
@@ -506,7 +507,7 @@ ir::stmt::BlockRef LowerRequantizeLinear(const OpTileInvocation & invocation, co
 /// pd_op.conv2d_mmt4d_pack_weight: spe_conv2d_mmt4d_pack_weight.
 ir::stmt::BlockRef LowerConv2dPackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
-/// pd_op.conv2d_direct_pack_weight: spe_conv2d_direct_pack_weight ([oc,ic,kh,kw] ->
+/// pd_op.conv2d_direct_pack_weight: spe_direct_conv2d_pack_weight ([oc,ic,kh,kw] ->
 /// [nc,kc,kh,kw,nb,kb] for direct conv).
 ir::stmt::BlockRef LowerConv2dDirectPackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 

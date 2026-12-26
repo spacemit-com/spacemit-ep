@@ -6,9 +6,9 @@
 
 - `spe_colsum<int8_t,int32_t>` 跨打包的 K 块归约连续通道条带。校正值可能超出 i32 时，使用带检查的标量路径。激活零点为零时，将有效输出列填零。
 - `spe_col_scale<float,float>` 对连续通道向量执行 f32 乘除。广播输入只计算一次组合缩放系数，再用向量存储填充输出。
-- `spe_conv2d_direct_pack<int8_t,MB,KB>` 在 VLENB32 上对 M8K8 和 M16K16 使用分类型的 RVV 打包和滑移。
+- `spe_direct_conv2d_pack<Panel<int8_t, MB, KB>>` 在 VLENB32 上对 M8K8 和 M16K16 使用分类型的 RVV 打包和滑移。
   图像 H/W 间距以元素计，通道连续。纯填充行和开头完整 M 块采用 RVV 填充，标量填充值与打包内核相同。
-  参见 [Direct 特征打包约定](../okf-helper/references/nn.md#spe_conv2d_direct_pack)。
+  参见 [Direct 特征打包约定](../okf-helper/references/nn.md#spe_direct_conv2d_pack)。
 
 - `spe_colsum_colscale_hp<int8_t,_spe_fp16_>` 对打包列做归约，分别执行 F32 运算，再将偏置和缩放系数窄化为 FP16。
   输出向量排除各组通道填充。校正值可能超出 I32 时使用带检查的标量路径。
@@ -147,10 +147,10 @@ RVV 将 DQ 与 FP32 矩累加融合，将仿射变换与 Q 融合，共遍历通
   `spe_col2im_2d_nc_common<in_type,out_type>` 覆盖运行时几何参数和膨胀率。
   两者均只支持 F16/F16、F16/F32、F32/F32 和 I32/I32，源与累加器的间距独立且以元素计。
   F16/F16 按顺序对每次累加舍入，F16/F32 保留 FP32 累加，I32/I32 全程不经浮点转换，且每个部分和都必须在有符号 I32 范围内。
-- `spe_conv2d_transpose_mmt4d_pack_weight<T,32,8,perm_inner>` 直接读取分组 IOHW，分别填充每个卷积核位置和通道块，支持两种内部顺序。
+- `spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, 32, 8, perm_inner>>` 直接读取分组 IOHW，分别填充每个卷积核位置和通道块，支持两种内部顺序。
 - `spe_conv2d_transpose_finalize<T>` 支持可选的 FP32 偏置、裁剪和一次输出类型转换，也处理仅含偏置的像素及带行距的输出。
 
-- `spe_conv2d_transpose_mmt4d_pack_weight<int8_t,32,16,false>` 将分组 IOHW 打包，各尾部独立对称补零。RVV 使用跨步字节加载。
+- `spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16, false>>` 将分组 IOHW 打包，各尾部独立对称补零。RVV 使用跨步字节加载。
 - 非模板函数 `spe_conv2d_transpose_finalize_quantize` 有九个参数，依次为 I32 累加器、可选的 F32 归一化偏置、F32 缩放系数、I8 输出、输出大小、累加器和输出的元素间距、有效通道数及 I8 输出零点。
   F32 乘加分开执行，先按 RNE 舍入，再加整数零点，最后安全饱和到 I8。输出空洞只做一次最终处理。
   RVV 使用 I32 向量加法、F32 向量乘加和动态 VL 下的显式 RNE 转换。
@@ -174,9 +174,9 @@ RVV 将 DQ 与 FP32 矩累加融合，将仿射变换与 Q 融合，共遍历通
 
 ### 打包的 MV
 
-`spe_mv<T,T,T,nb,8,epilogue,true>` 使用 `[nc,kc,kb,nb]` 权重。FP32 取 NB=16，FP16 取 NB=32。
+`spe_mv_v2<Panel<const T, nb, 8, true>, T, epilogue>` 使用 `[nc,kc,kb,nb]` 权重。FP32 取 NB=16，FP16 取 NB=32。
 沿 N 向量化，广播每个有效 K 上的输入，以 FP32 累加 FP16 乘积。输入、偏置和输出均无需填充。权重在共享初始化阶段打包，内核不重排也不持有权重。
-行主序使用 `spe_mv<T,T,T,1,1,epilogue,false>`。
+行主序使用 `spe_mv_v2<Panel<const T, 1, 1, false>, T, epilogue>`。
 所有架构均使用这个五参数模板，内层为 K 的权重仍由 IME2 或标量实现处理，并使用 `perm_inner=false`。
 完整约定见 `doc/okf-helper/references/nn.md`。
 
@@ -220,7 +220,7 @@ NHWC 的 Instance 在三次空间遍历中对独立通道向量化，NCHW 则对
 
 ### INT8 MV
 
-`spe_mv<int8_t,int8_t,Out,1,1,Epilogue,false>` 直接读取行主序 `[M,K]` 权重。
+`spe_mv_v2<Panel<const int8_t, 1, 1, false>, Out, Epilogue>` 直接读取行主序 `[M,K]` 权重。
 当 0 < K ≤ VLENB 时，在各输出行间复用一个输入寄存器。长行使用 LMUL=2 加载有符号字节。
 两条路径都将 INT16 乘积拓宽归约到 INT32。
 每段最多处理 65536 个 K 元素，以 INT64 汇总各段结果。每行归约后立即做后处理并写回。
