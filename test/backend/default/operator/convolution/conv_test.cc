@@ -195,24 +195,33 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
     using namespace core::dtype;
     const auto backend = spert::backend_info(spert::default_backend());
     const bool k3      = SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA100 && backend.vlen == 128;
-    const bool direct  = k3 && !std::getenv("SPINE_DISABLE_DIRECT_CONV");
+    const bool k1      = (SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA60 ||
+                     SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchX100) &&
+                    backend.vlen == 32;
 
     struct Case {
         int64_t    ic, oc, kw, dilation, pad, w1, w2;
         DLDataType out_dtype;
+        int        groups = 1;
     };
 
     // Covers VITS Piper (kw=5 d=2/6, kw=7 d=12), multi-panel lookahead (kw=19 d=1),
     // even/small kw (kw=2 d=3), and REQUANT (i8) + DEQUANT (f32 / f16) outputs.
     const std::vector<Case> cases = {
-        { 19, 35, 2,  3,  2,  21, 39, kFloat32 },
-        { 19, 35, 5,  2,  4,  23, 45, kFloat16 },
-        { 33, 35, 5,  6,  12, 37, 65, kInt8    },
-        { 17, 33, 7,  12, 36, 41, 77, kFloat32 },
-        { 17, 33, 7,  12, 36, 41, 77, kFloat16 },
-        { 17, 33, 19, 1,  9,  25, 53, kInt8    },
+        { 19, 35, 2, 3, 2, 21, 39, kFloat32 },
+        { 19, 35, 5, 2, 4, 23, 45, kFloat16 },
+        { 33, 35, 5, 6, 12, 37, 65, kInt8 },
+        { 17, 33, 7, 12, 36, 41, 77, kFloat32 },
+        { 17, 33, 7, 12, 36, 41, 77, kFloat16 },
+        { 17, 33, 19, 1, 9, 25, 53, kInt8 },
+        { 17, 17, 11, 1, 5, 54, 236, kFloat32, 17 },
+        { 17, 34, 11, 1, 5, 54, 236, kFloat16, 17 },
     };
     for (const auto & tc : cases) {
+        const auto icg = tc.ic / tc.groups;
+        const auto ocg = tc.oc / tc.groups;
+        const bool direct =
+            (k3 || (k1 && tc.dilation == 1 && tc.kw == 11)) && !std::getenv("SPINE_DISABLE_DIRECT_CONV");
         const bool requant = tc.out_dtype == kInt8;
         const bool half    = tc.out_dtype == kFloat16;
         SCOPED_TRACE(::testing::Message()
@@ -223,9 +232,9 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
         const int    x_zp = 3, y_zp = -7;
         const float  x_scale = 0.25f, w_scale = 0.125f, y_scale = 0.5f;
 
-        std::vector<double> w_vals(size_t(tc.oc * tc.ic * tc.kw));
+        std::vector<double> w_vals(size_t(tc.oc * icg * tc.kw));
         for (size_t i = 0; i < w_vals.size(); ++i) {
-            w_vals[i] = double((int(i * 7 + 3) % 7) - 3);
+            w_vals[i] = double((int(i * 5 + 3) % 7) - 3);
         }
         std::vector<double> b_vals(size_t(tc.oc));
         for (int64_t o = 0; o < tc.oc; ++o) {
@@ -234,7 +243,7 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
 
         const Dims dyn_x{ 1, core::kSpineDynamicDim, tc.ic };
         const Dims dyn_y{ 1, core::kSpineDynamicDim, tc.oc };
-        const Dims w_shape{ tc.oc, tc.ic, tc.kw };
+        const Dims w_shape{ tc.oc, icg, tc.kw };
         builder.AddInput("x", dyn_x, kInt8);
         AddInitializer(builder, initializers, "w", kInt8, w_shape, w_vals);
         AddInitializer(builder, initializers, "b", kFloat32, { tc.oc }, b_vals);
@@ -253,6 +262,7 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
             builder.AddOutput("y", dyn_y, kInt8);
             auto & conv     = builder.AddNode("conv", "Conv", { "xf", "wf", "b" }, { "yf" });
             conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("group", tc.groups);
             conv.AddAttribute("dilations", Dims{ tc.dilation });
             conv.AddAttribute("pads", Dims{ tc.pad, tc.pad });
             builder.AddNode("yq", "QuantizeLinear", { "yf", "ys", "yz" }, { "y" });
@@ -261,6 +271,7 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
             builder.AddOutput("y", dyn_y, kFloat16);
             auto & conv     = builder.AddNode("conv", "Conv", { "xf", "wf", "b" }, { "yf" });
             conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("group", tc.groups);
             conv.AddAttribute("dilations", Dims{ tc.dilation });
             conv.AddAttribute("pads", Dims{ tc.pad, tc.pad });
             builder.AddNode("cast", "Cast", { "yf" }, { "y" })
@@ -269,6 +280,7 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
             builder.AddOutput("y", dyn_y, kFloat32);
             auto & conv     = builder.AddNode("conv", "Conv", { "xf", "wf", "b" }, { "y" });
             conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("group", tc.groups);
             conv.AddAttribute("dilations", Dims{ tc.dilation });
             conv.AddAttribute("pads", Dims{ tc.pad, tc.pad });
         }
@@ -285,10 +297,11 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
                     int32_t acc = 0;
                     for (int64_t t = 0; t < tc.kw; ++t) {
                         const int64_t ix = ox + t * tc.dilation - tc.pad;
-                        for (int64_t ic = 0; ic < tc.ic; ++ic) {
+                        for (int64_t ic = 0; ic < icg; ++ic) {
+                            const auto    channel = (oc / ocg) * icg + ic;
                             const int32_t xv =
-                                (ix >= 0 && ix < width) ? int32_t(x_vals[size_t(ix * tc.ic + ic)]) : x_zp;
-                            const int32_t wv = int32_t(w_vals[size_t((oc * tc.ic + ic) * tc.kw + t)]);
+                                (ix >= 0 && ix < width) ? int32_t(x_vals[size_t(ix * tc.ic + channel)]) : x_zp;
+                            const int32_t wv = int32_t(w_vals[size_t((oc * icg + ic) * tc.kw + t)]);
                             acc += (xv - x_zp) * wv;
                         }
                     }

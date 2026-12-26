@@ -388,9 +388,6 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
     // Policy may be narrower than the exports. The artifact module owns
     // the actual kernel, stride and block inventory.
     if (rank == 1) {
-        // Depthwise / single-channel-per-group Conv1D belongs on DW/GDW or
-        // ordinary paths rather than matrix-tiled Direct1D.
-        if (group > 1 && group_input_channels == 1) return std::nullopt;
         const bool narrow = k1 && (dequant || requant) && dilations[0] == 1;
         const bool wide =
             k3 && (dequant || requant) && kernel_size[0] >= 2 && dilations[0] >= 1 && dilations[0] <= 16;
