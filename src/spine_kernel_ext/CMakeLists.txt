@@ -103,22 +103,17 @@ if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
   target_compile_definitions(${TARGET_NAME}
                              PRIVATE SPINE_KERNEL_ARTIFACTS_HAS_RVV=1)
 endif()
-if(SPINE_KERNEL_EXT_IME2_SRCS
-   OR (SPINE_KERNEL_ENABLE_IME1 AND SPINE_COMPILER_SUPPORT_RISCV_SPACEMIT_IME1))
-  target_sources(${TARGET_NAME} PRIVATE src/spe_mv_ime.cc)
-endif()
 if(SPINE_KERNEL_ENABLE_IME1 AND SPINE_COMPILER_SUPPORT_RISCV_SPACEMIT_IME1)
+  target_sources(${TARGET_NAME} PRIVATE src/ime1/spe_mv.cc)
   target_compile_definitions(${TARGET_NAME}
                              PRIVATE SPINE_KERNEL_ARTIFACTS_HAS_IME1=1)
 endif()
-if(SPINE_KERNEL_EXT_IME2_SRCS)
-  # Direct IME2 calls are available even when RVV artifact dispatch is off.
-  set_source_files_properties(
-    src/spe_mv_ime.cc PROPERTIES COMPILE_DEFINITIONS SPINE_KERNEL_EXT_MV_IME2=1)
-  if(SPINE_KERNEL_ENABLE_RVV)
-    target_compile_definitions(${TARGET_NAME}
-                               PRIVATE SPINE_KERNEL_ARTIFACTS_HAS_IME2=1)
-  endif()
+if(SPINE_KERNEL_ENABLE_RVV
+   AND SPINE_KERNEL_ENABLE_IME2
+   AND SPINE_COMPILER_SUPPORT_RISCV_SPACEMIT_VMADOT_S8
+   AND SPINE_COMPILER_SUPPORT_RISCV_SPACEMIT_VMADOT_S4)
+  target_compile_definitions(${TARGET_NAME}
+                             PRIVATE SPINE_KERNEL_ARTIFACTS_HAS_IME2=1)
 endif()
 
 if(PROJECT_NAME STREQUAL "onnxruntime_ep_spacemit")

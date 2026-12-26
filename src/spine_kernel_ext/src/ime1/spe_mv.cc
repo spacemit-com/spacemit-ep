@@ -1,17 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-#include "spe_kernel_ext_common_inner.h"
 #include <riscv_vector.h>
 
-namespace mlir::speir::spekernel_ext {
-namespace {
+#include "spe_kernel_ext_common_inner.h"
 
-// Each of the four dot accumulators contains one live row. IME1 produces
-// 4 lanes per row and IME2 produces 8. Join the rows before widening so
-// corrections, channel parameters and output all use the same logical VL.
-template <int NB, int KB> inline vint32m2_t DotPanel(const int8_t * x, const int8_t * w, int64_t k) {
-    constexpr int lanes = NB / 4;
+namespace mlir::speir::spekernel_ext::ime1 {
+namespace {
+constexpr int kInt8NB = 16;
+constexpr int kInt8KB = 8;
+
+// Join the 4 live lanes from each of the four accumulators before widening.
+// Only the last K tile needs zero padding in the input register.
+inline vint32m2_t DotInt8Panel(const int8_t * x, const int8_t * w, int64_t k) {
+    constexpr int lanes = kInt8NB / 4;
     vint32m2_t    dot;
     __asm__ volatile(
         "vsetvli t0, zero, e32, m2, ta, ma\n\t"
@@ -30,14 +32,6 @@ template <int NB, int KB> inline vint32m2_t DotPanel(const int8_t * x, const int
         "vle8.v v0, (%[x])\n\t"
         "add %[x], %[x], t1\n\t"
         "vsetvli t0, zero, e8, m1, tu, mu\n\t"
-        ".if %[kb] == 16\n\t"
-        "vl4re8.v v4, (%[w])\n\t"
-        "addi %[w], %[w], %[panel]\n\t"
-        "smt.vmadot v8,  v0, v4, i8\n\t"
-        "smt.vmadot v10, v0, v5, i8\n\t"
-        "smt.vmadot v12, v0, v6, i8\n\t"
-        "smt.vmadot v14, v0, v7, i8\n\t"
-        ".else\n\t"
         "vle8.v v4, (%[w])\n\t"
         "addi %[w], %[w], %[chunk]\n\t"
         "smt.vmadot v8, v0, v4\n\t"
@@ -50,7 +44,6 @@ template <int NB, int KB> inline vint32m2_t DotPanel(const int8_t * x, const int
         "vle8.v v7, (%[w])\n\t"
         "addi %[w], %[w], %[chunk]\n\t"
         "smt.vmadot v14, v0, v7\n\t"
-        ".endif\n\t"
         "sub %[k], %[k], t1\n\t"
         "bnez %[k], 1b\n\t"
         "vsetvli t0, zero, e32, m2, ta, ma\n\t"
@@ -59,30 +52,33 @@ template <int NB, int KB> inline vint32m2_t DotPanel(const int8_t * x, const int
         "vslideup.vi %[dot], v12, %[q2]\n\t"
         "vslideup.vi %[dot], v14, %[q3]\n\t"
         : [dot] "=&vr"(dot), [x] "+&r"(x), [w] "+&r"(w), [k] "+&r"(k)
-        : [kb] "i"(KB), [panel] "i"(NB * KB), [chunk] "i"(lanes * KB), [q1] "i"(lanes), [q2] "i"(2 * lanes),
-          [q3] "i"(3 * lanes)
+        : [kb] "i"(kInt8KB), [chunk] "i"(lanes * kInt8KB), [q1] "i"(lanes), [q2] "i"(2 * lanes), [q3] "i"(3 * lanes)
         : "memory", "t0", "t1", "v0", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15");
     return dot;
 }
 
-template <typename Out, int NB, int KB, size_t Epilogue>
-void QuantizedImeMv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
+}  // namespace
+
+template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
+void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
+    static_assert(std::is_same_v<Lhs, int8_t> && std::is_same_v<Rhs, int8_t>);
+    static_assert(nb == kInt8NB && kb == kInt8KB && !perm_inner);
     if (m <= 0) {
         return;
     }
-    static_assert(detail::kMvDotChunk % KB == 0);
+    static_assert(detail::kMvDotChunk % kInt8KB == 0);
     const auto &  p   = detail::MvQuantParams(epilogue).parameters;
     const auto *  x   = static_cast<const int8_t *>(vec);
     const auto *  w   = static_cast<const int8_t *>(weight);
     const auto *  b   = bias ? static_cast<const float *>(bias) : p.AddBias.bias;
     const int64_t row = p.MMT4D.rows_sum ? p.MMT4D.rows_sum[0] : 0;
-    const auto    kc  = (k + KB - 1) / KB;
-    for (int64_t j = 0; j < m; j += NB) {
-        const auto vl  = static_cast<size_t>(std::min<int64_t>(NB, m - j));
+    const auto    kc  = (k + kInt8KB - 1) / kInt8KB;
+    for (int64_t j = 0; j < m; j += kInt8NB) {
+        const auto vl  = static_cast<size_t>(std::min<int64_t>(kInt8NB, m - j));
         auto       sum = __riscv_vmv_v_x_i64m4(row, vl);
         for (int64_t i = 0; i < k;) {
             const auto length = std::min(k - i, detail::kMvDotChunk);
-            const auto dot    = DotPanel<NB, KB>(x + i, w + j * kc * KB + i * NB, length);
+            const auto dot    = DotInt8Panel(x + i, w + j * kc * kInt8KB + i * kInt8NB, length);
             sum               = __riscv_vwadd_wv_i64m4(sum, dot, vl);
             i += length;
         }
@@ -96,7 +92,7 @@ void QuantizedImeMv(void * vec, void * weight, void * bias, void * out, int64_t 
             value = __riscv_vfadd_vv_f32m2(value, __riscv_vle32_v_f32m2(b + j, vl), vl);
         }
         auto * dst = static_cast<Out *>(out) + j;
-        if constexpr (Epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) {
+        if constexpr (epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) {
             static_assert(std::is_same_v<Out, int8_t>);
             const auto  zp = p.ReQuantAndDeQuant.zero_point;
             const float lo = static_cast<float>(std::clamp(p.MinMaxClip.min_value, -128, 127)) - zp;
@@ -107,7 +103,7 @@ void QuantizedImeMv(void * vec, void * weight, void * bias, void * out, int64_t 
             auto q         = __riscv_vadd_vx_i32m2(__riscv_vfcvt_x_f_v_i32m2(value, vl), zp, vl);
             __riscv_vse8_v_i8mf2(dst, __riscv_vncvt_x_x_w_i8mf2(__riscv_vncvt_x_x_w_i16m1(q, vl), vl), vl);
         } else {
-            static_assert(Epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+            static_assert(epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
             const float lo = p.MinMaxClip.f_min_value, hi = p.MinMaxClip.f_max_value;
             // Ordered comparisons preserve NaN exactly as the scalar clamp does.
             value = __riscv_vfmerge_vfm_f32m2(value, lo, __riscv_vmflt_vf_f32m2_b16(value, lo, vl), vl);
@@ -120,26 +116,7 @@ void QuantizedImeMv(void * vec, void * weight, void * bias, void * out, int64_t 
         }
     }
 }
-}  // namespace
 
-#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME1)
-namespace ime1 {
-template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
-    static_assert(std::is_same_v<Lhs, int8_t> && std::is_same_v<Rhs, int8_t> && nb == 16 && kb == 8 && !perm_inner);
-    QuantizedImeMv<Out, nb, kb, epilogue_type>(vec, weight, bias, out, k, m, epilogue);
-}
-}  // namespace ime1
+}  // namespace mlir::speir::spekernel_ext::ime1
+
 SPE_MV_INT8_INSTANCES(SPE_MV_INSTANTIATE_INT8, ime1, 16, 8)
-#endif
-#if defined(SPINE_KERNEL_EXT_MV_IME2)
-namespace ime2 {
-template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
-    static_assert(std::is_same_v<Lhs, int8_t> && std::is_same_v<Rhs, int8_t> && nb == 32 && kb == 16 && !perm_inner);
-    QuantizedImeMv<Out, nb, kb, epilogue_type>(vec, weight, bias, out, k, m, epilogue);
-}
-}  // namespace ime2
-SPE_MV_INT8_INSTANCES(SPE_MV_INSTANTIATE_INT8, ime2, 32, 16)
-#endif
-}  // namespace mlir::speir::spekernel_ext
