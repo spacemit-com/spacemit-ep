@@ -22,6 +22,7 @@ namespace cinn {
 namespace backends {
 namespace {
 
+using mlir::speir::spekernel_ext::Panel;
 namespace scalar_kernels = mlir::speir::spekernel::scalar;
 using mlir::speir::spekernel::spe_binary_op;
 using mlir::speir::spekernel::spe_kernel_block_m16n32k8;
@@ -183,17 +184,17 @@ template <auto Fn> void RetainKernel() {
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc<IN, OUT, 1, 4, 1, 1>>(); \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc<IN, OUT, 1, 8, 1, 8>>(); \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc_common<IN, OUT>>();
-#define RETAIN_CONVTRANSPOSE(ns, T)                                                                           \
-    RETAIN_COL2IM(ns, T, float)                                                                               \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<T, 32, 8, false>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<T, 32, 8, true>>();  \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<T, 16, 8, true>>();  \
+#define RETAIN_CONVTRANSPOSE(ns, T)                                                                                 \
+    RETAIN_COL2IM(ns, T, float)                                                                                     \
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, 32, 8>>>();       \
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, 32, 8, true>>>(); \
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, 16, 8, true>>>(); \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_finalize<T>>();
 #define RETAIN_CONVTRANSPOSE_I32(ns)                                                                                \
     RETAIN_COL2IM(ns, int32_t, int32_t)                                                                             \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_finalize_quantize>();                        \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 32, 16, false>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 16, 8, false>>();
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>>(); \
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 16, 8>>>();
 
 #define RETAIN_REDUCTION_OP(NS, T, OP)                                        \
     RetainKernel<&mlir::speir::spekernel_ext::NS::spe_reduce_nc<T, T, OP>>(); \
@@ -208,7 +209,7 @@ template <auto Fn> void RetainKernel() {
     RetainKernel<&mlir::speir::spekernel_ext::NS::spe_reduce_quantize_cn<int8_t, O, OP>>();
 
 #define RETAIN_INT8_MV(NS, NB, KB, OUT, EPI) \
-    RetainKernel<&mlir::speir::spekernel_ext::NS::spe_mv<int8_t, int8_t, OUT, NB, KB, EPI, false>>();
+    RetainKernel<&mlir::speir::spekernel_ext::NS::spe_mv_v2<Panel<const int8_t, NB, KB>, OUT, EPI>>();
 
 void RetainScalarKernels() {
     SPE_MV_INT8_INSTANCES(RETAIN_INT8_MV, scalar, 1, 1)
@@ -243,7 +244,7 @@ void RetainScalarKernels() {
     RETAIN_IM2COL_PACK_2D(scalar, 1, 32, 16, 3, 4, 2, 2, 1, 1);
     RETAIN_IM2COL_PACK_2D(scalar, 1, 32, 16, 6, 8, 2, 2, 1, 1);
     RETAIN_IM2COL_PACK_2D(scalar, 1, 32, 16, 7, 8, 2, 2, 1, 1);
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 16, 8, false>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_expand_mmt4d_pack_weight<Panel<int8_t, 16, 8>>>();
     RETAIN_CONVTRANSPOSE_I32(scalar)
     RETAIN_CONVTRANSPOSE(scalar, float)
     RETAIN_CONVTRANSPOSE(scalar, _spe_fp16_)
@@ -654,8 +655,8 @@ void RetainRvvExtensionKernels() {
     SPE_GDW_FP16_INSTANCES(RETAIN_GDW_RVV)
     SPE_GDW_INT8_INSTANCES(RETAIN_GDW_RVV)
 #undef RETAIN_GDW_RVV
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 8, 8>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 16, 16>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_direct_conv2d_pack<Panel<int8_t, 8, 8>>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_col_scale<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum<int8_t, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
@@ -766,20 +767,21 @@ void RetainRvvExtensionKernels() {
                                                                               EPILOGUE_TYPE_NONE>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 2, 2,
                                                                               EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_NONE, false>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv<float, float, float, 16, 8, EPILOGUE_TYPE_NONE, true>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 1, 1>, float, EPILOGUE_TYPE_NONE>>();
     RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_mv<float, float, float, 16, 8, EPILOGUE_TYPE_MINMAXCLIP, true>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE,
-                                                          true>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8,
-                                                          EPILOGUE_TYPE_MINMAXCLIP, true>>();
+        &mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 16, 8, true>, float, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 16, 8, true>, float,
+                                                             EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const _spe_fp16_, 32, 8, true>, _spe_fp16_,
+                                                             EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const _spe_fp16_, 32, 8, true>, _spe_fp16_,
+                                                             EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE,
-                                                          false>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1,
-                                                          EPILOGUE_TYPE_MINMAXCLIP, false>>();
+        &mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 1, 1>, float, EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_,
+                                                             EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<float, 2>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<_spe_fp16_, 2>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 1, 1, 2, 2>>();
@@ -1072,16 +1074,16 @@ void RetainIme2Kernels() {
     RETAIN_PACK(ime2, 2, 8, 16, true, true);
     RETAIN_PACK(ime2, 2, 8, 32, true, true);
     RETAIN_PACK(ime2, 2, 32, 8, false, false);
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<int8_t, 16, 16>>();
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<_spe_fp16_, 16, 8>>();
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE,
-                                                           false>>();
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1,
-                                                           EPILOGUE_TYPE_MINMAXCLIP, false>>();
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8,
-                                                           EPILOGUE_TYPE_NONE, false>>();
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8,
-                                                           EPILOGUE_TYPE_MINMAXCLIP, false>>();
+    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>>();
+    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_,
+                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<
+        &mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const _spe_fp16_, 32, 8>, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
+    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const _spe_fp16_, 32, 8>, _spe_fp16_,
+                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
 
     RETAIN_MMT4D_QUANTIZE(ime2, int8_t, int8_t, int32_t, 16, 32, 16, EPILOGUE_TYPE_NONE);
     RETAIN_MMT4D_QUANTIZE(ime2, int8_t, int8_t, _spe_fp16_, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
@@ -1411,7 +1413,7 @@ SpeKernelNs SelectSpeConv2dDirectPackNs(SpeKernelTarget arch, int dtype, int mb,
 }
 
 SpeKernelNs SelectSpeDirectConv2dNs(SpeKernelTarget arch, int dtype) {
-    // spe_direct_conv2d lives in thirdparty/spine-kernel: ime2 provides the
+    // spe_direct_conv2d_v2 lives in thirdparty/spine-kernel: ime2 provides the
     // fp16 16x32c8s3 3x3-s1/s2 specializations on vlen1024 (vector_info 128);
     // everything else falls back to spekernel::scalar. Same dispatch rule as
     // SelectSpeMmt4dNs.
@@ -4509,36 +4511,31 @@ bool SupportsSpeDirectConv2d(SpeKernelTarget target,
                              int             sw,
                              uint64_t        epilogue) {
     if (dtype == DType(SpeKernelDType::kFloat16) && out_dtype == dtype) {
-        const auto & type = typeid(_spe_fp16_);
-        return scalar_kernels::get_spe_direct_conv2d_function(0, type, type, type, { mb, nb, kb }, 1, { kh, kw },
-                                                              { sh, sw }, { 1, 1 }, epilogue) != nullptr;
+        return scalar_kernels::get_spe_direct_conv2d_function_v2(
+                   0, Mmt4dOperandsTypeIndex(dtype, out_dtype, mb, nb, kb, false), 1, { kh, kw }, { sh, sw }, { 1, 1 },
+                   epilogue) != nullptr;
     }
     const bool requant =
         out_dtype == DType(SpeKernelDType::kInt8) && epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
     const bool dequant =
         (out_dtype == DType(SpeKernelDType::kFloat32) || out_dtype == DType(SpeKernelDType::kFloat16)) &&
         epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
-    const bool k1 = mb == 8 && nb == 16 && kb == 8 && (requant || dequant) &&
-                    ((kh == 3 && kw == 3 && sh == sw && (sw == 1 || sw == 2)) ||
-                     (kh == 1 && (kw == 3 || kw == 5 || kw == 7 || kw == 11) && sh == 1 && sw == 1));
-    const bool k3_1d =
-        mb == 16 && nb == 32 && kb == 16 && (requant || dequant) && kh == 1 && kw >= 2 && sh == 1 && sw == 1;
-    const bool k3_2d = mb == 16 && nb == 32 && kb == 16 && (requant || dequant) && kh == kw && sh == sw &&
-                       ((kw == 3 && (sw == 1 || sw == 2)) || (kw == 5 && sw == 1) || (kw == 7 && sw == 2));
-    const bool k3 = k3_1d || k3_2d;
-    if (dtype != DType(SpeKernelDType::kInt8) || (!k1 && !k3)) {
+    const bool width = kw == 3 || kw == 5 || kw == 7 || kw == 11;
+    const bool fixed =
+        (kh == 1 && width && sh == 1 && sw == 1) ||
+        (kh == kw && sh == sw && ((kw == 3 && (sw == 1 || sw == 2)) || (kw == 5 && sw == 1) || (kw == 7 && sw == 2)));
+    const bool k1 = mb == 8 && nb == 16 && kb == 8;
+    const bool k3 = mb == 16 && nb == 32 && kb == 16;
+    if (dtype != DType(SpeKernelDType::kInt8) || (!k1 && !k3) || !fixed || !(requant || dequant)) {
         return false;
     }
     if ((k1 && SupportsKernelArch(target, SpeKernelArch::kIme1, 32)) ||
         (k3 && SupportsKernelArch(target, SpeKernelArch::kIme2, 128))) {
         return true;
     }
-    const auto & out_type = out_dtype == DType(SpeKernelDType::kInt8)    ? typeid(int8_t) :
-                            out_dtype == DType(SpeKernelDType::kFloat16) ? typeid(_spe_fp16_) :
-                                                                           typeid(float);
-    return scalar_kernels::get_spe_direct_conv2d_quantize_channel_function(0, typeid(int8_t), typeid(int8_t), out_type,
-                                                                           { mb, nb, kb }, 1, { kh, kw }, { sh, sw },
-                                                                           { 1, 1 }, epilogue) != nullptr;
+    return scalar_kernels::get_spe_direct_conv2d_quantize_function_v2(
+               0, Mmt4dOperandsTypeIndex(dtype, out_dtype, mb, nb, kb, false), 1, { kh, kw }, { sh, sw }, { 1, 1 },
+               epilogue) != nullptr;
 }
 
 SpeKernelNs SelectSpeDirectConv2dQuantizeNs(SpeKernelTarget arch,

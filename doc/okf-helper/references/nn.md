@@ -366,9 +366,9 @@ T 是特征、偏移和打包值的存储类型。MB 是每次调用覆盖的最
 #### 接口（API）
 
 ```cpp
-template <typename T, int MB, int KB>
-void spe_deform_im2col_pack_2d(const T * image, const T * offsets, const DeformPack2D & geometry,
-                              int64_t first_pixel, int64_t rows, T * packed_a);
+template<class Dst>
+void spe_deform_im2col_pack_2d(const typename Dst::raw_elem_t * image, const typename Dst::raw_elem_t * offsets, const DeformPack2D & geometry,
+                              int64_t first_pixel, int64_t rows, Dst packed_a);
 ```
 
 `restricted`。单张图的两个输入均按 HWC 寻址，通道连续，首地址满足 T 的对齐。
@@ -391,7 +391,7 @@ void spe_deform_im2col_pack_2d(const T * image, const T * offsets, const DeformP
 using namespace mlir::speir::spekernel_ext;
 float x[16]{}, delta[4]{}, a[64]{};
 const DeformPack2D g{1, 2, 8, 2, 1, 1, 1, 1, 1, 1, 0, 0, 64, 32, 16, 8};
-scalar::spe_deform_im2col_pack_2d<float, 8, 8>(x, delta, g, 0, 2, a);
+scalar::spe_deform_im2col_pack_2d<Panel<float, 8, 8>>(x, delta, g, 0, 2, Panel<float,8,8>(a));
 ```
 
 #### 性能说明与已知陷阱
@@ -1011,16 +1011,18 @@ ref::spe_reduce_cn<float, float, spe_reduce_op::ReduceSum>(x, 0, {12, 4}, rows, 
 
 `spe_kernel_ext.h` 直接提供函数模板声明。`spe_kernel_ext_common_inner.h` 保存实现间共享的类型清单、布局规则与实例化。`src/{scalar,rvv}/spe_reduce.cc` 与 `spe_reduce_quantize.cc` 实现计算。`spe_kernel_artifacts.cc` 在选择 ISA 前检查 dtype 与 `op` 组合。测试见 `spe_kernel_ext_reduce_test.cc`、`spe_reduce_quantize_test.cc` 和 `spine_kernel_artifacts_test.cc`。
 
-### `spe_mv`
+### `spe_mv_v2`
 
 作用域为 `spekernel_ext`。FP32/FP16 都以 FP32 累加。偏置可为空，使用计算类型 `T`，与 MMT4D 后处理使用 FP32 偏置的约定不同。
 
 ```cpp
-template <typename Lhs, typename Rhs, typename Out,
-          size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void *vec, void *weight, void *bias, void *out,
-            int64_t k, int64_t m, void *epilogue);
+template<class W, class Out, size_t Epilogue>
+void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1,1>> vec,
+               W weight, const MvBias<W>* bias, Out* out,
+               int64_t k, int64_t m, void* epilogue);
 ```
+
+`Panel<T,R,C,Perm>` 是扩展库的 `PackedPtr` 别名。Perm 默认为 false，使用 `Tile2D<R,C>`。true 表示 `Tile2D_T<R,C>`。W 是只读权重视图，向量是同元素类型的只读 1×1 视图。I8 的显式偏置为 FP32，优先于后处理参数中的偏置。
 
 `vec[k]`、可选的 `bias[m]` 和 `out[m]` 均按实际逻辑大小存储。
 打包权重分别有 `nc=ceil(m/nb)` 和 `kc=ceil(k/kb)` 个块。
@@ -1039,7 +1041,7 @@ void spe_mv(void *vec, void *weight, void *bias, void *out,
 FP32 使用 16x8 内层转置打包。此决定只依赖目标，后续 artifact 选择必须保持已准备的布局，包括回退到 scalar 时。
 原生和 TileCompiler 调用方均验证完整打包几何配置并显式传递布局。
 `perm_inner=false` 在 `nb=kb=1` 时表示行优先，对打包权重则表示最内层为 K。`true` 表示打包权重最内层为 N。
-IME2 仅提供 `false` 特化。调用方和已有的 AOT 模块需使用七个模板实参重新构建。
+IME2 仅提供 `false` 特化。调用方和已有的 AOT 模块需使用三个模板实参重新构建。
 
 对逻辑权重 `[n,i]`，perm_inner 为 true 时的寻址公式是 `(((n/nb)*kc+i/8)*8+i%8)*nb+n%nb`。
 RVV 将一个输入标量广播到连续的输出通道向量元素上。FP16 使用扩宽 FMA，之后加偏置并按需限幅。
@@ -1047,8 +1049,10 @@ RVV 将一个输入标量广播到连续的输出通道向量元素上。FP16 �
 若核心的 FP32 VLMAX 能覆盖对应 dtype 的 NB，则使用 LMUL=1。更窄的核心使用 LMUL=4 处理同一逻辑块。两者使用完全相同的存储布局。
 
 ```cpp
-rvv::spe_mv<float, float, float, 16, 8, EPILOGUE_TYPE_NONE, true>(
-    vec, packed_weight, bias, out, k, m, nullptr);
+using W = ConstPackedPtr<float, Tile2D_T<16,8>>;
+using V = ConstPackedPtr<float, Tile2D<1,1>>;
+rvv::spe_mv_v2<W, float, EPILOGUE_TYPE_NONE>(
+    V(vec), W(packed_weight), bias, out, k, m, nullptr);
 ```
 
 接口约定测试 `spe_kernel_ext_packed_mv_test.cc` 覆盖 scalar/RVV 的独立逻辑参考、K/M 尾部、偏置、限幅和输出保护区。
@@ -1198,7 +1202,7 @@ spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 4, 197 * 4, g, 0, b, 0, y, 0, 
 #### 证据
 - 声明（`inc/spe_kernel_ext.h`）、实现（scalar / rvv）、注册（`spe_kernel_artifacts.cc`）三者已交叉核对。
 
-## spe_conv2d_direct_pack
+## spe_direct_conv2d_pack
 
 **作用域**为 `spekernel_ext`，**状态**为 `stable`。选择特化实例时，必须满足下表中的目标能力和向量寄存器宽度要求。
 
@@ -1209,11 +1213,11 @@ spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 4, 197 * 4, g, 0, b, 0, y, 0, 
 | FP16 | 16 × 8 | scalar, IME2 VLENB128 |
 
 ```cpp
-template <typename T, size_t mb, size_t kb>
-void spe_conv2d_direct_pack(void *data_im, void *data_col,
+template<class Dst>
+void spe_direct_conv2d_pack(const typename Dst::raw_elem_t *data_im, Dst data_col,
                             std::array<int64_t, 2> i_size, std::array<int64_t, 2> i_stride,
                             std::array<int64_t, 2> o_start, std::array<int64_t, 3> o_size,
-                            int64_t pad_t, int64_t pad_l, int64_t input_channels, void *pad);
+                            int64_t pad_t, int64_t pad_l, int64_t input_channels, const typename Dst::raw_elem_t *pad);
 ```
 
 `data_im` 指向一个 NHWC 平面，`i_size = {ih, iw}`，通道连续，H/W 步长以元素计。
@@ -1422,7 +1426,7 @@ N 不满时，使用跨步字节向量加载，只读取有效行列，再通过
 准备和原生路径适用条件见 [Default ConvAdd 融合](../../tile_compiler/qdq_representation.md#default-inplace-convadd)。
 
 - 公共 `spekernel::{scalar,ime2}` 提供 `spe_mmt4d_quantize<int8_t,int8_t,int8_t,spe_kernel_block_m16n32k16,false,
-  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` 和具有相同 dtype 与分块组合的 `spe_direct_conv2d_quantize_channel`，其中 slide_h=1，支持 3x3/s1、3x3/s2、5x5/s1、7x7/s2 以及通用 1xKW（`kw >= 2, stride=1`），均提供 REQUANT INT8 和 DEQUANT FP32/FP16（`EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT`），膨胀率为 1；IME1（`8x16x8`）同样为 3x3/s1、3x3/s2、1x3/5/7/11 提供 REQUANT INT8 和 DEQUANT FP32/FP16。对应量化选择器仅在构建和目标均支持时选择公共 IME1/IME2，否则选择公共 scalar。i8 的 K 块为 16（IME2）/ 8（IME1），f16 直接卷积的 K 块仍为 8。
+  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` 和具有相同 dtype 与分块组合的 `spe_direct_conv2d_quantize_v2`，其中 slide_h=1，支持 3x3/s1、3x3/s2、5x5/s1、7x7/s2 以及固定 1xKW（`KW ∈ {3, 5, 7, 11}, stride=1`），均提供 REQUANT INT8 和 DEQUANT FP32/FP16（`EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT`），膨胀率为 1；IME1（`8x16x8`）同样为 3x3/s1、3x3/s2、5x5/s1、7x7/s2、1x3/5/7/11 提供 REQUANT INT8 和 DEQUANT FP32/FP16。对应量化选择器仅在构建和目标均支持时选择公共 IME1/IME2，否则选择公共 scalar。i8 的 K 块为 16（IME2）/ 8（IME1），f16 直接卷积的 K 块仍为 8。
 - 同一选择器还支持已有的 `m16n32k16` 有符号 INT8 输入、FP16/FP32 输出的 `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT`（138）实例。
   即使输出为 FP16，偏置和缩放系数也使用 FP32。
   先计算 `(accumulator + column_correction) * scale + real_bias`，再做浮点限幅和输出转换。
@@ -1453,7 +1457,7 @@ N 不满时，使用跨步字节向量加载，只读取有效行列，再通过
   通道循环跨多个向量拆分工作时，仍保留打包权重的 NB 步长。对于接近 i32 极值的任意列和，回退到 scalar i64，保持已有的累加器范围。
   再量化后处理与 RISC-V scalar 构建一样使用 f32 FMA，先舍入到最近整数且等距取偶数，再加输出零点并在整数编码域限幅。
   浮点 DW 沿用现有内部、混合和边界实现。调用方无需临时缓冲区，ABI 不变。
-- 扩展 scalar `spe_mv<int8_t,int8_t,int8_t,NB,KB,REQUANT,false>` 支持 `(NB,KB)=(1,1)`、`(16,8)`、`(32,8)`、`(32,16)`。
+- 扩展 scalar `spe_mv_v2<Panel<const int8_t, NB, KB, false>, int8_t, REQUANT>` 支持 `(NB,KB)=(1,1)`、`(16,8)`、`(32,8)`、`(32,16)`。
   `(1,1)` 读取行优先的 `[M,K]`，打包变体读取 `[ceil(M/NB),ceil(K/KB),NB,KB]`。向量仅含 K 个逻辑元素，不读取填充位置。
   只写回 M 个输出。
 - 普通再量化后处理使用 `spe_epilogue_params_t<float>`。
@@ -1516,27 +1520,29 @@ ref::spe_softmax_cn<float>(x, 0, {12,4}, y, 0, {16,4}, 2, 3, scratch);
 若使用旧版 `spekernel_ext` 的 Softmax 或 LogSoftmax ABI，须重新构建扩展并重新导出 EPC 包。
 独立的公共 `spekernel` Softmax 仍接收标量行距，保留原始布局名称。相应调用须保留在各自作用域内。
 
-### spe_conv2d_direct_pack_weight
+### spe_direct_conv2d_pack_weight
 
 - 已提供显式 scalar 实例，目标机执行另行验证。
 - 作用域为 `spekernel_ext`，属于布局转换，仅在通用核准备阶段使用。
 - FP16/NB32/KB8 和 INT8/NB16/KB8 或 NB32/KB16 使用 scalar。artifact 选择器拒绝无显式实例的组合。
 - 接口声明如下。
   ```cpp
-  template <typename T, size_t nb, size_t kb>
-  void spe_conv2d_direct_pack_weight(void *weight, void *packed,
+  template<class Dst>
+  void spe_direct_conv2d_pack_weight(const typename Dst::raw_elem_t *weight, Dst packed,
       int64_t oc, int64_t ic, int64_t kh, int64_t kw, int64_t group,
-      int64_t nc_start, int64_t nc_count, void *pad);
+      int64_t nc_start, int64_t nc_count, const typename Dst::raw_elem_t *pad);
   ```
 - 输入是连续的 OIHW，`ic` 为每组输入通道数，`oc` 为完整输出通道数。
   输出为 `[group, ceil((oc/group)/nb), ceil(ic/kb), kh, kw, nb, kb]`。几何参数和块索引按元素计。
   缓冲区须按 dtype 对齐且互不重叠。`nc_start`/`nc_count` 为各组内的局部输出通道块起点和数量。
   尾部通道使用标量 `pad` 填充，`pad == nullptr` 时填零。无需临时缓冲区。
 - Prerun 持有输出。运行时 DirectConv 直接使用该地址。复制到 TCM 的数据仅临时驻留，不会形成第二份持久权重张量。
-- 例如 `spe_conv2d_direct_pack_weight<int8_t,16,8>(w,p,38,11,3,3,2,0,2,nullptr)` 为两组分别保留各自补齐的通道尾部。
+- 例如 `spe_direct_conv2d_pack_weight<Panel<int8_t, 16, 8>>(w,Panel<int8_t,16,8>(p),38,11,3,3,2,0,2,nullptr)` 为两组分别保留各自补齐的通道尾部。
 - 声明、scalar 实例和 artifact 参数组合一致。
 
 ### spe_conv2d_mmt4d_pack_weight
+
+打包入口从可写 `Dst = PackedPtr<T, Tile2D<NB,KB>>` 或块内转置视图推导元素类型和块布局。Direct 和 Deform 仅支持普通内块。普通卷积打包接收完整目标，各组按 nc_start 定位写入。Direct 和 Expanded 保留原约定，nc_start 选择源块，目标指针已指向第一个待写块。单点普通卷积可直接复用已注册的 scalar `spe_pack_v2`，一般卷积须保留 KH、KW、IC 的重排。
 
 - **作用域** 为 `spekernel_ext`。显式 scalar 实例和 artifact 选择结果一致。新增 K1 组合须单独验证构建和执行。
 - **架构** 在所有目标上均使用 scalar，包括通用核准备阶段。此类内核没有 RVV/IME 准备阶段的特化。
@@ -1544,10 +1550,10 @@ ref::spe_softmax_cn<float>(x, 0, {12,4}, y, 0, {16,4}, 2, 3, scratch);
   artifact 选择器拒绝其他组合，不会假定存在对应 scalar 符号。
 
 ```cpp
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_mmt4d_pack_weight(void *weight, void *packed,
+template<class Dst>
+void spe_conv2d_mmt4d_pack_weight(const typename Dst::raw_elem_t *weight, Dst packed,
     int64_t ic, int64_t kh, int64_t kw, int64_t oc, int64_t group,
-    int64_t nc_start, int64_t nc_count, void *pad);
+    int64_t nc_start, int64_t nc_count, const typename Dst::raw_elem_t *pad);
 ```
 
 `weight` 为连续的 OIHW。`ic` 是每组输入通道数。`oc` 是完整的输出通道数，必须能被正整数 `group` 整除。所有几何参数和计数参数按元素计。
@@ -1575,11 +1581,11 @@ FP32 `(1,1,false)` 组合也用于 Default 单输出逐点卷积的准备阶段�
 
 #### 接口（API）
 ```cpp
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_expand_mmt4d_pack_weight(void *weight, void *packed,
+template<class Dst>
+void spe_conv2d_expand_mmt4d_pack_weight(const typename Dst::raw_elem_t *weight, Dst packed,
     int64_t ic, int64_t ic_expand, int64_t kh, int64_t kw,
     int64_t kw_expand, int64_t oc, int64_t nc_start, int64_t nc_count,
-    void *pad);
+    const typename Dst::raw_elem_t *pad);
 ```
 - `weight` 是连续 OIHW `[oc,ic,kh,kw]`，`packed` 是 `[nc,kc,nb,kb]`（`perm_inner=false`）或内层转置布局。
 - 归约顺序为 `(h, expanded_w, expanded_c)`。新增的通道和宽度位置恒填零，只有 K/OC 尾块使用 `pad`（空指针时为零）。
@@ -1752,17 +1758,17 @@ IME2 单分块快速路径要求偏置存在、输出零点为零并使用完整
 
 ### 直接卷积的物理尾部与已有 K1 打包方式
 
-scalar 和 RVV VLENB32 的 `spe_conv2d_direct_pack<int8_t,8,8>` 提供 K1 特征布局。
+scalar 和 RVV VLENB32 的 `spe_direct_conv2d_pack<Panel<int8_t, 8, 8>>` 提供 K1 特征布局。
 其签名和以元素计的几何步长与 16x16 INT8、16x8 FP16 实例一致。未注册的 dtype 和分块组合会被拒绝。
 量化 Direct2D 的 artifact 选择同时检查输入输出 dtype、MB/NB/KB、KH/KW、SH/SW 以及后处理。
-K1 m8n16k8 支持普通 REQUANT INT8 和 DEQUANT FP32，K3 m16n32k16 在 2D 上支持普通 REQUANT、在 1xKW（`kw >= 2`）上同时支持普通 REQUANT INT8 与 DEQUANT FP32。
+K1 m8n16k8 和 K3 m16n32k16 的固定几何均支持 REQUANT INT8 与 DEQUANT FP32/FP16。
 5x5 K3 实现没有 scalar 回退路径。其 IC1 实现要求完整的 M16 tile，且输出通道步长等于本次调用的 N。
 调用方若无法证明这些条件成立，须在固定派发前选择其他算法。
 
 默认物理分块约定如下。对 Direct2D D1，令 MR=MB/SW、MC_window=ceil((MR*SW+KW-1)/MB)。
 每个打包输入行需要 `ceil(W/MR)-1+MC_window` 个分块，须填满全部容量。
 K1 1xKW 使用 `ceil(W/8)+ceil((KW-1)/8)` 个分块。
-K3 Direct1D 1xKW（`kw >= 2`，`dilation ∈ [1, 16]`）的每个非空膨胀余数类使用 `ceil(W/16)+ceil((KW-1)/16)` 个分块。
+K3 Direct1D 1xKW（`KW ∈ {3, 5, 7, 11}`，`dilation ∈ [1, 16]`）的每个非空膨胀余数类使用 `ceil(W/16)+ceil((KW-1)/16)` 个分块。
 一个 MC 分块占 `KC*MB*KB*sizeof(input)` 字节。工作区、TCM 预算、各余数类和行的步长以及打包输出尺寸都须使用相同物理范围。
 额外分块用输入零点填充，不得超出实际激活范围读取。固定的末尾保护区不能取代逐行物理分块。
 

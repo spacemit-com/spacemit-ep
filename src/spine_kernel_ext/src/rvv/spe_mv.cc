@@ -653,7 +653,13 @@ template <typename T, size_t epilogue_type> void ApplyEpilogue(T * output, int64
 }
 
 template <size_t epilogue_type>
-void SpeMvF32(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
+void SpeMvF32(const void * vec,
+              const void * weight,
+              const void * bias,
+              void *       out,
+              int64_t      k,
+              int64_t      m,
+              void *       epilogue) {
     const auto * input   = static_cast<const float *>(vec);
     const auto * weights = static_cast<const float *>(weight);
     const auto * biases  = static_cast<const float *>(bias);
@@ -724,7 +730,13 @@ void SpeMvF32(void * vec, void * weight, void * bias, void * out, int64_t k, int
 }
 
 template <size_t epilogue_type>
-void SpeMvF16(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
+void SpeMvF16(const void * vec,
+              const void * weight,
+              const void * bias,
+              void *       out,
+              int64_t      k,
+              int64_t      m,
+              void *       epilogue) {
     const auto * input   = static_cast<const _spe_fp16_ *>(vec);
     const auto * weights = static_cast<const _spe_fp16_ *>(weight);
     const auto * biases  = static_cast<const _spe_fp16_ *>(bias);
@@ -793,54 +805,61 @@ void SpeMvF16(void * vec, void * weight, void * bias, void * out, int64_t k, int
 // true; this namespace never consumes an inner-K pack as row-major storage.
 
 template <>
-void spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_NONE, false>(void *  vec,
-                                                                  void *  weight,
-                                                                  void *  bias,
-                                                                  void *  out,
-                                                                  int64_t k,
-                                                                  int64_t m,
-                                                                  void *  epilogue) {
-    SpeMvF32<EPILOGUE_TYPE_NONE>(vec, weight, bias, out, k, m, epilogue);
+void spe_mv_v2<Panel<const float, 1, 1>, float, EPILOGUE_TYPE_NONE>(Panel<const float, 1, 1> vec,
+                                                                    Panel<const float, 1, 1> weight,
+                                                                    const float *            bias,
+                                                                    float *                  out,
+                                                                    int64_t                  k,
+                                                                    int64_t                  m,
+                                                                    void *                   epilogue) {
+    SpeMvF32<EPILOGUE_TYPE_NONE>(vec.data(), weight.data(), bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
-                                                                        void *  weight,
-                                                                        void *  bias,
-                                                                        void *  out,
-                                                                        int64_t k,
-                                                                        int64_t m,
-                                                                        void *  epilogue) {
-    SpeMvF32<EPILOGUE_TYPE_MINMAXCLIP>(vec, weight, bias, out, k, m, epilogue);
+void spe_mv_v2<Panel<const float, 1, 1>, float, EPILOGUE_TYPE_MINMAXCLIP>(Panel<const float, 1, 1> vec,
+                                                                          Panel<const float, 1, 1> weight,
+                                                                          const float *            bias,
+                                                                          float *                  out,
+                                                                          int64_t                  k,
+                                                                          int64_t                  m,
+                                                                          void *                   epilogue) {
+    SpeMvF32<EPILOGUE_TYPE_MINMAXCLIP>(vec.data(), weight.data(), bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>(void *  vec,
-                                                                                 void *  weight,
-                                                                                 void *  bias,
-                                                                                 void *  out,
-                                                                                 int64_t k,
-                                                                                 int64_t m,
-                                                                                 void *  epilogue) {
-    SpeMvF16<EPILOGUE_TYPE_NONE>(vec, weight, bias, out, k, m, epilogue);
+void spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_NONE>(Panel<const _spe_fp16_, 1, 1> vec,
+                                                                              Panel<const _spe_fp16_, 1, 1> weight,
+                                                                              const _spe_fp16_ *            bias,
+                                                                              _spe_fp16_ *                  out,
+                                                                              int64_t                       k,
+                                                                              int64_t                       m,
+                                                                              void *                        epilogue) {
+    SpeMvF16<EPILOGUE_TYPE_NONE>(vec.data(), weight.data(), bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
-                                                                                       void *  weight,
-                                                                                       void *  bias,
-                                                                                       void *  out,
-                                                                                       int64_t k,
-                                                                                       int64_t m,
-                                                                                       void *  epilogue) {
-    SpeMvF16<EPILOGUE_TYPE_MINMAXCLIP>(vec, weight, bias, out, k, m, epilogue);
+void spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>(
+    Panel<const _spe_fp16_, 1, 1> vec,
+    Panel<const _spe_fp16_, 1, 1> weight,
+    const _spe_fp16_ *            bias,
+    _spe_fp16_ *                  out,
+    int64_t                       k,
+    int64_t                       m,
+    void *                        epilogue) {
+    SpeMvF16<EPILOGUE_TYPE_MINMAXCLIP>(vec.data(), weight.data(), bias, out, k, m, epilogue);
 }
 
 namespace {
 // Vectorize the output channels: every K scalar broadcasts against a
 // contiguous [nb] row. True K/N bounds keep the vector and bias unpadded.
 template <typename T, size_t nb, size_t kb, size_t epilogue_type, bool wide>
-void PackedMv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
+void PackedMv(const void * vec,
+              const void * weight,
+              const void * bias,
+              void *       out,
+              int64_t      k,
+              int64_t      m,
+              void *       epilogue) {
     static_assert(epilogue_type == EPILOGUE_TYPE_NONE || epilogue_type == EPILOGUE_TYPE_MINMAXCLIP);
     const auto *  v      = static_cast<const T *>(vec);
     const auto *  w      = static_cast<const T *>(weight);
@@ -942,9 +961,21 @@ void PackedMv(void * vec, void * weight, void * bias, void * out, int64_t k, int
 
 }  // namespace
 
-template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
-    using T = Lhs;
+template <class W, class Out, size_t epilogue_type>
+void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
+               W                                                    weight_view,
+               const MvBias<W> *                                    bias,
+               Out *                                                out,
+               int64_t                                              k,
+               int64_t                                              m,
+               void *                                               epilogue) {
+    using Lhs           = typename W::raw_elem_t;
+    using Rhs           = Lhs;
+    constexpr size_t nb = W::logical_tile_r, kb = W::logical_tile_c;
+    constexpr bool   perm_inner = !spekernel::is_row_major_tile<W>;
+    const auto *     vec        = vec_view.data();
+    const auto *     weight     = weight_view.data();
+    using T                     = Lhs;
     static_assert(std::is_same_v<T, Rhs>);
     if constexpr (std::is_same_v<T, int8_t>) {
         static_assert(nb == 1 && kb == 1 && !perm_inner);
@@ -998,29 +1029,14 @@ void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64
     }
 }
 
-template void
-spe_mv<float, float, float, 16, 8, EPILOGUE_TYPE_NONE, true>(void *, void *, void *, void *, int64_t, int64_t, void *);
-template void spe_mv<float, float, float, 16, 8, EPILOGUE_TYPE_MINMAXCLIP, true>(void *,
-                                                                                 void *,
-                                                                                 void *,
-                                                                                 void *,
-                                                                                 int64_t,
-                                                                                 int64_t,
-                                                                                 void *);
-template void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, true>(void *,
-                                                                                          void *,
-                                                                                          void *,
-                                                                                          void *,
-                                                                                          int64_t,
-                                                                                          int64_t,
-                                                                                          void *);
-template void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, true>(void *,
-                                                                                                void *,
-                                                                                                void *,
-                                                                                                void *,
-                                                                                                int64_t,
-                                                                                                int64_t,
-                                                                                                void *);
+template decltype(spe_mv_v2<Panel<const float, 16, 8, true>, float, EPILOGUE_TYPE_NONE>)
+    spe_mv_v2<Panel<const float, 16, 8, true>, float, EPILOGUE_TYPE_NONE>;
+template decltype(spe_mv_v2<Panel<const float, 16, 8, true>, float, EPILOGUE_TYPE_MINMAXCLIP>)
+    spe_mv_v2<Panel<const float, 16, 8, true>, float, EPILOGUE_TYPE_MINMAXCLIP>;
+template decltype(spe_mv_v2<Panel<const _spe_fp16_, 32, 8, true>, _spe_fp16_, EPILOGUE_TYPE_NONE>)
+    spe_mv_v2<Panel<const _spe_fp16_, 32, 8, true>, _spe_fp16_, EPILOGUE_TYPE_NONE>;
+template decltype(spe_mv_v2<Panel<const _spe_fp16_, 32, 8, true>, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>)
+    spe_mv_v2<Panel<const _spe_fp16_, 32, 8, true>, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>;
 
 }  // namespace mlir::speir::spekernel_ext::rvv
 

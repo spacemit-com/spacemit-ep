@@ -181,7 +181,7 @@ TEST(OperatorDynamicConv, DequantizesDilatedWindowsInTheDeclaredRealType) {
     }
 }
 
-TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
+TEST(OperatorDynamicConv, Direct1dFixedWidthsAndMmt4dFallback) {
     using namespace core::dtype;
     const auto backend = spert::backend_info(spert::default_backend());
     const bool k3      = SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA100 && backend.vlen == 128;
@@ -195,11 +195,12 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
         int        groups = 1;
     };
 
-    // Covers VITS Piper (kw=5 d=2/6, kw=7 d=12), multi-panel lookahead (kw=19 d=1),
+    // Covers VITS Piper (kw=5 d=2/6, kw=7 d=12), MMT4D fallback (kw=19 d=1),
     // even/small kw (kw=2 d=3), and REQUANT (i8) + DEQUANT (f32 / f16) outputs.
     const std::vector<Case> cases = {
         { 19, 35, 2, 3, 2, 21, 39, kFloat32 },
         { 19, 35, 5, 2, 4, 23, 45, kFloat16 },
+        { 17, 33, 5, 16, 32, 41, 77, kFloat32 },
         { 33, 35, 5, 6, 12, 37, 65, kInt8 },
         { 17, 33, 7, 12, 36, 41, 77, kFloat32 },
         { 17, 33, 7, 12, 36, 41, 77, kFloat16 },
@@ -208,14 +209,15 @@ TEST(OperatorDynamicConv, Direct1dHandlesArbitraryKwDilationsAndRequant) {
         { 17, 34, 11, 1, 5, 54, 236, kFloat16, 17 },
     };
     for (const auto & tc : cases) {
-        const auto icg     = tc.ic / tc.groups;
-        const auto ocg     = tc.oc / tc.groups;
-        const bool direct  = k3 || (k1 && tc.dilation == 1 && tc.kw == 11);
-        const bool requant = tc.out_dtype == kInt8;
-        const bool half    = tc.out_dtype == kFloat16;
+        const auto icg      = tc.ic / tc.groups;
+        const auto ocg      = tc.oc / tc.groups;
+        const bool fixed_kw = tc.kw == 3 || tc.kw == 5 || tc.kw == 7 || tc.kw == 11;
+        const bool direct   = fixed_kw && (k3 || (k1 && tc.dilation == 1));
+        const bool requant  = tc.out_dtype == kInt8;
+        const bool half     = tc.out_dtype == kFloat16;
         SCOPED_TRACE(::testing::Message()
                      << "kw=" << tc.kw << " d=" << tc.dilation << " out=" << core::DTypeName(tc.out_dtype));
-        GraphBuilder builder("direct1d_generalized");
+        GraphBuilder builder("direct1d_fixed_widths");
         TensorMap    initializers;
         const auto   out_dtype = tc.out_dtype;
         const int    x_zp = 3, y_zp = -7;

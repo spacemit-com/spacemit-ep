@@ -65,7 +65,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 |---|---|---|
 | 二维逐元素扩展 | [pointwise_2d.md](pointwise_2d.md) | 按字节指定行距的二维内核，涵盖一元、二元、类型转换、量化、反量化和再量化。量化另有显式除法重载 |
 | 一元与逐元素 | [unary.md](unary.md) | `spe_unary`、`spe_binary`、`spe_cast` |
-| 神经网络与扩展 | [nn.md](nn.md) | `spe_mmt4d`、`spe_mmt4d_transb`、`spe_permute`、卷积、池化、`spe_mv`、分块复制 |
+| 神经网络与扩展 | [nn.md](nn.md) | `spe_mmt4d`、`spe_mmt4d_transb`、`spe_permute`、卷积、池化、`spe_mv_v2`、分块复制 |
 | 数据布局转换 | [transform.md](transform.md) | `spe_pack` |
 
 ## 内核目录
@@ -87,7 +87,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_mmt4d_quantize<i8,i8,f16,m8n16k8,false,DEQUANT>` | `spekernel` | scalar 参考实现和 IME1 特化 | VLEN256，使用 FP32 进行缩放、加偏置和截断，最终存为 FP16 | [nn](nn.md#ime1-int8-matrix-with-fp16-output) |
 | `spe_mmt4d_quantize<i8,i8,i8,block,false,epilogue>` | `spekernel` | 已记录 HP 参数 ABI，已做针对性验证 | scalar/IME2，m16n32k16/140 和 m32n32k16/224 | [nn](nn.md#dense-depthwise-and-matrix-vector-requantization) |
 | `spe_mmt4d_transb<...>` | `spekernel` | `stable` | scalar、RVV | [nn](nn.md#spe_mmt4d_transb) |
-| `spe_conv2d_direct_pack<T,MB,KB>` | `spekernel_ext` | `stable` | scalar 支持 FP16 16×8 和 INT8 8×8/16×16，RVV VLENB32 支持 INT8 8×8/16×16，IME2 VLENB128 支持 FP16 16×8 和 INT8 16×16 | [nn](nn.md#spe_conv2d_direct_pack) |
+| `spe_direct_conv2d_pack<Panel<T, MB, KB>>` | `spekernel_ext` | `stable` | scalar 支持 FP16 16×8 和 INT8 8×8/16×16，RVV VLENB32 支持 INT8 8×8/16×16，IME2 VLENB128 支持 FP16 16×8 和 INT8 16×16 | [nn](nn.md#spe_direct_conv2d_pack) |
 | `spe_permute<bytes>` | `spekernel` | `stable` | `1/2/4` 字节 scalar/RVV/IME2；`8` 字节 scalar/RVV | [nn](nn.md#spe_permute) |
 | `spe_memcpy2d<element_bytes>` | `spekernel` | `stable` | scalar/RVV，列方向连续，输入输出的字节行距相互独立 | [布局转换](transform.md#spe_memcpy2d) |
 | `spe_pack<in_bytes,out_bytes,mb,nb,perm_inner,perm_outer>` | `spekernel` | `stable` | scalar/RVV/IME2。公共 2/4 字节 8x8 false/false RVV 实现支持动态 VL 和两个维度的字节步长 | [布局转换](transform.md#spe_pack) |
@@ -98,7 +98,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_conv2d_transpose_mmt4d_pack_weight` / `spe_conv2d_transpose_finalize` | `spekernel_ext` | `stable`，显式 FP16/FP32 实例，打包还支持 INT8 NB32/KB16/false | scalar/RVV 按采样点打包 IOHW 权重，使用 FP32 加偏置、截断和写回 | [ConvTranspose](convtranspose.md) |
 | `spe_im2col_2d_nc<T,kh,kw,sh,sw>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable` | RVV 几何特化、scalar 参考 | [nn](nn.md#spe_im2col_2d_nc) |
 | `spe_im2col_pack_2d<1,1,8,8,KH,KW,2,2,1,1>` | `spekernel` | 3x4 和 6x6 均有显式 scalar/RVV 实例 | RVV 以运行时 VL 按字节打包带填充的 NHWC 窗口，scalar 处理 K/M 尾块 | [nn](nn.md#public-narrow-fused-im2col-pack) |
-| `spe_deform_im2col_pack_2d<T,MB,8>` | `spekernel_ext` | `stable`，scalar、RVV，FP16 M8/M16、FP32 M8。融合像素坐标采样与 A 打包 | [nn](nn.md#spe_deform_im2col_pack_2d) |
+| `spe_deform_im2col_pack_2d<Panel<T, MB, 8>>` | `spekernel_ext` | `stable`，scalar、RVV，FP16 M8/M16、FP32 M8。融合像素坐标采样与 A 打包 | [nn](nn.md#spe_deform_im2col_pack_2d) |
 | `spe_im2col_2d_nc_common<T>` | `spekernel_ext` | `stable` | 通用几何形式。按架构选中 RVV 时，K=S 的速度为原来的 1.5~1.95x，其余几何配置慢约 10% | [nn](nn.md#spe_im2col_2d_nc_common) |
 | `spe_conv2d_dw_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 已列出的 scalar 参考实现和 RVV 特化为 `stable`（K1/K3 实测） | fp32/fp16/i8 使用 NB16/32/64/128，RVV 上受 LMUL=2 限制。共六种几何配置，包括 7x7/s1 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
 | `spe_conv2d_dw_nc_common<T,NB,epilogue>` | `spekernel_ext` | scalar 参考实现和 RVV 通用几何实现为 `stable`（K3 实测） | fp32/fp16/i8 使用 NB16/32/64/128，RVV 上受 LMUL=2 限制。运行时指定 kh/kw/sh/sw/dh/dw，支持任意膨胀率和非对称几何配置 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
@@ -119,7 +119,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_batch_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | S/C 字节步长相互独立且为正，逐通道紧凑存储 FP32 alpha/beta，无需工作区 | [归一化](normalization.md#compact-affine-spatial-entries) |
 | `spe_instance_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | S/C 字节步长相互独立且为正，按通道紧凑存储仿射参数，中心化计算方差，检查容纳 2*C 个 float 的临时缓冲区 | [归一化](normalization.md#compact-affine-spatial-entries) |
 | `spe_group_norm_spatial<T,input_precision,group_affine>` | `spekernel_ext` | experimental scalar/RVV | 完整分组，按通道或组（C/G）紧凑存储仿射参数，舍入规则依版本而定，检查容纳 2*C 个 float 的临时缓冲区 | [归一化](normalization.md#compact-affine-spatial-entries) |
-| `spe_mv<Lhs,Rhs,Out,nb,kb,epilogue,perm_inner>` | `spekernel_ext` | 浮点同类型计算，INT8×INT8 可再量化或反量化 | scalar、RVV 行主序，IME1 INT8 16×8，IME2 INT8 32×16，FP16/FP32 打包见条目 | [nn](nn.md#spe_mv) |
+| `spe_mv_v2<Panel<const Rhs, nb, kb, perm_inner>, Out, epilogue>` | `spekernel_ext` | 浮点同类型计算，INT8×INT8 可再量化或反量化 | scalar、RVV 行主序，IME1 INT8 16×8，IME2 INT8 32×16，FP16/FP32 打包见条目 | [nn](nn.md#spe_mv_v2) |
 | `spe_tile_cpy_nc<T,rank>` | `spekernel_ext` | 二维 float/fp16 为 `stable` | RVV、scalar | [nn](nn.md#spe_tile_cpy_nc) |
 | `spe_binary_quantize<L,R,O,op,vector_scalar>` | `spekernel` | 已注册组合为 `stable` | i8 ADD/MUL 的 scalar 和 RVV 实现支持连续向量，或其中一个输入为标量 | [一元与逐元素内核](unary.md#spe_binary_quantize) |
 | 公共 Q/DQ 边界 | `spekernel` | 已注册组合为 `stable` | f32/fp16 量化使用 f32 缩放系数，i8/i32 反量化为 f32。支持 scalar 和 RVV | [一元与逐元素内核](unary.md#public-qdq-boundaries) |
@@ -129,9 +129,9 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_colsum<int8_t,int32_t>` | `spekernel_ext` | `stable` scalar/RVV | 五维打包权重修正，NC 步长独立 | [nn](nn.md#packed-weight-column-correction) |
 | 量化 MV | `spekernel_ext` | `stable` scalar | f32 再量化后处理 | [nn](nn.md#qdq-extension-kernels) |
 | 量化 MMT4D / 直接卷积 | `spekernel` | 已声明且已注册的组合为 `stable` | IME1 m8n16k8（FP32/HP）及 IME2 m16n32k16（FP32）或 m32n32k16（HP）支持 INT8 原地 Add，可回退到 scalar。直接卷积支持 3x3 s1/s2 | [nn](nn.md#qdq-extension-kernels) |
-| `spe_conv2d_expand_mmt4d_pack_weight<T,nb,kb,perm_inner>` | `spekernel_ext` | `experimental`，scalar i8 NB16/KB8 和 NB32/KB16 | 沿输入通道和卷积核宽度对 OIHW 补零，再按 `[nc,kc,nb,kb]` 打包 | [nn](nn.md#spe_conv2d_expand_mmt4d_pack_weight) |
-| `spe_conv2d_direct_pack_weight<T,nb,kb>` | `spekernel_ext` | 显式 scalar 实例，目标机验证另计 | FP16 NB32/KB8，INT8 在 K1 上使用 NB16/KB8、在 K3 上使用 NB32/KB16。按组打包并保留各采样点 | [nn](nn.md#spe_conv2d_direct_pack_weight) |
-| `spe_conv2d_mmt4d_pack_weight<T,nb,kb,perm_inner>` | `spekernel_ext` | 显式 scalar 实例，目标机执行验证另计 | 将分组 OIHW 转换为 im2col 右操作数顺序，使用 K1 NB16/KB8 和 K3 NB32 参数组合 | [nn](nn.md#spe_conv2d_mmt4d_pack_weight) |
+| `spe_conv2d_expand_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>` | `spekernel_ext` | `experimental`，scalar i8 NB16/KB8 和 NB32/KB16 | 沿输入通道和卷积核宽度对 OIHW 补零，再按 `[nc,kc,nb,kb]` 打包 | [nn](nn.md#spe_conv2d_expand_mmt4d_pack_weight) |
+| `spe_direct_conv2d_pack_weight<Panel<T, nb, kb>>` | `spekernel_ext` | 显式 scalar 实例，目标机验证另计 | FP16 NB32/KB8，INT8 在 K1 上使用 NB16/KB8、在 K3 上使用 NB32/KB16。按组打包并保留各采样点 | [nn](nn.md#spe_direct_conv2d_pack_weight) |
+| `spe_conv2d_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>` | `spekernel_ext` | 显式 scalar 实例，目标机执行验证另计 | 将分组 OIHW 转换为 im2col 右操作数顺序，使用 K1 NB16/KB8 和 K3 NB32 参数组合 | [nn](nn.md#spe_conv2d_mmt4d_pack_weight) |
 
 ## 证据规则
 

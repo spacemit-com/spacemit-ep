@@ -119,7 +119,7 @@ EmitC 在渲染前检查记录的输出、来源标识和顺序。
 `pd_op.assign_value` 分配预备缓冲区，调用的读参数将该缓冲区指定为目标。源指针取自生成模块中的静态字面量存储。
 填充、复制、打包、算术准备和 ColSum 使用同一渲染器。
 
-### `spe_mv`（SE 全连接层权重）
+### `spe_mv_v2`（SE 全连接层权重）
 
 显式读参数仍为 `(vec, weight, bias, out, k, m, epilogue)`。
 `spe.dtype`、`spe.nb`、`spe.kb`、`spe.epilogue_type` 和 `spe.perm_inner` 属性共同确定内核契约。
@@ -130,8 +130,8 @@ EmitC 在渲染前检查记录的输出、来源标识和顺序。
 `perm_inner=false` 对应 FP16 `[1,ceil(m/32),ceil(k/8),32,8]`，`true` 对应 `[1,ceil(m/nb),ceil(k/8),8,nb]`。
 两个全连接层必须共用分块和布局。
 
-所有布局和架构都使用 `spe_mv<Lhs,Rhs,Out,nb,kb,epilogue,perm_inner>`。
-EmitC 只声明该模板，始终生成第七个参数，包括行主序和 IME2 内层为 K 的权重所用的 `false`。
+所有布局和架构都使用 `spe_mv_v2<Panel<const Rhs, nb, kb, perm_inner>, Out, epilogue>`。
+首参是只读 1×1 向量视图，第二个参数是只读权重视图。EmitC 将块大小和转置方向编码到权重视图类型，运行时第七个参数仍为 epilogue。
 旧签名的客户端和生成模块须重新构建。量化 MV 采用有符号 INT8 输入，输出为 INT8（140）或 FP16/FP32（138），不选择 HP。内层为 N 时选择 `perm_inner=true` 的 RVV 或标量产物。
 FP16 特化在 IME2/VLEN1024 目标上选择 false 布局，其他目标上选择 true 布局，与已编译的内核清单无关。
 FP32 按 NB=16 准备 true 布局。若加速产物不可用，下游内核选择在同一预备布局下回退至标量。
@@ -192,7 +192,8 @@ template <size_t element_bytes> void* spe_fill_n(void* dst, int64_t size, const 
 | `spe_col2im_2d_nc_common` | `spekernel_ext` | 是 | F16/F16、F16/F32、F32/F32、I32/I32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
 | `spe_conv2d_transpose_mmt4d_pack_weight` | `spekernel_ext` | 是 | FP16/FP32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
 | `spe_conv2d_transpose_finalize` | `spekernel_ext` | 是 | FP16/FP32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
-| `spe_direct_conv2d` | `spekernel` | 是 | 否 | 否 | 是 | [spe_direct_conv2d](#spe_direct_conv2d) |
+| `spe_direct_conv2d_quantize_v2` | `spekernel` | 是 | 否 | 是 | 是 | [Direct 量化](#spe_direct_conv2d_v2) |
+| `spe_direct_conv2d_v2` | `spekernel` | 是 | 否 | 否 | 是 | [spe_direct_conv2d_v2](#spe_direct_conv2d_v2) |
 | `spe_unary` | `spekernel` | 是 | 是 | 否 | 否 | [spe_unary](#spe_unary) |
 | `spe_unary`（Sigmoid/Swish 精确族） | `spekernel_ext` | 是 | 是 | 否 | 否 | [spe_unary 精确族](#spe_unary-精确族-sigmoidswish-spekernel_ext) |
 | `spe_binary` | `spekernel` | 是 | 是 | 否 | 否 | [spe_binary](#spe_binary) |
@@ -352,7 +353,7 @@ Col2im、权重打包和最终处理使用**元素步幅**，列数据行距按 
 |---|---:|---|
 | `spe_col2im_2d_nc<in_type,out_type,kh,kw,sh,sw>` | 14 | `acc`（读改写） |
 | `spe_col2im_2d_nc_common<in_type,out_type>` | 20 | `acc`（读改写） |
-| `spe_conv2d_transpose_mmt4d_pack_weight<T,nb,kb,perm_inner>` | 7 | `packed_weight` |
+| `spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>` | 7 | `packed_weight` |
 | `spe_conv2d_transpose_finalize<T>` | 9 | `output` |
 | `spe_conv2d_transpose_finalize_quantize` | 9 | `output` (i8) |
 | 公共 `spe_mmt4d_quantize_v2<...,NONE>` | 12 | `col`（i32） |
@@ -609,16 +610,16 @@ void spe_mmt4d_add_v2(lhs_type lhs, STATIC_RANGE_ARGS(lhs_stride, 2),
 
 ---
 
-<a id="spe_direct_conv2d"></a>
-## spe_direct_conv2d（scalar / ime2）
+<a id="spe_direct_conv2d_v2"></a>
+## spe_direct_conv2d_v2（scalar / ime2）
 
-RHS 指针可指向 DDR、分块局部暂存的 TCM 或整体准备好的 TCM，17 参数内核 ABI 不变。
+浮点和量化直调分别为 `spe_direct_conv2d_v2`、`spe_direct_conv2d_quantize_v2`，均以 A/B/C 三个视图传递基址。RHS 可驻留在 DDR、分块局部 TCM 或整组 TCM。
 DDR lowering 通过 `ParameterPointer` 应用以元素为单位的全局分组打包块偏移，然后将 `weight_offset` 的字节数传为零。
 局部块暂存传局部指针和零偏移，整体暂存或准备使用现有局部块字节偏移。因此绑定存储原点只应用一次。
 
 ### 通道坐标契约
 
-`LowerConv2dDirect` 保留 17 个运行时读参数。`n_start` 为当前卷积组内的逻辑输出 C，偏置和量化指针已选好该组切片。
+`LowerConv2dDirect` 使用 14 个运行时读参数，三个字节偏移分别折入视图。`n_start` 为当前卷积组内的逻辑输出 C，偏置和量化指针已选好该组切片。
 未分组卷积中它就是全局逻辑 C 坐标。
 
 DDR RHS 在 `ParameterPointer` 内通过 `ConvGroupWeightBlock` 选择全局打包块，传入零 `weight_offset`。
@@ -636,15 +637,10 @@ DDR RHS 在 `ParameterPointer` 内通过 `ConvGroupWeightBlock` 选择全局打�
 
 ```cpp
 // src/spine_kernel_ext/inc/spe_kernel_ext.h
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_mmt4d_pack_weight(void* weight,   // [oc, ic, kh, kw]
-                                  void* packed,   // [g, nc, kc, nb, kb] 或 [g, nc, kc, kb, nb]
-                                  int64_t ic,       // 每 group 输入通道（权重 dim1）
-                                  int64_t kh, int64_t kw,
-                                  int64_t oc,       // 全量输出通道（m 尾零填充守卫）
-                                  int64_t group,    // group 数
-                                  int64_t nc_start,  // group 内 N block 起始索引
-                                  int64_t nc_count); // group 内本次 pack 的 N block 数
+template<class Dst>
+void spe_conv2d_mmt4d_pack_weight(const typename Dst::raw_elem_t* weight, Dst packed,
+    int64_t ic, int64_t kh, int64_t kw, int64_t oc, int64_t group,
+    int64_t nc_start, int64_t nc_count, const typename Dst::raw_elem_t* pad);
 ```
 
 ### 参考实现
@@ -689,9 +685,9 @@ for g in [0, group):
   // constant_buffer is an executor-owned pointer table allocated through the same hook.
   void* arena = runtime->alloc_with_id_fn(runtime->executor_handle, 2000, <planned_arena_bytes>, 0);
   constant_buffer[<index>] = static_cast<unsigned char*>(arena) + <planned_offset_bytes>;
-  spe_conv2d_mmt4d_pack_weight<T, nb, kb, perm_inner>(
-      const_cast<void*>(weights[<weight_idx>]),
-      constant_buffer[<index>], ic, kh, kw, oc, group, 0, nc, &kSpinePackPadZero);
+  spe_conv2d_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>(
+      static_cast<const T*>(weights[<weight_idx>]),
+      Panel<T, nb, kb, perm_inner>::from_raw(constant_buffer[<index>]), ic, kh, kw, oc, group, 0, nc, nullptr);
   ```
 打包视图跨度为 `group * nc * kc * nb * kb * elem_bytes`（转置读取时不变）。
 内存池容量、对齐、偏移及初始化临时量的复用由 Bufferization 决定，内核调用不再决定分配大小。
@@ -1183,7 +1179,7 @@ for b in [0, nc):
 - 代码生成的 `SpineTileCompilerInit` 段使用同一结构化渲染器（HostArch）。
   目标指针已由公共序言按常量内存池的规划偏移绑定。
   ```cpp
-  spe_conv2d_dw_pack_weight<T>(const_cast<void*>(weights[<weight_idx>]),
+  spe_conv2d_dw_pack_weight<T>(static_cast<const T*>(weights[<weight_idx>]),
                                constant_buffer[<index>], ic, kh, kw, nb)
   ```
 

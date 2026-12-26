@@ -15,16 +15,19 @@
 #if defined(__riscv)
 #include "core/core.h"
 #include <riscv_vector.h>
+
 #endif
+
+using mlir::speir::spekernel_ext::Panel;
 
 namespace {
 namespace ext = mlir::speir::spekernel_ext;
 using Params  = mlir::speir::spekernel::spe_epilogue_params_t<float>;
-using Kernel  = void (*)(void *, void *, void *, void *, int64_t, int64_t, void *);
+using Vec     = Panel<const int8_t, 1, 1>;
 
 // Isolate the epilogue from the dot. The first correction needs 33 bits,
 // the other channels cancel exactly before applying bias and rounding.
-template <typename T> void VerifyMvEpilogue(Kernel kernel) {
+template <typename T, typename W, typename Kernel> void VerifyMvEpilogue(Kernel kernel) {
     constexpr auto max     = std::numeric_limits<int32_t>::max();
     constexpr auto inf     = std::numeric_limits<float>::infinity();
     int32_t        row     = max;
@@ -42,7 +45,7 @@ template <typename T> void VerifyMvEpilogue(Kernel kernel) {
     p.MinMaxClip.min_value         = -35;
     p.MinMaxClip.max_value         = 27;
     T y[8];
-    kernel(nullptr, nullptr, bias, y, 0, 8, &ep);
+    kernel(Vec(nullptr), W(nullptr), bias, y, 0, 8, &ep);
     if constexpr (std::is_same_v<T, int8_t>) {
         const int8_t expected[] = { -3, -7, -5, -7, -9, 27, -35, -7 };
         for (int i = 0; i < 8; ++i) {
@@ -61,13 +64,14 @@ template <typename T> void VerifyMvEpilogue(Kernel kernel) {
     cols[0]  = 5;
     scale[0] = 0x1.000002p0f;
     bias[0]  = -4.5f - 0x1p-21f;
-    kernel(nullptr, nullptr, bias, y, 0, 1, &ep);
+    kernel(Vec(nullptr), W(nullptr), bias, y, 0, 1, &ep);
     EXPECT_EQ(float(y[0]), (std::is_same_v<T, int8_t> ? -7.f : .5f));
 }
 
-template <typename T, int64_t NB, int64_t KB> void VerifyMv(Kernel kernel) {
-    kernel(nullptr, nullptr, nullptr, nullptr, 3, 0, nullptr);
-    VerifyMvEpilogue<T>(kernel);
+template <typename T, int64_t NB, int64_t KB, typename Kernel> void VerifyMv(Kernel kernel) {
+    using W = Panel<const int8_t, NB, KB>;
+    kernel(Vec(nullptr), W(nullptr), nullptr, nullptr, 3, 0, nullptr);
+    VerifyMvEpilogue<T, W>(kernel);
     for (const int64_t k : { 0, 1, 7, 8, 9, 15, 16, 17, 32, 33, 128, 129, 259, 131073 }) {
         // With -128 on both sides, the final case overflows a single int32 accumulator.
         const bool           large = k == 131073;
@@ -107,7 +111,7 @@ template <typename T, int64_t NB, int64_t KB> void VerifyMv(Kernel kernel) {
             p.MinMaxClip.max_value         = 27;
             const auto     guard           = static_cast<T>(93.f);
             std::vector<T> y(m + 2, guard);
-            kernel(x.data(), w.data(), mode == 2 ? override_bias.data() : nullptr, y.data() + 1, k, m, &ep);
+            kernel(Vec(x.data()), W(w.data()), mode == 2 ? override_bias.data() : nullptr, y.data() + 1, k, m, &ep);
             EXPECT_EQ(float(y.front()), 93.f);
             EXPECT_EQ(float(y.back()), 93.f);
             for (int64_t j = 0; j < m; ++j) {
@@ -124,13 +128,13 @@ template <typename T, int64_t NB, int64_t KB> void VerifyMv(Kernel kernel) {
     }
 }
 
-#define VERIFY_MV(NS, NB, KB)                                                                               \
-    VerifyMv<int8_t, NB, KB>(                                                                               \
-        ext::NS::spe_mv<int8_t, int8_t, int8_t, NB, KB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, false>); \
-    VerifyMv<float, NB, KB>(                                                                                \
-        ext::NS::spe_mv<int8_t, int8_t, float, NB, KB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT, false>);  \
-    VerifyMv<_spe_fp16_, NB, KB>(                                                                           \
-        ext::NS::spe_mv<int8_t, int8_t, _spe_fp16_, NB, KB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT, false>)
+#define VERIFY_MV(NS, NB, KB)                                                                                \
+    VerifyMv<int8_t, NB, KB>(                                                                                \
+        ext::NS::spe_mv_v2<Panel<const int8_t, NB, KB>, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>); \
+    VerifyMv<float, NB, KB>(                                                                                 \
+        ext::NS::spe_mv_v2<Panel<const int8_t, NB, KB>, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>);  \
+    VerifyMv<_spe_fp16_, NB, KB>(                                                                            \
+        ext::NS::spe_mv_v2<Panel<const int8_t, NB, KB>, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>)
 
 TEST(QuantizedMV, ScalarLayouts) {
     VERIFY_MV(scalar, 1, 1);

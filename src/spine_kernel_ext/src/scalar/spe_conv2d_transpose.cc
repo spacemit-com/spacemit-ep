@@ -6,14 +6,18 @@
 #include <cassert>
 
 namespace mlir::speir::spekernel_ext::scalar {
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_transpose_mmt4d_pack_weight(const T * weight,
-                                            T *       packed,
-                                            int64_t   ic,
-                                            int64_t   oc,
-                                            int64_t   kh,
-                                            int64_t   kw,
-                                            int64_t   group) {
+template <class Dst>
+void spe_conv2d_transpose_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                            Dst                              dst,
+                                            int64_t                          ic,
+                                            int64_t                          oc,
+                                            int64_t                          kh,
+                                            int64_t                          kw,
+                                            int64_t                          group) {
+    using T             = typename Dst::raw_elem_t;
+    constexpr size_t nb = Dst::logical_tile_r, kb = Dst::logical_tile_c;
+    auto *           packed     = dst.data();
+    constexpr bool   perm_inner = !spekernel::is_row_major_tile<Dst>;
     if (ic <= 0 || oc <= 0 || kh <= 0 || kw <= 0) {
         return;
     }
@@ -63,20 +67,10 @@ void spe_conv2d_transpose_finalize(const float *          acc,
     }
 }
 
-template void spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 32, 16, false>(const int8_t *,
-                                                                            int8_t *,
-                                                                            int64_t,
-                                                                            int64_t,
-                                                                            int64_t,
-                                                                            int64_t,
-                                                                            int64_t);
-template void spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 16, 8, false>(const int8_t *,
-                                                                           int8_t *,
-                                                                           int64_t,
-                                                                           int64_t,
-                                                                           int64_t,
-                                                                           int64_t,
-                                                                           int64_t);
+template decltype(spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>)
+    spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>;
+template decltype(spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 16, 8>>)
+    spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 16, 8>>;
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 32, false)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 32, true)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 16, true)

@@ -126,16 +126,27 @@ constexpr KernelDecl kKernelDecls[] = {
       "void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),\n"
       "    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t c, int64_t n, void * workspace);",
       SpeKernelScope::kSpeKernelExt },
-    { "spe_conv2d_direct_pack",
-      "template <typename T, size_t mb, size_t kb>\n"
-      "void spe_conv2d_direct_pack(void * data_im, void * data_col,\n"
-      "                            std::array<int64_t, 2> i_size, std::array<int64_t, 2> i_stride,\n"
-      "                            std::array<int64_t, 2> o_start, std::array<int64_t, 3> o_size,\n"
-      "                            int64_t pad_t, int64_t pad_l, int64_t input_channels, void * pad);" },
+    { "spe_direct_conv2d_pack",
+      "template <class Dst>\n"
+      "void spe_direct_conv2d_pack(const typename Dst::raw_elem_t * data_im,\n"
+      " Dst dst,\n"
+      " std::array<int64_t, 2> i_size,\n"
+      " std::array<int64_t, 2> i_stride,\n"
+      " std::array<int64_t, 2> o_start,\n"
+      " std::array<int64_t, 3> o_size,\n"
+      " int64_t pad_t,\n"
+      " int64_t pad_l,\n"
+      " int64_t input_channels,\n"
+      " const typename Dst::raw_elem_t * pad);" },
     { "spe_conv2d_transpose_mmt4d_pack_weight",
-      "template <typename T, size_t nb, size_t kb, bool perm_inner>\n"
-      "void spe_conv2d_transpose_mmt4d_pack_weight(const T* weight, T* packed,\n"
-      "    int64_t ic, int64_t oc, int64_t kh, int64_t kw, int64_t group);" },
+      "template <class Dst>\n"
+      "void spe_conv2d_transpose_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,\n"
+      " Dst dst,\n"
+      " int64_t ic,\n"
+      " int64_t oc,\n"
+      " int64_t kh,\n"
+      " int64_t kw,\n"
+      " int64_t group);" },
     { "spe_col2im_2d_nc",
       "template <typename in_type, typename out_type, size_t kh, size_t kw, size_t sh, size_t sw>\n"
       "void spe_col2im_2d_nc(const in_type* data_col, out_type* data_acc,\n"
@@ -213,10 +224,15 @@ constexpr KernelDecl kKernelDecls[] = {
       "                          int64_t valid_w_begin, int64_t valid_w_end, int64_t iw_stride,\n"
       "                          int64_t cin, int64_t oh, int64_t ow, int64_t oh_stride,\n"
       "                          int64_t ow_stride);" },
-    { "spe_mv",
-      "template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>\n"
-      "void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m,\n"
-      "            void * epilogue);" },
+    { "spe_mv_v2",
+      "template <class W, class Out, size_t epilogue_type>\n"
+      "void spe_mv_v2(mlir::speir::ConstPackedPtr<typename W::raw_elem_t, mlir::speir::Tile2D<1, 1>> vec_view,\n"
+      " W weight_view,\n"
+      " const typename MvBiasTrait<W>::type * bias,\n"
+      " Out * out,\n"
+      " int64_t k,\n"
+      " int64_t m,\n"
+      " void * epilogue);" },
     { "spe_resize2d_linear_nc",
       "template <typename T, size_t nb,\n"
       "          mlir::speir::spekernel::spe_resize_op_coordinate_mode coordinate_mode>\n"
@@ -235,15 +251,29 @@ constexpr KernelDecl kKernelDecls[] = {
       "                             std::array<int64_t, 2> o_start, std::array<int64_t, 2> o_size,\n"
       "                             std::array<int64_t, 2> i_stride, std::array<int64_t, 2> o_stride);" },
     { "spe_conv2d_mmt4d_pack_weight",
-      "template <typename T, size_t nb, size_t kb, bool perm_inner>\n"
-      "void spe_conv2d_mmt4d_pack_weight(void * weight, void * packed, int64_t ic, int64_t kh,\n"
-      "                                  int64_t kw, int64_t oc, int64_t group, int64_t nc_start,\n"
-      "                                  int64_t nc_count, void * pad);" },
-    { "spe_conv2d_direct_pack_weight",
-      "template <typename T, size_t nb, size_t kb>\n"
-      "void spe_conv2d_direct_pack_weight(void * weight, void * packed, int64_t oc, int64_t ic,\n"
-      "                                   int64_t kh, int64_t kw, int64_t group, int64_t nc_start,\n"
-      "                                   int64_t nc_count, void * pad);" },
+      "template <class Dst>\n"
+      "void spe_conv2d_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,\n"
+      " Dst dst,\n"
+      " int64_t ic, \n"
+      " int64_t kh,\n"
+      " int64_t kw,\n"
+      " int64_t oc, \n"
+      " int64_t group, \n"
+      " int64_t nc_start, \n"
+      " int64_t nc_count,\n"
+      " const typename Dst::raw_elem_t * pad);" },
+    { "spe_direct_conv2d_pack_weight",
+      "template <class Dst>\n"
+      "void spe_direct_conv2d_pack_weight(const typename Dst::raw_elem_t * weight,\n"
+      " Dst dst,\n"
+      " int64_t oc, \n"
+      " int64_t ic, \n"
+      " int64_t kh,\n"
+      " int64_t kw,\n"
+      " int64_t group, \n"
+      " int64_t nc_start, \n"
+      " int64_t nc_count,\n"
+      " const typename Dst::raw_elem_t * pad);" },
     { "spe_conv2d_dw_pack_weight",
       "template <typename T>\n"
       "void spe_conv2d_dw_pack_weight(void * weight, void * packed, int64_t ic, int64_t kh, int64_t kw,\n"
@@ -253,11 +283,18 @@ constexpr KernelDecl kKernelDecls[] = {
       "void spe_conv2d_gdw_pack_weight(void * weight, void * packed, int64_t ic, int64_t kh, int64_t kw,\n"
       "                                int64_t nb, int64_t multiplier);" },
     { "spe_conv2d_expand_mmt4d_pack_weight",
-      "template <typename T, size_t nb, size_t kb, bool perm_inner>\n"
-      "void spe_conv2d_expand_mmt4d_pack_weight(void * weight, void * packed, int64_t ic,\n"
-      "                                         int64_t ic_expand, int64_t kh, int64_t kw,\n"
-      "                                         int64_t kw_expand, int64_t oc, int64_t nc_start,\n"
-      "                                         int64_t nc_count, void * pad);" },
+      "template <class Dst>\n"
+      "void spe_conv2d_expand_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,\n"
+      " Dst dst,\n"
+      " int64_t ic,\n"
+      " int64_t ic_expand,\n"
+      " int64_t kh,\n"
+      " int64_t kw,\n"
+      " int64_t kw_expand,\n"
+      " int64_t oc,\n"
+      " int64_t nc_start,\n"
+      " int64_t nc_count,\n"
+      " const typename Dst::raw_elem_t * pad);" },
     { "spe_reduce_nc",
       "template <typename in_type, typename out_type, spe_reduce_op op>\n"
       "void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),\n"
@@ -327,6 +364,7 @@ std::string SpeKernelEmitCDecls(const std::vector<SpeKernelEmitCUse> & uses) {
     // Resize nearest-mode and logical/bitwise op tokens named by ext kernel templates.
     out +=
         "namespace mlir::speir::spekernel_ext {\n"
+        "template<class W> struct MvBiasTrait { using type=std::conditional_t<std::is_same_v<typename W::raw_elem_t,int8_t>,float,typename W::raw_elem_t>; };\n"
         "enum class spe_resize2d_nearest_mode : size_t {\n"
         "    NEAREST_MODE_FLOOR              = 0,\n"
         "    NEAREST_MODE_ROUND_PREFER_FLOOR = 1,\n"

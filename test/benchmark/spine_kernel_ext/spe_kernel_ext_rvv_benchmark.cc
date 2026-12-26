@@ -18,6 +18,8 @@
 #include "spe_kernel_ext.h"
 #include "spert_arch_info.h"
 
+using mlir::speir::spekernel_ext::Panel;
+
 namespace {
 
 constexpr size_t  kTargetSharedBytes    = 384 * 1024;
@@ -195,8 +197,8 @@ template <typename T, int64_t k> void SpeMv(benchmark::State & state) {
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
-                    mlir::speir::spekernel_ext::rvv::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_NONE, false>(
-                        vec, weight, bias, out, k, m, nullptr);
+                    mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_NONE>(
+                        Panel<const T, 1, 1>(vec), Panel<const T, 1, 1>(weight), bias, out, k, m, nullptr);
                 }
             });
         },
@@ -227,8 +229,8 @@ template <typename T, int64_t k> void SpeMvIme2Packed(benchmark::State & state) 
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kInnerCount; ++i) {
-                    mlir::speir::spekernel_ext::ime2::spe_mv<T, T, T, 32, 8, EPILOGUE_TYPE_NONE, false>(
-                        vec, weight, bias, out, k, m, nullptr);
+                    mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 32, 8>, T, EPILOGUE_TYPE_NONE>(
+                        Panel<const T, 1, 1>(vec), Panel<const T, 32, 8>(weight), bias, out, k, m, nullptr);
                 }
             });
         },
@@ -267,8 +269,8 @@ template <typename T, int64_t k> void SpeMvRvvPacked(benchmark::State & state) {
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
-                    mlir::speir::spekernel_ext::rvv::spe_mv<T, T, T, nb, 8, EPILOGUE_TYPE_NONE, true>(
-                        vec, weight, bias, out, k, m, nullptr);
+                    mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const T, nb, 8, true>, T, EPILOGUE_TYPE_NONE>(
+                        Panel<const T, 1, 1>(vec), Panel<const T, nb, 8, true>(weight), bias, out, k, m, nullptr);
                 }
             });
         },
@@ -294,8 +296,8 @@ template <typename T, int64_t k> void SpeMvIme2(benchmark::State & state) {
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kInnerCount; ++i) {
-                    mlir::speir::spekernel_ext::ime2::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_NONE, false>(
-                        vec, weight, bias, out, k, m, nullptr);
+                    mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_NONE>(
+                        Panel<const T, 1, 1>(vec), Panel<const T, 1, 1>(weight), bias, out, k, m, nullptr);
                 }
             });
         },
@@ -929,13 +931,15 @@ template <bool baseline> void SpeDirectPackInt8(benchmark::State & state) {
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
                     if constexpr (baseline) {
-                        mlir::speir::spekernel_ext::scalar::spe_conv2d_direct_pack<int8_t, 16, 16>(
-                            input, output, { ih, iw }, { iw * c, c }, { 0, 0 }, { kh, mc, kc }, 1, 1, c, &pad);
+                        mlir::speir::spekernel_ext::scalar::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>(
+                            input, Panel<int8_t, 16, 16>(output), { ih, iw }, { iw * c, c }, { 0, 0 }, { kh, mc, kc },
+                            1, 1, c, &pad);
                     }
 #if defined(SPACEMIT_SPEKERNEL_BENCH_IME2)
                     else {
-                        mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<int8_t, 16, 16>(
-                            input, output, { ih, iw }, { iw * c, c }, { 0, 0 }, { kh, mc, kc }, 1, 1, c, &pad);
+                        mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>(
+                            input, Panel<int8_t, 16, 16>(output), { ih, iw }, { iw * c, c }, { 0, 0 }, { kh, mc, kc },
+                            1, 1, c, &pad);
                     }
 #endif
                 }

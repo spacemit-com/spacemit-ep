@@ -7,6 +7,8 @@
 #include <limits>
 #include <vector>
 
+using mlir::speir::spekernel_ext::Panel;
+
 namespace {
 namespace ext = mlir::speir::spekernel_ext;
 
@@ -46,7 +48,7 @@ template <typename T, int MB> void CheckPackedSamples(int64_t channels) {
     const int64_t blocks = (channels + KB - 1) / KB;
     const auto    check  = [&](auto pack) {
         std::vector<T> actual(blocks * MB * KB + 2, T(-99.f));
-        pack(x.data(), d.data(), g, 1, 5, actual.data() + 1);
+        pack(x.data(), d.data(), g, 1, 5, Panel<T, MB, KB>(actual.data() + 1));
         EXPECT_EQ(float(actual.front()), -99.f);
         EXPECT_EQ(float(actual.back()), -99.f);
         for (int r = 0; r < MB; ++r) {
@@ -68,9 +70,9 @@ template <typename T, int MB> void CheckPackedSamples(int64_t channels) {
             }
         }
     };
-    check(ext::scalar::spe_deform_im2col_pack_2d<T, MB, KB>);
+    check(ext::scalar::spe_deform_im2col_pack_2d<Panel<T, MB, KB>>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-    check(ext::rvv::spe_deform_im2col_pack_2d<T, MB, KB>);
+    check(ext::rvv::spe_deform_im2col_pack_2d<Panel<T, MB, KB>>);
 #endif
 }
 

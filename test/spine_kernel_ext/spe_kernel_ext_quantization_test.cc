@@ -20,7 +20,10 @@
 #include "spert_arch_info.h"
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include "core/core.h"
+
 #endif
+
+using mlir::speir::spekernel_ext::Panel;
 
 namespace {
 namespace scalar = mlir::speir::spekernel_ext::scalar;
@@ -459,8 +462,9 @@ TEST(SpeKernelExtQuantizationTest, MatrixVectorPackedTailUsesF32BiasAndSeparateO
     epi.parameters.ReQuantAndDeQuant.zero_point = 3;
     epi.parameters.MinMaxClip.min_value         = -128;
     epi.parameters.MinMaxClip.max_value         = 127;
-    scalar::spe_mv<int8_t, int8_t, int8_t, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, false>(
-        vec.data(), packed.data(), bias.data(), output.data(), k, m, &epi);
+    scalar::spe_mv_v2<Panel<const int8_t, 32, 16>, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+        Panel<const int8_t, 1, 1>(vec.data()), Panel<const int8_t, 32, 16>(packed.data()), bias.data(), output.data(),
+        k, m, &epi);
     for (int j = 0; j < m; ++j) {
         int sum = 0;
         for (int i = 0; i < k; ++i) {
@@ -482,10 +486,11 @@ template <int stride> void CheckDirectConv() {
         weights[i] = i % 5 - 2;
     }
     int8_t feature_zp = -2, weight_zp = 0;
-    scalar::spe_conv2d_direct_pack_weight<int8_t, nb, kb>(weights.data(), packed.data(), oc, ic, kh, kw, 1, 0, 1,
-                                                          &weight_zp);
-    scalar::spe_conv2d_direct_pack<int8_t, mb, kb>(input.data(), feature.data(), { ih, iw }, { iw * ic, ic }, { 0, 0 },
-                                                   { kh, mc, 1 }, 1, 1, ic, &feature_zp);
+    scalar::spe_direct_conv2d_pack_weight<Panel<int8_t, nb, kb>>(weights.data(), Panel<int8_t, nb, kb>(packed.data()),
+                                                                 oc, ic, kh, kw, 1, 0, 1, &weight_zp);
+    scalar::spe_direct_conv2d_pack<Panel<int8_t, mb, kb>>(input.data(), Panel<int8_t, mb, kb>(feature.data()),
+                                                          { ih, iw }, { iw * ic, ic }, { 0, 0 }, { kh, mc, 1 }, 1, 1,
+                                                          ic, &feature_zp);
     std::vector<int32_t> correction(nb);
     scalar::spe_colsum<int8_t>(packed.data(), correction.data(), { 1, 1, 9, nb, kb }, 9 * nb * kb, nb, nb, feature_zp);
     std::vector<float>           scales(nb, 0.125f), bias(nb, 0.5f);
@@ -499,12 +504,12 @@ template <int stride> void CheckDirectConv() {
     epi.parameters.AddBias.bias_stride_0            = nb * 4;
     epi.parameters.MinMaxClip.min_value             = -128;
     epi.parameters.MinMaxClip.max_value             = 127;
-    mlir::speir::spekernel::scalar::spe_direct_conv2d_quantize_channel<
-        int8_t, int8_t, int8_t, mlir::speir::spekernel::spe_kernel_block_m16n32k16, 1, 3, 3, stride, stride, 1, 1,
+    mlir::speir::spekernel::scalar::spe_direct_conv2d_quantize_v2<
+        Panel<const int8_t, mb, kb>, Panel<const int8_t, nb, kb>, Panel<int8_t, 1, 1>, 1, 3, 3, stride, stride, 1, 1,
         EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
-        feature.data(), 0, { 3 * mc * mb * kb, mc * mb * kb, mb * kb, mb * kb }, packed.data(), 0,
-        { 9 * nb * kb, 9 * nb * kb, 3 * nb * kb, nb * kb }, output.data(), 1, { m * (oc + 2), m * (oc + 2), oc + 2 }, 1,
-        1, m, oc, ic, 0, 0, &epi);
+        Panel<const int8_t, mb, kb>(feature.data()), { 3 * mc * mb * kb, mc * mb * kb, mb * kb, mb * kb },
+        Panel<const int8_t, nb, kb>(packed.data()), { 9 * nb * kb, 9 * nb * kb, 3 * nb * kb, nb * kb },
+        Panel<int8_t, 1, 1>(output.data() + 1), { m * (oc + 2), m * (oc + 2), oc + 2 }, 1, 1, m, oc, ic, 0, 0, &epi);
     for (int x = 0; x < m; ++x) {
         for (int c = 0; c < oc; ++c) {
             int sum = 0;
@@ -631,8 +636,9 @@ TEST(QuantizedKernelTest, K1DirectFeaturePackingFillsFullPhysicalTailPanels) {
         input[i] = int8_t(i - 6);
     }
     std::vector<int8_t> output(mc * kc * mb * kb + 2, 77);
-    scalar::spe_conv2d_direct_pack<int8_t, mb, kb>(input.data(), output.data() + 1, { 1, 1 }, { channels, channels },
-                                                   { 0, 0 }, { 1, mc, kc }, 0, 1, channels, &pad);
+    scalar::spe_direct_conv2d_pack<Panel<int8_t, mb, kb>>(input.data(), Panel<int8_t, mb, kb>(output.data() + 1),
+                                                          { 1, 1 }, { channels, channels }, { 0, 0 }, { 1, mc, kc }, 0,
+                                                          1, channels, &pad);
     for (int x = 0; x < mc * mb; ++x) {
         for (int c = 0; c < kc * kb; ++c) {
             const auto offset = (((x / mb) * kc + c / kb) * mb + x % mb) * kb + c % kb;
@@ -666,8 +672,9 @@ TEST(QuantizedKernelTest, DirectFeaturePackFillsWindowsWithoutReadableInput) {
         SCOPED_TRACE(::testing::Message()
                      << "input=" << w.ih << "," << w.iw << "," << w.ic << " start=" << w.start_h << "," << w.start_w);
         std::vector<int8_t> actual(expected.size(), 99);
-        scalar::spe_conv2d_direct_pack<int8_t, mb, kb>(nullptr, actual.data() + 1, { w.ih, w.iw }, { 31, 9 },
-                                                       { w.start_h, w.start_w }, { kh, mc, kc }, 0, 0, w.ic, &pad);
+        scalar::spe_direct_conv2d_pack<Panel<int8_t, mb, kb>>(nullptr, Panel<int8_t, mb, kb>(actual.data() + 1),
+                                                              { w.ih, w.iw }, { 31, 9 }, { w.start_h, w.start_w },
+                                                              { kh, mc, kc }, 0, 0, w.ic, &pad);
         ASSERT_EQ(actual, expected);
     }
 }
@@ -676,8 +683,8 @@ TEST(QuantizedKernelTest, DirectFeaturePackAllowsNullBuffersForEmptyOutput) {
     for (size_t axis = 0; axis < 3; ++axis) {
         std::array<int64_t, 3> size{ 2, 2, 1 };
         size[axis] = 0;
-        scalar::spe_conv2d_direct_pack<int8_t, 8, 8>(nullptr, nullptr, { 2, 3 }, { 31, 9 }, { 0, 0 }, size, 0, 0, 4,
-                                                     nullptr);
+        scalar::spe_direct_conv2d_pack<Panel<int8_t, 8, 8>>(nullptr, Panel<int8_t, 8, 8>(nullptr), { 2, 3 }, { 31, 9 },
+                                                            { 0, 0 }, size, 0, 0, 4, nullptr);
     }
 }
 

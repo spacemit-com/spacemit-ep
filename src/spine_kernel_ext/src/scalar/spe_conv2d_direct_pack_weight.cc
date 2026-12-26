@@ -4,12 +4,12 @@
 // Pack a conv2d weight [oc, ic, kh, kw] into the direct-conv rhs layout
 // [g, nc, kc, kh, kw, nb, kb] for pd_op.conv2d_direct_pack_weight.
 //
-// Direct conv (spe_direct_conv2d) keeps kh/kw as INDEPENDENT sliding
+// Direct conv (spe_direct_conv2d_v2) keeps kh/kw as INDEPENDENT sliding
 // dimensions instead of folding them into the reduction axis (as
 // im2col+mmt4d does). Its reduction axis is k = ic, so the weight's kc block
 // indexes the INPUT CHANNELS (kc = ceil(ic/kb)), and the [kh, kw] planes are
 // retained between kc and the inner [nb, kb] tile. This is exactly the rhs
-// layout the scalar/ime2 `spe_direct_conv2d` consumes (see
+// layout the scalar/ime2 `spe_direct_conv2d_v2` consumes (see
 // thirdparty/spine-kernel/benchmarks/kernels/bench_direct_conv2d.cc for the
 // authoritative stride derivation):
 //
@@ -31,6 +31,7 @@
 // `nc*kc*kh*kw*nb*kb` block. nc and kc are per-group block counts, so a
 // consumer selects a block as `g*nc + (oc % ocg)/nb`, never `oc/nb`.
 
+#include <algorithm>
 #include <cstdint>
 
 #include "spe_kernel_ext.h"
@@ -38,59 +39,57 @@
 namespace mlir::speir::spekernel_ext {
 namespace scalar {
 
-template <typename T, size_t nb, size_t kb>
-inline void spe_conv2d_direct_pack_weight(void *  weight,  // [oc, ic, kh, kw]
-                                          void *  packed,  // [g, nc, kc, kh, kw, nb, kb]
-                                          int64_t oc,      // FULL output channels (m-tail zero-pad guard)
-                                          int64_t ic,      // per-group input channels (weight dim 1)
-                                          int64_t kh,
-                                          int64_t kw,
-                                          int64_t group,     // number of groups
-                                          int64_t nc_start,  // per-group N block index (within [0, nc))
-                                          int64_t nc_count,
-                                          void *  pad) {
-    const T *     w           = static_cast<const T *>(weight);
-    T *           p           = static_cast<T *>(packed);
-    const int64_t kc          = (ic + kb - 1) / kb;
-    const int64_t ocg         = oc / group;
-    const int64_t nc          = (ocg + nb - 1) / nb;
-    const T       pad_value   = pad == nullptr ? T{ 0 } : *static_cast<const T *>(pad);
-    const int64_t group_numel = nc * kc * kh * kw * static_cast<int64_t>(nb) * static_cast<int64_t>(kb);
+template <class Dst>
+void spe_direct_conv2d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                   Dst                              dst,
+                                   int64_t oc,  // full output-channel count (m-tail zero-pad guard)
+                                   int64_t ic,  // per-group input channels (weight dim 1)
+                                   int64_t kh,
+                                   int64_t kw,
+                                   int64_t group,     // number of groups
+                                   int64_t nc_start,  // per-group N block index
+                                   int64_t nc_count,
+                                   const typename Dst::raw_elem_t * pad) {
+    using T              = typename Dst::raw_elem_t;
+    constexpr int64_t nb = Dst::logical_tile_r, kb = Dst::logical_tile_c;
+    if (nc_count <= 0 || ic <= 0 || oc <= 0 || kh <= 0 || kw <= 0) {
+        return;
+    }
+    const int64_t ocg = oc / group, taps = kh * kw;
+    const int64_t nc = (ocg + nb - 1) / nb, kc = (ic + kb - 1) / kb;
+    const T       fill = pad ? *pad : T{ 0 };
     for (int64_t g = 0; g < group; ++g) {
-        const T * wg = w + g * ocg * ic * kh * kw;
-        T *       pg = p + g * group_numel;
+        // nc_start selects the source slice. The caller positions dst at its
+        // first output block. The group pitch still spans the entire group.
+        auto * tile = dst.data() + g * nc * kc * taps * nb * kb;
         for (int64_t nci = 0; nci < nc_count; ++nci) {
-            const int64_t nc_block = nc_start + nci;
-            for (int64_t nbi = 0; nbi < static_cast<int64_t>(nb); ++nbi) {
-                const int64_t oc_i = nc_block * nb + nbi;
-                for (int64_t kci = 0; kci < kc; ++kci) {
-                    for (int64_t kbi = 0; kbi < static_cast<int64_t>(kb); ++kbi) {
-                        const int64_t ic_i = kci * kb + kbi;
-                        for (int64_t khi = 0; khi < kh; ++khi) {
-                            for (int64_t kwi = 0; kwi < kw; ++kwi) {
-                                T val = pad_value;
-                                if (oc_i < ocg && ic_i < ic) {
-                                    val = wg[((oc_i * ic + ic_i) * kh + khi) * kw + kwi];
-                                }
-                                pg[((((nci * kc + kci) * kh + khi) * kw + kwi) * nb + nbi) * kb + kbi] = val;
-                            }
+            const int64_t first = (nc_start + nci) * nb;
+            const int64_t rows  = std::clamp<int64_t>(ocg - first, 0, nb);
+            for (int64_t kci = 0; kci < kc; ++kci) {
+                const int64_t cols = std::min(kb, ic - kci * kb);
+                for (int64_t tap = 0; tap < taps; ++tap) {
+                    for (int64_t ni = 0; ni < rows; ++ni) {
+                        const T * src = weight + ((g * ocg + first + ni) * ic + kci * kb) * taps + tap;
+                        for (int64_t ki = 0; ki < cols; ++ki) {
+                            tile[ki] = src[ki * taps];
                         }
+                        std::fill_n(tile + cols, kb - cols, fill);
+                        tile += kb;
                     }
+                    tile = std::fill_n(tile, (nb - rows) * kb, fill);
                 }
             }
         }
     }
 }
 
+#define INSTANTIATE_DIRECT_WEIGHT(T, NB, KB)                       \
+    template void spe_direct_conv2d_pack_weight<Panel<T, NB, KB>>( \
+        const T *, Panel<T, NB, KB>, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, const T *)
+INSTANTIATE_DIRECT_WEIGHT(_spe_fp16_, 32, 8);
+INSTANTIATE_DIRECT_WEIGHT(int8_t, 32, 16);
+INSTANTIATE_DIRECT_WEIGHT(int8_t, 16, 8);
+#undef INSTANTIATE_DIRECT_WEIGHT
+
 }  // namespace scalar
 }  // namespace mlir::speir::spekernel_ext
-
-#define SPINE_INSTANTIATE_CONV2D_DIRECT_PACK_WEIGHT(T, NB, KB)                                  \
-    template void mlir::speir::spekernel_ext::scalar::spe_conv2d_direct_pack_weight<T, NB, KB>( \
-        void *, void *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void *)
-
-SPINE_INSTANTIATE_CONV2D_DIRECT_PACK_WEIGHT(_spe_fp16_, 32, 8);
-SPINE_INSTANTIATE_CONV2D_DIRECT_PACK_WEIGHT(int8_t, 32, 16);
-SPINE_INSTANTIATE_CONV2D_DIRECT_PACK_WEIGHT(int8_t, 16, 8);
-
-#undef SPINE_INSTANTIATE_CONV2D_DIRECT_PACK_WEIGHT

@@ -27,9 +27,21 @@
 namespace mlir::speir::spekernel_ext {
 namespace scalar {
 
-template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
-    using T = Lhs;
+template <class W, class Out, size_t epilogue_type>
+void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
+               W                                                    weight_view,
+               const MvBias<W> *                                    bias,
+               Out *                                                out,
+               int64_t                                              k,
+               int64_t                                              m,
+               void *                                               epilogue) {
+    using Lhs           = typename W::raw_elem_t;
+    using Rhs           = Lhs;
+    constexpr size_t nb = W::logical_tile_r, kb = W::logical_tile_c;
+    constexpr bool   perm_inner = !spekernel::is_row_major_tile<W>;
+    const auto *     vec        = vec_view.data();
+    const auto *     weight     = weight_view.data();
+    using T                     = Lhs;
     static_assert(std::is_same_v<T, Rhs>);
     if constexpr (std::is_same_v<T, int8_t>) {
         static_assert(!perm_inner &&
@@ -132,9 +144,11 @@ void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64
 }  // namespace scalar
 }  // namespace mlir::speir::spekernel_ext
 
-#define INSTANTIATE_SCALAR_MV(type, nbv, kbv, epi, perm)                                             \
-    template void mlir::speir::spekernel_ext::scalar::spe_mv<type, type, type, nbv, kbv, epi, perm>( \
-        void *, void *, void *, void *, int64_t, int64_t, void *);
+#define INSTANTIATE_SCALAR_MV(type, nbv, kbv, epi, perm)                                                             \
+    template decltype(mlir::speir::spekernel_ext::scalar::spe_mv_v2<                                                 \
+                      mlir::speir::spekernel_ext::Panel<const type, nbv, kbv, perm>, type, epi>)                     \
+        mlir::speir::spekernel_ext::scalar::spe_mv_v2<mlir::speir::spekernel_ext::Panel<const type, nbv, kbv, perm>, \
+                                                      type, epi>;
 
 INSTANTIATE_SCALAR_MV(float, 1, 1, EPILOGUE_TYPE_NONE, false)
 INSTANTIATE_SCALAR_MV(float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false)

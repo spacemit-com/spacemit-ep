@@ -118,8 +118,11 @@ std::vector<EntryCase> AllRegisteredCases() {
         { "spe.semantic", std::string("pd_op.mean") }
     };
 
-    const std::string kMvDef  = "float, float, float, 1, 1, EPILOGUE_TYPE_NONE, false";
-    const std::string kMvExp  = "int8_t, uint8_t, int64_t, 17, 19, EPILOGUE_TYPE_MINMAXCLIP_REQUANT, true";
+    const std::string kMvDef =
+        "mlir::speir::ConstPackedPtr<float, mlir::speir::Tile2D<1, 1>>, float, EPILOGUE_TYPE_NONE";
+    const std::string kMvExp =
+        "mlir::speir::ConstPackedPtr<uint8_t, mlir::speir::Tile2D_T<17, 19>>, int64_t, "
+        "EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
     const std::string kWinDef = "float, 1, 1, 1, 1, 1, 1, 1, EPILOGUE_TYPE_NONE";
     const std::string kWinExp = "_spe_fp16_, 17, 5, 7, 2, 3, 4, 6, EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
     const std::string kMmtDef =
@@ -131,11 +134,15 @@ std::vector<EntryCase> AllRegisteredCases() {
         "mlir::speir::ConstPackedPtr<uint8_t, mlir::speir::Tile2D_T<17, 19>>, "
         "mlir::speir::PackedPtr<int64_t, mlir::speir::Tile2D<1, 1>>, EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
     const std::string kDirDef =
-        "float, float, float, spe_kernel_block_m16n1k1, 1, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP";
+        "mlir::speir::ConstPackedPtr<float, mlir::speir::Tile2D<16, 1>>, mlir::speir::ConstPackedPtr<float, "
+        "mlir::speir::Tile2D<1, 1>>, mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>, 1, 3, 3, 1, 1, 1, 1, "
+        "EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP";
     const std::string kDirExp =
-        "int8_t, uint8_t, int64_t, spe_kernel_block_m32n17k19, 1, 5, 7, 2, 3, 1, 1, EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
-    const std::string kPackWDef = "float, 1, 1, false";
-    const std::string kPackWExp = "_spe_fp16_, 17, 19, true";
+        "mlir::speir::ConstPackedPtr<int8_t, mlir::speir::Tile2D<32, 19>>, mlir::speir::ConstPackedPtr<uint8_t, "
+        "mlir::speir::Tile2D<17, 19>>, mlir::speir::PackedPtr<int64_t, mlir::speir::Tile2D<1, 1>>, 1, 5, 7, 2, 3, 1, "
+        "1, EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
+    const std::string kPackWDef = "mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>";
+    const std::string kPackWExp = "mlir::speir::PackedPtr<_spe_fp16_, mlir::speir::Tile2D_T<17, 19>>";
 
     return {
         // spekernel_ext entries (ordered to mirror kEntries)
@@ -257,10 +264,10 @@ std::vector<EntryCase> AllRegisteredCases() {
         { "spekernel_ext", "spe_softmax_cn",                         false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel",     "spe_mmt4d_v2",                           false, {},              kMmtDef,                                  {},              kMmtExp                                          },
         { "spekernel",     "spe_mmt4d_add_v2",                       false, {},              kMmtDef,                                  {},              kMmtExp                                          },
-        { "spekernel",     "spe_direct_conv2d",                      false, {},              kDirDef,                                  {},              kDirExp                                          },
+        { "spekernel",     "spe_direct_conv2d_v2",                   false, {},              kDirDef,                                  {},              kDirExp                                          },
         { "spekernel",     "spe_mmt4d_quantize_v2",                  false, {},              kMmtDef,                                  {},              kMmtExp                                          },
         { "spekernel",     "spe_mmt4d_add_quantize_v2",              false, {},              kMmtDef,                                  {},              kMmtExp                                          },
-        { "spekernel",     "spe_direct_conv2d_quantize_channel",     false, {},              kDirDef,                                  {},              kDirExp                                          },
+        { "spekernel",     "spe_direct_conv2d_quantize_v2",          false, {},              kDirDef,                                  {},              kDirExp                                          },
         { "spekernel",     "spe_quantize",                           false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
         { "spekernel",
          "spe_quantize_with_scale_type",                             false,
@@ -284,7 +291,11 @@ std::vector<EntryCase> AllRegisteredCases() {
         { "spekernel_ext", "spe_col_scale",                          false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
         { "spekernel_ext", "spe_colsum",                             false, {},              "float, int32_t",                         {},              "_spe_fp16_, int64_t"                            },
         { "spekernel_ext", "spe_pool2d_avg_quantize_nc",             false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
-        { "spekernel_ext", "spe_conv2d_direct_pack",                 false, {},              "float, 16, 8",                           {},              "_spe_fp16_, 32, 19"                             },
+        { "spekernel_ext",
+         "spe_direct_conv2d_pack",                                   false,
+         {},
+         "mlir::speir::PackedPtr<float, mlir::speir::Tile2D<16, 8>>",                                                                  {},
+         "mlir::speir::PackedPtr<_spe_fp16_, mlir::speir::Tile2D<32, 19>>"                                                                                                                               },
         { "spekernel_ext", "spe_im2col_2d_nc",                       false, {},              "float, 1, 1, 1, 1",                      {},              "_spe_fp16_, 5, 7, 2, 3"                         },
         { "spekernel_ext", "spe_im2col_2d_nc_common",                false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel_ext", "spe_conv2d_dw_nc",                       false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
@@ -300,7 +311,7 @@ std::vector<EntryCase> AllRegisteredCases() {
          "_spe_fp16_, 17, 8, EPILOGUE_TYPE_MINMAXCLIP_REQUANT"                                                                                                                                           },
         { "spekernel_ext", "spe_pool2d_avg_nc",                      false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
         { "spekernel_ext", "spe_pool2d_max_nc",                      false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
-        { "spekernel_ext", "spe_mv",                                 false, epi_none,        kMvDef,                                   {},              kMvExp                                           },
+        { "spekernel_ext", "spe_mv_v2",                              false, epi_none,        kMvDef,                                   {},              kMvExp                                           },
         { "spekernel_ext", "spe_reduce_nc",                          false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",
          sem_reduce_exp,                                                                                                                                "_spe_fp16_, int64_t, spe_reduce_op::ReduceMean" },
         { "spekernel_ext", "spe_reduce_cn",                          false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",
@@ -329,7 +340,11 @@ std::vector<EntryCase> AllRegisteredCases() {
           "mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR"                                                                                                       },
         { "spekernel_ext", "spe_conv2d_mmt4d_pack_weight",           false, {},              kPackWDef,                                {},              kPackWExp                                        },
         { "spekernel_ext", "spe_conv2d_expand_mmt4d_pack_weight",    false, {},              kPackWDef,                                {},              kPackWExp                                        },
-        { "spekernel_ext", "spe_conv2d_direct_pack_weight",          false, {},              "float, 1, 1",                            {},              "_spe_fp16_, 17, 19"                             },
+        { "spekernel_ext",
+         "spe_direct_conv2d_pack_weight",                            false,
+         {},
+         "mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>",                                                                   {},
+         "mlir::speir::PackedPtr<_spe_fp16_, mlir::speir::Tile2D<17, 19>>"                                                                                                                               },
         { "spekernel_ext", "spe_conv2d_dw_pack_weight",              false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel_ext", "spe_conv2d_gdw_pack_weight",             false, {},              "float",                                  {},              "_spe_fp16_"                                     },
     };
@@ -560,14 +575,14 @@ TEST(KernelAbiTemplateTest, SubtleDefaultsEmptyOverridesAndEpilogueAsymmetry) {
     // EpilogueToken fallback asymmetry: absent spe.epilogue_type throws (fallback=0) on window/dw/gdw/mv,
     // while succeeding with EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP on mmt4d/direct_conv2d.
     for (const char * fn : { "spe_pool2d_avg_quantize_nc", "spe_pool2d_avg_nc", "spe_pool2d_max_nc", "spe_conv2d_dw_nc",
-                             "spe_conv2d_dw_nc_common", "spe_conv2d_gdw_nc", "spe_mv" }) {
+                             "spe_conv2d_dw_nc_common", "spe_conv2d_gdw_nc", "spe_mv_v2" }) {
         const ir::Expr call = MakeRawCall(fn, {
                                                   { "spe.name_space", std::string("spekernel_ext") }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(call.As<ir::Call>()); }, "unsupported SPE epilogue type 0");
     }
     for (const char * fn : { "spe_mmt4d_v2", "spe_mmt4d_add_v2", "spe_mmt4d_quantize_v2", "spe_mmt4d_add_quantize_v2",
-                             "spe_direct_conv2d", "spe_direct_conv2d_quantize_channel" }) {
+                             "spe_direct_conv2d_v2", "spe_direct_conv2d_quantize_v2" }) {
         const ir::Expr call = MakeRawCall(fn, {
                                                   { "spe.name_space", std::string("spekernel") }
         });

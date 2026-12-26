@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/spine_compute_packed_kernels.h"
 
+#include "backend/default/impl/native_kernel_utils.h"
 #include "spacemit_ep_core.h"
+#include "spe_kernel_artifacts.h"
+#include "spe_kernel_ext.h"
 
 namespace spacemit::operator_impl::detail {
 namespace {
@@ -148,6 +151,98 @@ std::type_index PackTileLayout(DLDataType dtype, int64_t rows, int64_t cols, boo
         }
     }
     return typeid(void);
+}
+
+namespace {
+namespace ext       = mlir::speir::spekernel_ext;
+namespace artifacts = cinn::backends;
+
+template <class W, auto Kernel>
+void FloatMvEntry(const void * vec,
+                  const void * weight,
+                  const void * bias,
+                  void *       out,
+                  int64_t      k,
+                  int64_t      m,
+                  void *       epilogue) {
+    using T = typename W::raw_elem_t;
+    Kernel(ext::Panel<const T, 1, 1>::from_raw(vec), W::from_raw(weight), static_cast<const T *>(bias),
+           static_cast<T *>(out), k, m, epilogue);
+}
+
+template <int MB, int NB, int KB> std::type_index DirectInt8Operands(DLDataType output) {
+    using A = ConstPackedPtr<int8_t, Tile2D<MB, KB>>;
+    using B = ConstPackedPtr<int8_t, Tile2D<NB, KB>>;
+    if (output == core::dtype::kInt8) {
+        return typeid(sk::spe_mmt4d_operands_t<A, B, PackedPtr<int8_t, Tile2D<1, 1>>>);
+    }
+    if (output == core::dtype::kFloat16) {
+        return typeid(sk::spe_mmt4d_operands_t<A, B, PackedPtr<_spe_fp16_, Tile2D<1, 1>>>);
+    }
+    if (output == core::dtype::kFloat32) {
+        return typeid(sk::spe_mmt4d_operands_t<A, B, PackedPtr<float, Tile2D<1, 1>>>);
+    }
+    return typeid(void);
+}
+
+template <class W> Mv BindFloatMv(artifacts::SpeKernelArch selected) {
+    using T = typename W::raw_elem_t;
+#ifdef SPINE_OPERATOR_IMPL_HAS_IME2
+    if constexpr (std::is_same_v<T, _spe_fp16_> && sk::is_row_major_tile<W>) {
+        if (selected == artifacts::SpeKernelArch::kIme2) {
+            return FloatMvEntry<W, ext::ime2::spe_mv_v2<W, T, EPILOGUE_TYPE_NONE>>;
+        }
+    }
+#endif
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+    if constexpr (sk::is_dense_tile<W> || sk::is_col_major_tile<W>) {
+        if (selected == artifacts::SpeKernelArch::kRvv) {
+            return FloatMvEntry<W, ext::rvv::spe_mv_v2<W, T, EPILOGUE_TYPE_NONE>>;
+        }
+    }
+#endif
+    SPINE_EXPECT(selected == artifacts::SpeKernelArch::kScalar, "Default MV artifact unavailable");
+    return FloatMvEntry<W, ext::scalar::spe_mv_v2<W, T, EPILOGUE_TYPE_NONE>>;
+}
+
+}  // namespace
+
+Mv SelectFloatMv(uint64_t arch, DLDataType r_dtype, bool packed, int64_t nb, int64_t kb, bool perm_inner) {
+    const int  id = static_cast<int>(r_dtype == core::dtype::kFloat16 ? artifacts::SpeKernelDType::kFloat16 :
+                                                                        artifacts::SpeKernelDType::kFloat32);
+    const auto selected =
+        artifacts::SelectSpeMvNs(arch, id, id, id, EPILOGUE_TYPE_NONE, packed ? nb : 1, packed ? kb : 1, perm_inner)
+            .arch;
+    if (r_dtype == core::dtype::kFloat32) {
+        return packed ? BindFloatMv<ext::Panel<const float, 16, 8, true>>(selected) :
+                        BindFloatMv<ext::Panel<const float, 1, 1>>(selected);
+    }
+    return perm_inner ? BindFloatMv<ext::Panel<const _spe_fp16_, 32, 8, true>>(selected) :
+           packed     ? BindFloatMv<ext::Panel<const _spe_fp16_, 32, 8>>(selected) :
+                        BindFloatMv<ext::Panel<const _spe_fp16_, 1, 1>>(selected);
+}
+
+sk::spe_direct_conv2d_function_def SelectDirectKernel(uint64_t                   arch,
+                                                      DLDataType                 input,
+                                                      DLDataType                 output,
+                                                      const std::array<int, 3> & block,
+                                                      const std::array<int, 2> & kernel,
+                                                      const std::array<int, 2> & strides,
+                                                      size_t                     flags) {
+    if (input == core::dtype::kFloat16 && output == input && block == std::array<int, 3>{ 16, 32, 8 }) {
+        return sk::get_spe_direct_conv2d_function_v2<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                     ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                                     PackedPtr<_spe_fp16_, Tile2D<1, 1>>>(arch, 1, kernel, strides,
+                                                                                          { 1, 1 }, flags);
+    }
+    if (input != core::dtype::kInt8) {
+        return nullptr;
+    }
+    const std::type_index operands = block == std::array<int, 3>{ 8, 16, 8 } ? DirectInt8Operands<8, 16, 8>(output) :
+                                     block == std::array<int, 3>{ 16, 32, 16 } ?
+                                                                               DirectInt8Operands<16, 32, 16>(output) :
+                                                                               typeid(void);
+    return sk::get_spe_direct_conv2d_quantize_function_v2(arch, operands, 1, kernel, strides, { 1, 1 }, flags);
 }
 
 // PIR stores block dimensions, including blocks emitted by older planners. The kernel factory
