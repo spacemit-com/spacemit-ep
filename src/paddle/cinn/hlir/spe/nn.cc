@@ -1873,8 +1873,8 @@ ir::stmt::BlockRef LowerConv2dDirect(const OpTileInvocation & invocation, const 
         // The direct kernel's H loop slides over the packed input-row slab, so
         // one call may cover the H macro step selected by the access cost.
         const int epilogue = static_cast<int>(conv.epilogue());
-        const ir::Expr min_arg = EpilogueBoundExpr(minb, dtype, true);
-        const ir::Expr max_arg = EpilogueBoundExpr(maxb, dtype, false);
+        const ir::Expr min_arg = EpilogueBoundExpr(minb, quant.dequant ? "float" : dtype, true);
+        const ir::Expr max_arg = EpilogueBoundExpr(maxb, quant.dequant ? "float" : dtype, false);
         const ir::Expr m_start  = PhysicalAxisCoordinate(out_view, w_axis, w_tile_base);
         auto output_point = RegionBegin(output_block);
         output_point[c_axis] = c_global;

@@ -1416,7 +1416,7 @@ N 不满时，使用跨步字节向量加载，只读取有效行列，再通过
 准备和原生路径适用条件见 [Default ConvAdd 融合](../../tile_compiler/qdq_representation.md#default-inplace-convadd)。
 
 - 公共 `spekernel::{scalar,ime2}` 提供 `spe_mmt4d_quantize<int8_t,int8_t,int8_t,spe_kernel_block_m16n32k16,false,
-  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` 和具有相同 dtype 与分块组合的 `spe_direct_conv2d_quantize_channel`，其中 slide_h=1，支持 3x3/s1 或 3x3/s2，膨胀率为 1。对应量化选择器仅在构建和目标均支持时选择公共 IME2，否则选择公共 scalar。i8 的 K 块为 16，f16 直接卷积的 K 块仍为 8。
+  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` 和具有相同 dtype 与分块组合的 `spe_direct_conv2d_quantize_channel`，其中 slide_h=1，支持 3x3/s1、3x3/s2、5x5/s1、7x7/s2 以及通用 1xKW（`kw >= 2, stride=1`），均提供 REQUANT INT8 和 DEQUANT FP32/FP16（`EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT`），膨胀率为 1；IME1（`8x16x8`）同样为 3x3/s1、3x3/s2、1x3/5/7/11 提供 REQUANT INT8 和 DEQUANT FP32/FP16。对应量化选择器仅在构建和目标均支持时选择公共 IME1/IME2，否则选择公共 scalar。i8 的 K 块为 16（IME2）/ 8（IME1），f16 直接卷积的 K 块仍为 8。
 - 同一选择器还支持已有的 `m16n32k16` 有符号 INT8 输入、FP16/FP32 输出的 `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT`（138）实例。
   即使输出为 FP16，偏置和缩放系数也使用 FP32。
   先计算 `(accumulator + column_correction) * scale + real_bias`，再做浮点限幅和输出转换。
@@ -1749,14 +1749,14 @@ IME2 单分块快速路径要求偏置存在、输出零点为零并使用完整
 scalar 和 RVV VLENB32 的 `spe_conv2d_direct_pack<int8_t,8,8>` 提供 K1 特征布局。
 其签名和以元素计的几何步长与 16x16 INT8、16x8 FP16 实例一致。未注册的 dtype 和分块组合会被拒绝。
 量化 Direct2D 的 artifact 选择同时检查输入输出 dtype、MB/NB/KB、KH/KW、SH/SW 以及后处理。
-K1 m8n16k8 支持普通 REQUANT INT8 和 DEQUANT FP32，K3 m16n32k16 支持普通 REQUANT。
+K1 m8n16k8 支持普通 REQUANT INT8 和 DEQUANT FP32，K3 m16n32k16 在 2D 上支持普通 REQUANT、在 1xKW（`kw >= 2`）上同时支持普通 REQUANT INT8 与 DEQUANT FP32。
 5x5 K3 实现没有 scalar 回退路径。其 IC1 实现要求完整的 M16 tile，且输出通道步长等于本次调用的 N。
 调用方若无法证明这些条件成立，须在固定派发前选择其他算法。
 
 默认物理分块约定如下。对 Direct2D D1，令 MR=MB/SW、MC_window=ceil((MR*SW+KW-1)/MB)。
 每个打包输入行需要 `ceil(W/MR)-1+MC_window` 个分块，须填满全部容量。
 K1 1xKW 使用 `ceil(W/8)+ceil((KW-1)/8)` 个分块。
-K3 Direct1D KW3/7/11 的每个非空膨胀余数类使用 `ceil(W/16)+1` 个分块。
+K3 Direct1D 1xKW（`kw >= 2`，`dilation ∈ [1, 16]`）的每个非空膨胀余数类使用 `ceil(W/16)+ceil((KW-1)/16)` 个分块。
 一个 MC 分块占 `KC*MB*KB*sizeof(input)` 字节。工作区、TCM 预算、各余数类和行的步长以及打包输出尺寸都须使用相同物理范围。
 额外分块用输入零点填充，不得超出实际激活范围读取。固定的末尾保护区不能取代逐行物理分块。
 

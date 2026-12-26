@@ -48,10 +48,11 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
         const bool s1        = c.strides == core::SpineDims{ 1, 1 };
         const bool s2        = c.strides == core::SpineDims{ 2, 2 };
         const bool quantized = inputs[0].dtype == core::dtype::kInt8;
+        const bool dequant_output = (output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16) &&
+                                    flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
         const bool output_supported =
             quantized ? ((output.dtype == core::dtype::kInt8 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) ||
-                         (narrow && output.dtype == core::dtype::kFloat32 &&
-                          flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)) :
+                         dequant_output) :
                         inputs[0].dtype == core::dtype::kFloat16 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
         const bool geometry_supported =
             narrow ? quantized && k3 && (s1 || s2) :

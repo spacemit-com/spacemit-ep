@@ -229,7 +229,7 @@ out_zp        = null
 
 准备阶段复用 ColScale，将分母设为 1，偏置保留实数单位，并沿用原有的有符号字节打包和填充方式。
 只有 DEQUANT 算法允许省略输出零点，整数 REQUANT 不变。实数输出的 INT8 Conv 使用 MMT4D，也可使用从旧版迁移的 Direct 实现。
-K1 的 3x3 Direct2D S1/S2 和 K3 的 Direct1D KW3/7/11 S1 D1/3/5 均产生 FP32 输出。
+K1 的 3x3 Direct2D S1/S2 和 K3 的 Direct1D 1xKW（`KW >= 2`, `S=1`, `D ∈ [1, 16]`）均可产生 FP32 输出（K3 Direct1D 亦支持静态 INT8 REQUANT 输出）。
 Direct 仍不支持 FP16 输出，DW 和 Expand 仍使用整数输出产物。所有 Direct 情形均保留 FP32 偏置和缩放因子，使用普通尾处理。
 打包前，输出类型参与分块选择。K3 对两种实数输出都使用 m16n32k16。
 K1 保留 m8n16k8，使用 IME1 FP16/FP32 DEQUANT 及对应的标量参考实现。

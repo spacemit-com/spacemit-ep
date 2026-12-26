@@ -400,7 +400,7 @@ bool CheckSpecializedConv(const SpecializedConvCase & test, const std::string & 
     result.push_back(test.oc);
     weight_shape.insert(weight_shape.end(), test.rank, test.kernel);
     const Dims source_shape = test.expanded ? Dims{ 2, test.ic, spatial[0], spatial[1] } : shape;
-    const auto real         = quantized ? core::dtype::kFloat32 : test.dtype;
+    const auto real = (quantized && !requantized) ? test.output_type : quantized ? core::dtype::kFloat32 : test.dtype;
     Buffer     source(test.dtype, source_shape), weight(test.dtype, weight_shape), bias(real, { test.oc });
     FillPattern(source, quantized ? 1 : .125, quantized ? 3 : 0);
     FillPattern(weight, quantized ? 1 : .0625);
@@ -805,7 +805,15 @@ TEST(PitchedLayoutContract, DenseConvDepthwiseExpandedAndDirect) {
     (void) CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kInt8, 1, 6, 9, 1, 3, 1, 1 }, "pd_op.conv1d_direct");
     (void) CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kFloat32, 1, 6, 9, 1, 3, 1, 1 },
                                 "pd_op.conv1d_direct");
+    (void) CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kFloat16, 1, 6, 9, 1, 3, 1, 1 },
+                                "pd_op.conv1d_direct");
     (void) CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kInt8, 2, 6, 9, 1, 3, 2, 1 }, "pd_op.conv2d_direct");
+    (void) CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kFloat32, 2, 6, 9, 1, 3, 2, 1 },
+                                "pd_op.conv2d_direct");
+    (void) CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kFloat16, 2, 6, 9, 1, 3, 2, 1 },
+                                "pd_op.conv2d_direct");
+    (void) CheckSpecializedConv({ core::dtype::kInt8, core::dtype::kFloat16, 2, 6, 9, 1, 3, 1, 1 },
+                                "pd_op.conv2d_direct");
     (void) CheckSpecializedConv({ core::dtype::kFloat16, core::dtype::kFloat16, 2, 6, 9, 1, 3, 2, 1 },
                                 "pd_op.conv2d_direct");
 

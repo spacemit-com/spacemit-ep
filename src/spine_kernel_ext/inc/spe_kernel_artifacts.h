@@ -108,10 +108,10 @@ bool        SupportsSpeConv2dTransposeMmt4dPackWeight(int dtype, int nb, int kb,
 bool        SupportsSpeConv2dMmt4dPackWeight(int dtype, int nb, int kb, bool perm_inner, bool expanded = false);
 bool        SupportsSpeConv2dDirectPackWeight(int dtype, int nb, int kb);
 bool        SupportsSpeConv2dDirectPack(int dtype, int mb, int kb);
-bool        SupportsSpeConv1dDirectPack(int mb, int kb, int dilation);
 bool        SupportsSpeConv2dDwPackWeight(int dtype);
 bool        SupportsSpeConv2dGdwPackWeight(int dtype);
 bool        SupportsSpePack(SpeKernelTarget target, int bytes, int mb, int nb, bool perm_inner, bool perm_outer);
+bool        SupportsSpePackSlide(int bytes, int mb, int nb);
 bool        SupportsSpeMmt4d(SpeKernelTarget target,
                              int             dtype,
                              int             out,
@@ -139,7 +139,6 @@ bool        SupportsSpeDirectConv2d(SpeKernelTarget target,
                                     int             sh,
                                     int             sw,
                                     uint64_t        epilogue);
-bool        SupportsSpeDirectConv1dDequant(int mb, int nb, int kb, int kw, uint64_t epilogue);
 bool        SupportsSpePool2dNcV2(bool     average,
                                   int      dtype,
                                   int64_t  nb,

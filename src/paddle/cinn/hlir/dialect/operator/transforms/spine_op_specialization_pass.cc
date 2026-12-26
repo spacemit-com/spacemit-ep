@@ -1471,11 +1471,16 @@ class OpSpecializationPass : public ::pir::Pass {
                 return;
             }
         }
-        const bool reduction = UseFp32ConvReduction(conv);
-        const auto direct = spatial == 1 && !reduction ? hlir::framework::QueryDirectConvCapability(
-            caps_, input_type.dtype(), output_dtype, kernel, strides, dilations, group, weight_shape[1]) :
-            std::optional<hlir::framework::DirectConvCapability>{};
-        if (direct && !std::getenv("SPINE_DISABLE_DIRECT_CONV")) {
+        const bool    reduction = UseFp32ConvReduction(conv);
+        const int64_t out_width =
+            spatial == 1 && output_shape.size() == 3U ? output_shape[format == "NCW" ? 2 : 1] : -1;
+        const bool slides = out_width < 0 || out_width > 1;
+        const auto direct = spatial == 1 && !reduction && slides ?
+                                hlir::framework::QueryDirectConvCapability(
+                                    caps_, input_type.dtype(), output_dtype, kernel, strides, dilations, group,
+                                    weight_shape[1]) :
+                                std::optional<hlir::framework::DirectConvCapability>{};
+        if (direct) {
             const auto & t = direct->tile;
             auto packed = builder.Build<::paddle::dialect::Conv1dDirectPackWeightOp>(weight, t.nb, t.kb, group);
             const auto prepared = PrepareQuantization(builder, conv, bias, act, 0,
@@ -1674,9 +1679,7 @@ class OpSpecializationPass : public ::pir::Pass {
         }
 
         // The target capability table owns dtype, geometry and packing ABI.
-        // The pass adds the debug override and the shared residency floor;
-        // int8 specialization remains independent of future int8 execution.
-        static const bool direct_disabled = std::getenv("SPINE_DISABLE_DIRECT_CONV") != nullptr;
+        // The pass also checks padding and per-core TCM residency.
         const auto direct =
             hlir::framework::QueryDirectConvCapability(
                 caps_, input_type.dtype(), output_dtype, kernel_size, strides, dilations, group, filter_shape[1]);
@@ -1690,7 +1693,7 @@ class OpSpecializationPass : public ::pir::Pass {
                 direct->tile.mb, direct->tile.kb, kernel_size[0], kernel_size[1], strides[1],
                 group_input_channels, direct->element_bytes) <= caps_.PerCoreTcmBytes();
         const bool reduction = UseFp32ConvReduction(conv);
-        if (!reduction && !direct_disabled && direct_fits) {
+        if (!reduction && direct_fits) {
             const auto & direct_tile = direct->tile;
             auto         pack =
                 builder.Build<Conv2dDirectPackWeightOp>(filter, direct_tile.nb, direct_tile.kb, group);

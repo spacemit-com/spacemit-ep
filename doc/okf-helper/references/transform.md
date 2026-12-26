@@ -169,7 +169,7 @@ RVV/IME2 的普通打包和滑动打包用实际行距读取有效列，按请�
 水平或反向滑动，以及原生内核无法表示的步长，由 scalar v2 处理。各特化按实际访存宽度检查对齐。
 例如 RVV INT8 的 8×8 和 16×16 滑动打包对未按 8 字节对齐的输出使用字节向量写入，输入行距可以是奇数。
 RVV 行优先 8×8 的 x16/x32 普通打包还支持独立的列和块步长。滑动偏移量按逻辑输入元素计。
-按膨胀率分组打包继续调用原有 `spe_pack_slide_shuffle`。
+扩张卷积按膨胀余数分组打包直接复用 `spe_pack_v2` / `spe_pack_slide_v2`（传入 `in_stride = {dilation * row_stride, sizeof(T)}`），不再维护独立的 `spe_pack_slide_shuffle`。
 
 融合 im2col 的两组二维尺寸分别传 `{输入高, 输入宽}` 和 `{输出高, 输出宽}`，`output_start/output_count` 选定要打包的输出位置。
 NHWC 行和像素的步长仍按字节计，块内尺寸由目标视图提供。

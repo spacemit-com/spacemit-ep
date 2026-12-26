@@ -376,7 +376,7 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
         group <= 0 || group_input_channels <= 0) return std::nullopt;
     const bool integer = dtype.isa<::pir::Int8Type>();
     const bool requant = integer && output_dtype.isa<::pir::Int8Type>();
-    const bool dequant = integer && output_dtype.isa<::pir::Float32Type>();
+    const bool dequant = integer && (output_dtype.isa<::pir::Float32Type>() || output_dtype.isa<::pir::Float16Type>());
     const bool half = dtype.isa<::pir::Float16Type>() && output_dtype == dtype;
     const bool k1 = caps.HasIme1() && caps.VlenBits() == 256;
     const bool k3 = caps.HasIme2() && caps.VlenBits() == 1024;
@@ -388,11 +388,12 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
     // Policy may be narrower than the exports. The artifact module owns
     // the actual kernel, stride and block inventory.
     if (rank == 1) {
-        const bool narrow = k1 && requant && dilations[0] == 1;
-        const bool wide = k3 && dequant && (dilations[0] == 1 || dilations[0] == 3 || dilations[0] == 5);
+        const bool narrow = k1 && (dequant || requant) && dilations[0] == 1;
+        const bool wide =
+            k3 && (dequant || requant) && kernel_size[0] >= 2 && dilations[0] >= 1 && dilations[0] <= 16;
         if ((!narrow && !wide) || strides[0] != 1) return std::nullopt;
     } else {
-        if (!(k1 && (requant || dequant)) && !(k3 && (requant || half))) return std::nullopt;
+        if (!(k1 && (requant || dequant)) && !(k3 && (requant || dequant || half))) return std::nullopt;
         // Keep K5S1 on ordinary MMT4D, even on kits exporting IME2 Direct.
         if (kernel_size[0] != kernel_size[1] || strides[0] != strides[1] || kernel_size[0] == 5 ||
             dilations[0] != 1 || dilations[1] != 1) return std::nullopt;
@@ -406,18 +407,17 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
     if (!backends::SupportsSpeConv2dDirectPackWeight(input, tile.nb, tile.kb)) return std::nullopt;
     const auto epilogue = requant ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT :
                           dequant ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
-    // Narrow rank-one reuses the [1,KW] 2D kernel. Wide rank-one has its
-    // own DEQUANT ABI and must not be checked against the 2D registry.
-    if (rank == 1 && k3) {
-        if (!backends::SupportsSpeDirectConv1dDequant(tile.mb, tile.nb, tile.kb, kernel_size[0], epilogue))
-            return std::nullopt;
-    } else if (!backends::SupportsSpeDirectConv2d(caps.KernelTarget(), input, out, tile.mb, tile.nb, tile.kb,
-                                                  rank == 1 ? 1 : kernel_size[0], kernel_size.back(),
-                                                  rank == 1 ? 1 : strides[0], strides.back(), epilogue)) {
+    // Both narrow (K1) and wide (K3) rank-one DirectConv use the unified
+    // [1, KW] spe_direct_conv2d_quantize_channel interface.
+    if (!backends::SupportsSpeDirectConv2d(caps.KernelTarget(), input, out, tile.mb, tile.nb, tile.kb,
+                                           rank == 1 ? 1 : kernel_size[0], kernel_size.back(),
+                                           rank == 1 ? 1 : strides[0], strides.back(), epilogue)) {
         return std::nullopt;
     }
-    const bool feature_pack = rank == 2 ? backends::SupportsSpeConv2dDirectPack(input, tile.mb, tile.kb) :
-                                          backends::SupportsSpeConv1dDirectPack(tile.mb, tile.kb, dilations[0]);
+    const bool feature_pack =
+        rank == 2 ? backends::SupportsSpeConv2dDirectPack(input, tile.mb, tile.kb) :
+                    backends::SupportsSpePack(caps.KernelTarget(), 1, tile.mb, tile.kb, false, false) &&
+                        backends::SupportsSpePackSlide(1, tile.mb, tile.kb);
     if (!feature_pack) return std::nullopt;
     return DirectConvCapability{tile, half ? 2 : 1};
 }
