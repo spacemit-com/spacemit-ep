@@ -57,11 +57,11 @@ template <typename T> void RunMvCase(int64_t k, int64_t m, bool with_bias) {
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE, false>(
+        mlir::speir::spekernel_ext::scalar::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_NONE, false>(
             vec.data(), weight.data(), with_bias ? bias.data() : nullptr, expected.data(), k, m, nullptr);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE, false>(
+        mlir::speir::spekernel_ext::rvv::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_NONE, false>(
             vec.data(), weight.data(), with_bias ? bias.data() : nullptr, actual.data(), k, m, nullptr);
     });
     ExpectNear(expected, actual);
@@ -71,7 +71,7 @@ template <typename T> void RunMvCase(int64_t k, int64_t m, bool with_bias) {
         // the widening-FMA fallback elsewhere; both must match the scalar
         // reference so the dispatch stays correctness-preserving.
         LaunchAndSync(stream, [&](spert::Context *) {
-            mlir::speir::spekernel_ext::ime2::spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE, false>(
+            mlir::speir::spekernel_ext::ime2::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_NONE, false>(
                 vec.data(), weight.data(), with_bias ? bias.data() : nullptr, actual.data(), k, m, nullptr);
         });
         ExpectNear(expected, actual);
@@ -101,18 +101,18 @@ template <typename T> void RunMvClipCase(int64_t k, int64_t m) {
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv<T, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
+        mlir::speir::spekernel_ext::scalar::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
             vec.data(), weight.data(), bias.data(), expected.data(), k, m, &params);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_mv<T, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
+        mlir::speir::spekernel_ext::rvv::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
             vec.data(), weight.data(), bias.data(), actual.data(), k, m, &params);
     });
     ExpectNear(expected, actual);
 #if defined(SPACEMIT_SPEKERNEL_TEST_IME2)
     if constexpr (std::is_same_v<T, _spe_fp16_>) {
         LaunchAndSync(stream, [&](spert::Context *) {
-            mlir::speir::spekernel_ext::ime2::spe_mv<T, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
+            mlir::speir::spekernel_ext::ime2::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
                 vec.data(), weight.data(), bias.data(), actual.data(), k, m, &params);
         });
         ExpectNear(expected, actual);
@@ -133,11 +133,11 @@ TEST(SpeMvRvvTest, MinMaxClipNullUsesOutputTypeRange) {
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv<float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
+        mlir::speir::spekernel_ext::scalar::spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
             vec.data(), weight.data(), bias.data(), expected.data(), 1, 1, nullptr);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_mv<float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
+        mlir::speir::spekernel_ext::rvv::spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
             vec.data(), weight.data(), bias.data(), actual.data(), 1, 1, nullptr);
     });
 
@@ -217,11 +217,11 @@ template <typename T> void RunMvPackedCase(int64_t k, int64_t m, bool with_bias)
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE, false>(
+        mlir::speir::spekernel_ext::scalar::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_NONE, false>(
             vec.data(), weight.data(), with_bias ? bias.data() : nullptr, expected.data(), k, m, nullptr);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::ime2::spe_mv<T, 32, 8, EPILOGUE_TYPE_NONE, false>(
+        mlir::speir::spekernel_ext::ime2::spe_mv<T, T, T, 32, 8, EPILOGUE_TYPE_NONE, false>(
             vec.data(), packed.data(), with_bias ? bias.data() : nullptr, actual.data(), k, m, nullptr);
     });
     ExpectNear(expected, actual);
@@ -265,11 +265,11 @@ template <typename T> void RunMvPackedClipCase(int64_t k, int64_t m) {
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv<T, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
+        mlir::speir::spekernel_ext::scalar::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
             vec.data(), weight.data(), bias.data(), expected.data(), k, m, &params);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::ime2::spe_mv<T, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, false>(
+        mlir::speir::spekernel_ext::ime2::spe_mv<T, T, T, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, false>(
             vec.data(), packed.data(), bias.data(), actual.data(), k, m, &params);
     });
     ExpectNear(expected, actual);

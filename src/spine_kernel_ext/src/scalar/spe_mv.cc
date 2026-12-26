@@ -11,7 +11,7 @@
 // Weight tails are padded at init; input, bias and output keep logical sizes.
 // Scalar preserves each layout's accumulation order as the arch reference.
 //
-// Accumulates in float and casts back to T on the store, matching spe_mmt4d /
+// Floating MV accumulates in float and casts back to T on the store, matching spe_mmt4d /
 // spe_conv2d_dw_nc. `bias` is `const T*` and may be nullptr (bias-less FC);
 // unlike the mmt4d epilogue (which reads bias as f32) this kernel keeps bias in
 // the tile dtype, so a fp16 SE module needs no bias cast.
@@ -22,14 +22,37 @@
 #include <type_traits>
 
 #include "spe_kernel_ext.h"
-#include "spe_kernel_ext_utils.h"
+#include "spe_kernel_ext_common_inner.h"
 
 namespace mlir::speir::spekernel_ext {
 namespace scalar {
 
-template <typename T, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
+template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
 void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
-    if constexpr (perm_inner) {
+    using T = Lhs;
+    static_assert(std::is_same_v<T, Rhs>);
+    if constexpr (std::is_same_v<T, int8_t>) {
+        static_assert(!perm_inner &&
+                      ((nb == 1 && kb == 1) || (nb == 16 && kb == 8) || (nb == 32 && (kb == 8 || kb == 16))));
+        if (m <= 0) {
+            return;
+        }
+        const auto &  ep  = detail::MvQuantParams(epilogue);
+        const auto *  b   = bias ? static_cast<const float *>(bias) : ep.parameters.AddBias.bias;
+        const auto *  x   = static_cast<const int8_t *>(vec);
+        const auto *  w   = static_cast<const int8_t *>(weight);
+        auto *        dst = static_cast<Out *>(out);
+        const int64_t kc  = (k + kb - 1) / kb;
+        for (int64_t j = 0; j < m; ++j) {
+            int64_t dot = 0;
+            for (int64_t i = 0; i < k; ++i) {
+                const auto offset = ((j / nb * kc + i / kb) * nb + j % nb) * kb + i % kb;
+                dot += static_cast<int32_t>(x[i]) * w[offset];
+            }
+            dst[j] = detail::FinishMv<Out, epilogue_type>(dot, j, ep, b);
+        }
+    } else if constexpr (perm_inner) {
+        static_assert(std::is_same_v<T, Out>);
         static_assert(perm_inner && nb == (std::is_same_v<T, float> ? 16 : 32) && kb == 8);
         static_assert(epilogue_type == EPILOGUE_TYPE_NONE || epilogue_type == EPILOGUE_TYPE_MINMAXCLIP);
         const auto *  v      = static_cast<const T *>(vec);
@@ -55,28 +78,9 @@ void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64
             output[n] = static_cast<T>(value);
         }
     } else {
-        static_assert(epilogue_type == EPILOGUE_TYPE_NONE || epilogue_type == EPILOGUE_TYPE_MINMAXCLIP ||
-                      epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
-        static_assert((nb == 1 && kb == 1) || (nb == 32 && (kb == 8 || kb == 16)),
-                      "spe_mv inner-K supports row-major or 32x8/32x16 weights");
-        if constexpr (std::is_same_v<T, int8_t>) {
-            static_assert(epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
-            const auto * input   = static_cast<const int8_t *>(vec);
-            const auto * weights = static_cast<const int8_t *>(weight);
-            auto *       output  = static_cast<int8_t *>(out);
-            const auto * params  = static_cast<const mlir::speir::spekernel::spe_epilogue_params_t<float> *>(epilogue);
-            assert(params && params->parameters.ReQuantAndDeQuant.scale);
-            const int64_t kc = (k + kb - 1) / kb;
-            for (int64_t j = 0; j < m; ++j) {
-                int64_t accumulator = 0;
-                for (int64_t i = 0; i < k; ++i) {
-                    const int64_t offset = nb == 1 ? j * k + i : (((j / nb) * kc + i / kb) * nb + j % nb) * kb + i % kb;
-                    accumulator += static_cast<int32_t>(input[i]) * static_cast<int32_t>(weights[offset]);
-                }
-                output[j] = RequantizeAccumulator(accumulator, j, *params, static_cast<const float *>(bias));
-            }
-            return;
-        }
+        static_assert(std::is_same_v<T, Out>);
+        static_assert(epilogue_type == EPILOGUE_TYPE_NONE || epilogue_type == EPILOGUE_TYPE_MINMAXCLIP);
+        static_assert((nb == 1 && kb == 1) || (nb == 32 && kb == 8));
         const T * v = static_cast<const T *>(vec);
         const T * w = static_cast<const T *>(weight);
         const T * b = static_cast<const T *>(bias);
@@ -128,8 +132,8 @@ void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64
 }  // namespace scalar
 }  // namespace mlir::speir::spekernel_ext
 
-#define INSTANTIATE_SCALAR_MV(type, nbv, kbv, epi, perm)                                 \
-    template void mlir::speir::spekernel_ext::scalar::spe_mv<type, nbv, kbv, epi, perm>( \
+#define INSTANTIATE_SCALAR_MV(type, nbv, kbv, epi, perm)                                             \
+    template void mlir::speir::spekernel_ext::scalar::spe_mv<type, type, type, nbv, kbv, epi, perm>( \
         void *, void *, void *, void *, int64_t, int64_t, void *);
 
 INSTANTIATE_SCALAR_MV(float, 1, 1, EPILOGUE_TYPE_NONE, false)
@@ -138,9 +142,10 @@ INSTANTIATE_SCALAR_MV(_spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false)
 INSTANTIATE_SCALAR_MV(_spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false)
 INSTANTIATE_SCALAR_MV(_spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, false)
 INSTANTIATE_SCALAR_MV(_spe_fp16_, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, false)
-INSTANTIATE_SCALAR_MV(int8_t, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, false)
-INSTANTIATE_SCALAR_MV(int8_t, 32, 8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, false)
-INSTANTIATE_SCALAR_MV(int8_t, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, false)
+SPE_MV_INT8_INSTANCES(SPE_MV_INSTANTIATE_INT8, scalar, 1, 1)
+SPE_MV_INT8_INSTANCES(SPE_MV_INSTANTIATE_INT8, scalar, 16, 8)
+SPE_MV_INT8_INSTANCES(SPE_MV_INSTANTIATE_INT8, scalar, 32, 8)
+SPE_MV_INT8_INSTANCES(SPE_MV_INSTANTIATE_INT8, scalar, 32, 16)
 INSTANTIATE_SCALAR_MV(float, 16, 8, EPILOGUE_TYPE_NONE, true)
 INSTANTIATE_SCALAR_MV(float, 16, 8, EPILOGUE_TYPE_MINMAXCLIP, true)
 INSTANTIATE_SCALAR_MV(_spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, true)

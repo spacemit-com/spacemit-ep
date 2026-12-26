@@ -214,7 +214,7 @@ constexpr KernelDecl kKernelDecls[] = {
       "                          int64_t cin, int64_t oh, int64_t ow, int64_t oh_stride,\n"
       "                          int64_t ow_stride);" },
     { "spe_mv",
-      "template <typename T, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>\n"
+      "template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>\n"
       "void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m,\n"
       "            void * epilogue);" },
     { "spe_resize2d_linear_nc",

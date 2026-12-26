@@ -108,6 +108,10 @@ inline bool SameAlgorithmConfig(const ConvKernelConfig & a, const ConvKernelConf
            (runtime_padding || a.paddings == b.paddings);
 }
 
+inline bool IsDenseDequant(int64_t flags) {
+    return (flags & ((1u << sk::spe_epilogue_type::DEQUANT) | (1u << sk::spe_epilogue_type::HP_DEQUANT))) != 0;
+}
+
 // Common selection contract for packed MMT4D and direct convolutions.
 inline void ValidatePackedDenseTypes(const OperatorItem &                 item,
                                      const std::vector<SpineTensorInfo> & inputs,
@@ -117,14 +121,24 @@ inline void ValidatePackedDenseTypes(const OperatorItem &                 item,
         (inputs[0].dtype != core::dtype::kInt8 && output.dtype != inputs[0].dtype)) {
         SPINE_THROW_INVALID_ARGUMENT("packed dense activation, weight, padding or output type mismatch");
     }
+    if (inputs[0].dtype == core::dtype::kInt8 && IsDenseDequant(item.GetIntAttribute("epilogue"))) {
+        SPINE_EXPECT(output.dtype == core::dtype::kFloat16 || output.dtype == core::dtype::kFloat32,
+                     "DEQUANT requires a real output");
+    }
+    if (item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary" ||
+        item.OpType() == "pd_op.matmul_mmt4d_constant_with_binary") {
+        SPINE_EXPECT(inputs.size() == 14 && inputs[9].dtype == output.dtype &&
+                         (output.dtype == core::dtype::kInt8 || output.dtype == core::dtype::kFloat16 ||
+                          output.dtype == core::dtype::kFloat32),
+                     "MMT4D Add requires matching INT8/FP16/FP32 residual and output dtypes");
+    }
 }
 
 inline bool ValidDenseConvPad(const SpineTensorInfo & input,
                               const SpineTensorInfo & pad,
                               int64_t                 epilogue,
                               int64_t                 aligned_elements) {
-    const bool scalar_dequant =
-        input.dtype == core::dtype::kInt8 && pad.shape.empty() && (epilogue & (1u << sk::spe_epilogue_type::DEQUANT));
+    const bool scalar_dequant = input.dtype == core::dtype::kInt8 && pad.shape.empty() && IsDenseDequant(epilogue);
     return pad.ElementCount() >= (scalar_dequant ? 1 : aligned_elements);
 }
 
@@ -190,12 +204,23 @@ class AlgorithmEpilogue {
         half_bias_ = (flags & (1u << sk::spe_epilogue_type::HP_ADD_BIAS)) != 0;
         half_scale_ =
             (flags & ((1u << sk::spe_epilogue_type::HP_DEQUANT) | (1u << sk::spe_epilogue_type::HP_REQUANT))) != 0;
+        if (flags & (1u << sk::spe_epilogue_type::HP_DEQUANT)) {
+            SPINE_EXPECT(flags == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT &&
+                             inputs[0].dtype == core::dtype::kInt8 && item.HasInput(2) && item.HasInput(6) &&
+                             !item.HasInput(7) && !item.HasInput(8),
+                         "HP DEQUANT requires scale and folded bias without column correction or output zero point");
+            for (const size_t slot : { 3u, 4u }) {
+                SPINE_EXPECT(!item.HasInput(slot) ||
+                                 (inputs[slot].dtype == core::dtype::kFloat32 && Product(inputs[slot].shape) == 1),
+                             "HP DEQUANT clip bounds must be FP32 scalars");
+            }
+        }
         residual_add = item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary" ||
                        item.OpType() == "pd_op.matmul_mmt4d_constant_with_binary";
         if (residual_add) {
             SPINE_EXPECT(inputs.size() == 14 && item.HasInput(9) && item.GetStringAttribute("binary_type") == "add",
                          "native MMT4D Add has an invalid operand contract");
-            if (inputs[0].dtype == core::dtype::kInt8) {
+            if (inputs[0].dtype == core::dtype::kInt8 && !IsDenseDequant(flags)) {
                 SPINE_EXPECT(item.HasInput(10) && item.HasInput(11) && item.HasInput(12) && item.HasInput(13) &&
                                  inputs[10].dtype == core::dtype::kFloat32 && inputs[11].dtype == core::dtype::kInt8 &&
                                  inputs[12].dtype == core::dtype::kFloat32 && inputs[13].dtype == core::dtype::kInt8 &&
@@ -204,7 +229,7 @@ class AlgorithmEpilogue {
                              "native INT8 MMT4D Add requires scalar residual and output quantization operands");
             } else {
                 SPINE_EXPECT(!item.HasInput(10) && !item.HasInput(11) && !item.HasInput(12) && !item.HasInput(13),
-                             "native floating MMT4D Add must not bind quantization tail operands");
+                             "real-output MMT4D Add must not bind residual or output encodings");
             }
         }
         const int64_t per_group = Multiply(CeilDivide(channels / groups, nb), nb);
@@ -263,7 +288,8 @@ class AlgorithmEpilogue {
         }
         for (size_t i = 1; i < inputs.size(); ++i) {
             if (residual_add && i == 9) {
-                SPINE_EXPECT(inputs[i].shape == output.shape, "native MMT4D Add requires equal residual/output shapes");
+                SPINE_EXPECT(inputs[i].shape == output.shape && inputs[i].dtype == output.dtype,
+                             "native MMT4D Add requires equal residual/output shapes and dtypes");
             } else if (inputs[i].shape != parameters_[i].shape) {
                 SPINE_THROW_INVALID_ARGUMENT("packed dense redispatch changes prepared operand");
             }

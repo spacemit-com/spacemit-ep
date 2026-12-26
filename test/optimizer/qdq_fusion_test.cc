@@ -230,6 +230,93 @@ TEST(OptimizerQdq, StaticInt8PointwiseChainedRequantAndOnnx23Precision) {
     }
 }
 
+TEST(OptimizerQdq, SharedRealMatmulUsesPackedConstantRhsOnly) {
+    // Keep the shared path independent of Default's runtime RHS extension.
+    for (bool constant : { false, true }) {
+        SpineGraphTestBuilder b("shared_matmul_dequant");
+        InitializerData       data;
+        b.AddInput("x", { 1, 5 }, core::dtype::kInt8);
+        b.AddInput("residual", { 1, 33 }, core::dtype::kFloat32);
+        if (constant) {
+            b.AddInitializer("w", { 5, 33 }, core::dtype::kInt8);
+            data["w"] = Bytes(std::vector<int8_t>(5 * 33, 2));
+        } else {
+            b.AddInput("w", { 5, 33 }, core::dtype::kInt8);
+        }
+        AddEncoding(b, data, "x", .25f, 3);
+        AddEncoding(b, data, "w", .125f, 0);
+        b.AddTensor("dx", { 1, 5 }, core::dtype::kFloat32);
+        b.AddTensor("dw", { 5, 33 }, core::dtype::kFloat32);
+        b.AddTensor("dot", { 1, 33 }, core::dtype::kFloat32);
+        b.AddOutput("y", { 1, 33 }, core::dtype::kFloat32);
+        b.AddNode("dx", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "dx" });
+        b.AddNode("dw", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "dw" });
+        b.AddNode("mm", "MatMul", { "dx", "dw" }, { "dot" });
+        b.AddNode("plus", "Add", { "dot", "residual" }, { "y" });
+        OptimizedGraph opt(b.Build(), data);
+        const auto     fused = opt.Forward("pd_op.matmul_mmt4d_constant_with_binary");
+        if (!constant) {
+            EXPECT_TRUE(fused.empty());
+            EXPECT_FALSE(opt.Forward("pd_op.dequantize_linear").empty());
+            continue;
+        }
+        ASSERT_EQ(fused.size(), 1u);
+        EXPECT_EQ(pir::IntAttr(fused[0], "epilogue"), 208);
+        EXPECT_TRUE(pir::ValueDtype(fused[0]->operand_source(6)).isa<pir::Float16Type>());
+        EXPECT_FALSE(fused[0]->operand_source(7));
+        EXPECT_FALSE(fused[0]->operand_source(8));
+    }
+}
+
+TEST(OptimizerQdq, HpDequantPreservesTheInputZeroPoint) {
+    // x=127 represents real zero. Rounding 0.1 and the folded correction
+    // independently would produce -1625 + 1626 instead of zero.
+    for (const float scale : { 0.1f, 0.125f }) {
+        RealOutputConvGraph src(3, core::dtype::kFloat32);
+        auto                weights = std::vector<int8_t>(5 * 81, 0);
+        weights.back()              = -128;
+        src.data["w"]               = Bytes(weights);
+        src.data["x_zero"]          = Bytes<int8_t>({ 127 });
+        src.data["x_scale"]         = Bytes<float>({ scale });
+        src.data["w_scale"]         = Bytes<float>({ 1.f, 1.f, 1.f, 1.f, 1.f });
+        OptimizedGraph opt(src.builder.Build(), src.data);
+        const auto     ops = opt.Forward(src.algorithm);
+        ASSERT_EQ(ops.size(), 1u);
+        EXPECT_EQ(pir::IntAttr(ops[0], "epilogue"), scale == 0.125f ? 208 : 138);
+    }
+}
+
+TEST(OptimizerQdq, HpDequantRejectsUnsafeChannelsBeforeWeightPacking) {
+    // The last channel alone can reject a tile. With K=81 the folded
+    // zero-point term and the product can each fit while their sum cannot.
+    struct Case {
+        float  scale;
+        int8_t zero;
+        bool   hp;
+    };
+
+    for (const Case tc : {
+             Case{ 0.125f,   3,    true  },
+             Case{ 0x1p-17f, 0,    false },
+             Case{ 1.f,      0,    false },
+             Case{ 0.125f,   -128, false }
+    }) {
+        RealOutputConvGraph src(3, core::dtype::kFloat32);
+        src.data["x_zero"] = Bytes<int8_t>({ tc.zero });
+        auto weights       = std::vector<int8_t>(5 * 81, 1);
+        std::fill(weights.end() - 81, weights.end(), -128);
+        src.data["w"]       = Bytes(weights);
+        src.data["w_scale"] = Bytes<float>({ .125f, .125f, .125f, .125f, tc.scale });
+        OptimizedGraph opt(src.builder.Build(), src.data);
+        const auto     ops = opt.Forward(src.algorithm);
+        ASSERT_EQ(ops.size(), 1u);
+        const auto caps = DefaultTestCapabilities();
+        EXPECT_EQ(pir::IntAttr(ops[0], "epilogue"), tc.hp ? 208 : 138);
+        EXPECT_EQ(pir::IntAttr(ops[0], "mb"), caps.HasIme2() ? (tc.hp ? 32 : 16) : 8);
+        EXPECT_EQ(static_cast<bool>(ops[0]->operand_source(7)), !tc.hp);
+    }
+}
+
 TEST(OptimizerQdq, RealOutputInt8ConvAllRanksAndFallbackBoundaries) {
     for (int rank : { 1, 2, 3 }) {
         for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
@@ -240,8 +327,12 @@ TEST(OptimizerQdq, RealOutputInt8ConvAllRanksAndFallbackBoundaries) {
             auto * conv = convs.front();
             EXPECT_EQ(conv->attribute<pir::StrAttribute>("precision").AsString(), "int8");
             EXPECT_EQ(pir::ValueDtype(conv->result(0)).isa<pir::Float16Type>(), dtype == core::dtype::kFloat16);
-            EXPECT_EQ(pir::IntAttr(conv, "epilogue"),
-                      paddle::dialect::SpineEpilogue::kAddBiasRelu | paddle::dialect::SpineEpilogue::kDequant);
+            // Direct1D/2D retain 138. Rank three goes through MMT4D with constant safe scales.
+            const bool hp = src.algorithm.find("im2col_mmt4d") != std::string::npos;
+            EXPECT_EQ(pir::IntAttr(conv, "epilogue"), hp ? 208 : 138);
+            EXPECT_EQ(pir::ValueDtype(conv->operand_source(6)).isa<pir::Float16Type>(), hp);
+            EXPECT_EQ(static_cast<bool>(conv->operand_source(7)), !hp);
+            EXPECT_FALSE(conv->operand_source(8));
             EXPECT_EQ(opt.Prepared(src.pack).size(), 1u);
             EXPECT_TRUE(opt.Forward("pd_op.dequantize_linear").empty());
         }

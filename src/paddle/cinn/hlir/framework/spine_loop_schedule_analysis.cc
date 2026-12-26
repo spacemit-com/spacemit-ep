@@ -252,7 +252,7 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
             result.scheduled_read_operands.push_back(2);
             if (op.HasAttribute("precision") && op.attribute("precision").dyn_cast<::pir::StrAttribute>().AsString() == "int8") {
                 result.scheduled_read_operands.push_back(6);
-                result.scheduled_read_operands.push_back(7);
+                if (op.operand_source(7)) result.scheduled_read_operands.push_back(7);
             }
         }
         return result;
@@ -482,7 +482,7 @@ std::optional<DeclaredSchedule> DeclareLoopSchedule(const ::pir::Operation &    
         }
         if (precision == "int8") {
             result.scheduled_read_operands.push_back(6);
-            result.scheduled_read_operands.push_back(7);
+            if (op.operand_source(7)) result.scheduled_read_operands.push_back(7);
         }
         return result;
     }

@@ -119,7 +119,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_batch_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | S/C 字节步长相互独立且为正，逐通道紧凑存储 FP32 alpha/beta，无需工作区 | [归一化](normalization.md#compact-affine-spatial-entries) |
 | `spe_instance_norm_spatial<T>` | `spekernel_ext` | experimental scalar/RVV | S/C 字节步长相互独立且为正，按通道紧凑存储仿射参数，中心化计算方差，检查容纳 2*C 个 float 的临时缓冲区 | [归一化](normalization.md#compact-affine-spatial-entries) |
 | `spe_group_norm_spatial<T,input_precision,group_affine>` | `spekernel_ext` | experimental scalar/RVV | 完整分组，按通道或组（C/G）紧凑存储仿射参数，舍入规则依版本而定，检查容纳 2*C 个 float 的临时缓冲区 | [归一化](normalization.md#compact-affine-spatial-entries) |
-| `spe_mv<T,nb,kb,epilogue,perm_inner>` | `spekernel_ext` | 明确约定行优先布局和打包布局 | RVV 支持 F32 `[nc,kc,8,16]`、F16 `[nc,kc,8,32]`，IME2 支持 F16 `[nc,kc,32,8]`（VLEN=1024），另有 scalar 参考实现 | [nn](nn.md#spe_mv) |
+| `spe_mv<Lhs,Rhs,Out,nb,kb,epilogue,perm_inner>` | `spekernel_ext` | 浮点同类型计算，INT8×INT8 可再量化或反量化 | scalar、RVV 行主序，IME1 INT8 16×8，IME2 INT8 32×16，FP16/FP32 打包见条目 | [nn](nn.md#spe_mv) |
 | `spe_tile_cpy_nc<T,rank>` | `spekernel_ext` | 二维 float/fp16 为 `stable` | RVV、scalar | [nn](nn.md#spe_tile_cpy_nc) |
 | `spe_binary_quantize<L,R,O,op,vector_scalar>` | `spekernel` | 已注册组合为 `stable` | i8 ADD/MUL 的 scalar 和 RVV 实现支持连续向量，或其中一个输入为标量 | [一元与逐元素内核](unary.md#spe_binary_quantize) |
 | 公共 Q/DQ 边界 | `spekernel` | 已注册组合为 `stable` | f32/fp16 量化使用 f32 缩放系数，i8/i32 反量化为 f32。支持 scalar 和 RVV | [一元与逐元素内核](unary.md#public-qdq-boundaries) |

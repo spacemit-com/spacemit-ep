@@ -1718,7 +1718,7 @@ bool MatmulInt32AccumulationSafe(Value weight, bool transposed, const TensorData
 
 static bool TryBindRealMatmul(Operation * mm, Block & block, std::vector<Value> * outputs,
                               TensorDataContext & constants, Block::Iterator & next,
-                              bool real_matmul, bool dynamic_matmul) {
+                              bool real_matmul, bool dynamic_matmul, bool packed_only = false) {
     if (!IsNamed(mm, "pd_op.matmul") || mm->num_operands() != 9 || mm->num_results() != 1 ||
         !mm->operand_source(0) || !mm->operand_source(1)) return false;
     const auto real = mm->result(0), activation = mm->operand_source(0);
@@ -1761,7 +1761,8 @@ static bool TryBindRealMatmul(Operation * mm, Block & block, std::vector<Value> 
     if ((live && !dynamic_matmul) || (!dynamic_q && !real_matmul)) return false;
     if (!ConvBoundarySupported(rhs, constants, n_axis, real_matmul)) return false;
     const bool packed = HasPackedMatmulWeight(weight, rhs->operand_source(2), constants);
-    if (!real_matmul && (!packed || trans_a)) return false;
+    if ((!real_matmul || packed_only) && (!packed || trans_a)) return false;
+    if (packed_only && (a.size() != 2 || (bias && !constants.IsInitializer(bias)))) return false;
     if (packed) {
         if (!MatmulInt32AccumulationSafe(weight, trans_b, constants) ||
             !WeightDecodePreservesRealValues(rhs, constants, n_axis)) return false;
@@ -1888,7 +1889,12 @@ void QdqFusionPass::Run(::pir::Operation * op) {
         return TryFoldSingleMatmulBias(candidate, block, outputs, constants);
     });
     SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator & next) {
+        // Constant, symmetric RHS and an existing activation DQ can use the
+        // shared MMT4D lowering. Runtime matrices and new quantizers stay opt-in.
         return TryFuseQdq(candidate, block, outputs, constants) ||
+               (IsNamed(candidate, "pd_op.matmul") && !HasQuantizeConsumer(candidate) &&
+                TryBindRealMatmul(candidate, block, outputs, constants, next, /*real_matmul=*/true,
+                                  /*dynamic_matmul=*/false, /*packed_only=*/true)) ||
                (IsConv(candidate) && !HasQuantizeConsumer(candidate) &&
                 TryFuseConv(candidate, nullptr, block, outputs, constants, &next));
     });

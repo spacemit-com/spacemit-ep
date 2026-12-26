@@ -50,6 +50,7 @@ struct SpineEpilogue {
     static constexpr int64_t kDequant     = 2;
     static constexpr int64_t kRequant     = 4;
     static constexpr int64_t kAddBias     = 8;
+    static constexpr int64_t kHpDequant   = 16;
     static constexpr int64_t kHpRequant   = 32;
     static constexpr int64_t kHpAddBias   = 64;
     static constexpr int64_t kRelu        = 128;

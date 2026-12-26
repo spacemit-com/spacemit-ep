@@ -50,6 +50,7 @@ std::string EpilogueToken(const ir::Call * op, int fallback = 0) {
     if (value == static_cast<int>(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)) return "EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT";
     if (value == static_cast<int>(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)) return "EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT";
     if (value == static_cast<int>(EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT)) return "EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT";
+    if (value == static_cast<int>(EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT)) return "EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT";
     if (value == static_cast<int>(EPILOGUE_TYPE_MINMAXCLIP_REQUANT)) return "EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
     if (value == static_cast<int>(EPILOGUE_TYPE_MINMAXCLIP_DEQUANT)) return "EPILOGUE_TYPE_MINMAXCLIP_DEQUANT";
     PADDLE_THROW(::common::errors::InvalidArgument("unsupported SPE epilogue type %d", value));
@@ -264,10 +265,10 @@ SpeKernelNs SelectLogSoftmaxCn(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeLogSoftmaxCnNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
 }
 SpeKernelNs SelectMv(SpeKernelTarget arch, const ir::Call * op) {
-    // NB/KB and perm_inner describe the supplied storage: 1/1 row-major,
-    // FP16 32/8 in either inner order, or FP32 16/8 with inner N.
-    // Selection must preserve that layout, including the scalar fallback.
-    return SelectSpeMvNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
+    const auto dtype = StringAttr(op, "spe.dtype", "float");
+    return SelectSpeMvNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.lhs_dtype", dtype)),
+                         SpeKernelDTypeId(StringAttr(op, "spe.rhs_dtype", dtype)),
+                         SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)),
                          IntAttr(op, "spe.epilogue_type", 0), IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.kb", 1),
                          IntAttr(op, "spe.perm_inner", 0));
 }
@@ -639,7 +640,8 @@ std::string ReduceNoneTemplate(const ir::Call * op) {
 std::string MvTemplate(const ir::Call * op) {
     const auto ctx = ReadTemplateContext(op);
     std::ostringstream out;
-    out << ctx.dtype << ", " << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kb", 1) << ", "
+    out << ctx.lhs_dtype << ", " << ctx.rhs_dtype << ", " << ctx.out_dtype << ", "
+        << IntAttr(op, "spe.nb", 1) << ", " << IntAttr(op, "spe.kb", 1) << ", "
         << EpilogueToken(op) << ", " << BoolToken(IntAttr(op, "spe.perm_inner", 0));
     return out.str();
 }

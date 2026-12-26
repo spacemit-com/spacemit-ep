@@ -15,7 +15,7 @@ namespace artifacts = cinn::backends;
 
 namespace {
 using Arch       = artifacts::SpeKernelArch;
-using MVFunction = decltype(&ext::scalar::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>);
+using MVFunction = decltype(&ext::scalar::spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_NONE, false>);
 
 sk::spe_unary_config ActivationConfig(const std::string & kind) {
     sk::spe_unary_config config{};
@@ -38,30 +38,30 @@ template <typename T, int NB, int KB> MVFunction SelectMV(Arch arch) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_IME2
     if constexpr (std::is_same_v<T, _spe_fp16_>) {
         if (arch == Arch::kIme2) {
-            return ext::ime2::spe_mv<T, NB, KB, EPILOGUE_TYPE_NONE, false>;
+            return ext::ime2::spe_mv<T, T, T, NB, KB, EPILOGUE_TYPE_NONE, false>;
         }
     }
 #endif
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if constexpr (NB == 1 && KB == 1) {
         if (arch == Arch::kRvv) {
-            return ext::rvv::spe_mv<T, NB, KB, EPILOGUE_TYPE_NONE, false>;
+            return ext::rvv::spe_mv<T, T, T, NB, KB, EPILOGUE_TYPE_NONE, false>;
         }
     }
 #endif
     SPINE_EXPECT(arch == Arch::kScalar, "Default SE matrix-vector artifact unavailable");
-    return ext::scalar::spe_mv<T, NB, KB, EPILOGUE_TYPE_NONE, false>;
+    return ext::scalar::spe_mv<T, T, T, NB, KB, EPILOGUE_TYPE_NONE, false>;
 }
 
 template <typename T> MVFunction SelectPermutedMV(Arch arch) {
     constexpr int NB = std::is_same_v<T, float> ? 16 : 32;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (arch == Arch::kRvv) {
-        return ext::rvv::spe_mv<T, NB, 8, EPILOGUE_TYPE_NONE, true>;
+        return ext::rvv::spe_mv<T, T, T, NB, 8, EPILOGUE_TYPE_NONE, true>;
     }
 #endif
     SPINE_EXPECT(arch == Arch::kScalar, "Default SE permuted MV artifact unavailable");
-    return ext::scalar::spe_mv<T, NB, 8, EPILOGUE_TYPE_NONE, true>;
+    return ext::scalar::spe_mv<T, T, T, NB, 8, EPILOGUE_TYPE_NONE, true>;
 }
 
 class SpineSEModuleDispatch final : public ComputeDispatch {
@@ -100,7 +100,7 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
                      "Default SE packed FP32 weights require the permuted layout");
         const int  id = static_cast<int>(compute_dtype == core::dtype::kFloat32 ? artifacts::SpeKernelDType::kFloat32 :
                                                                                   artifacts::SpeKernelDType::kFloat16);
-        const auto mv = artifacts::SelectSpeMvNs(options.arch, id, EPILOGUE_TYPE_NONE, packed_ ? nb_ : 1,
+        const auto mv = artifacts::SelectSpeMvNs(options.arch, id, id, id, EPILOGUE_TYPE_NONE, packed_ ? nb_ : 1,
                                                  packed_ ? 8 : 1, perm_inner_)
                             .arch;
         if (compute_dtype == core::dtype::kFloat32) {

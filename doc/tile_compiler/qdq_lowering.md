@@ -38,10 +38,11 @@ Attention 精度调整后，`matmul_dequant_fusion_pass` 按照[文档中的近�
 MatMul 保留有符号 INT8 输入和输入映射，显式指定 FP16/FP32 输出存储，输出映射槽位留空。
 偏置 DQ、Concat 和可选的 Add 仍组成显式的常量准备 DAG，预打包时生成实际结果。
 
-特化阶段准备 FP32 的 `F_scale*W_scale`、实数域 FP32 偏置和已有的 INT32 列和零点修正值。
-lowering 选择目标硬件已有的 `ADD_BIAS_MINMAXCLIP_DEQUANT` 实例。
+共享 QDQ 绑定器也接受已存在输入 DQ、非转置二维左矩阵、对称常量二维右矩阵及可选的常量偏置。运行时右矩阵仍由 Default 的扩展绑定处理。
+普通特化阶段准备 FP32 的 `F_scale*W_scale`、实数域 FP32 偏置和已有的 INT32 列和零点修正值。
+普通 lowering 使用 `ADD_BIAS_MINMAXCLIP_DEQUANT`。满足[逐列证明](qdq_representation.md#dense-hp-epilogue-contract)时可自动选择 208，省略显式列修正。
 K3 IME2 的 `m16n32k16` 和 K1 IME1 的 `m8n16k8` 均支持 FP16/FP32 输出。
-FP16 结果在完成 FP32 缩放、加偏置和裁剪后仅缩窄一次，无需中间输出缓冲区。尾处理使用浮点裁剪字段，不使用输出零点。
+普通路径的 FP16 结果在完成 FP32 缩放、加偏置和裁剪后仅缩窄一次，无需中间输出缓冲区。尾处理使用浮点裁剪字段，不使用输出零点。
 打包输入的步幅与临时存储仍按单字节 INT8 计算，输出偏移量和行步幅则按 FP16/FP32 的存储宽度计算。kernel ABI 的参数顺序不变。
 选择 kernel 产物时同时校验实际输出类型和尾处理。
 

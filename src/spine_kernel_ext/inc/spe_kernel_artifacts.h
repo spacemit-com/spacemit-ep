@@ -149,7 +149,7 @@ bool        SupportsSpePool2dNcV2(bool     average,
                                   int64_t  dh,
                                   int64_t  dw,
                                   uint64_t epilogue);
-bool        SupportsSpeMv(int dtype, uint64_t epilogue, int nb, int kb, bool perm_inner);
+bool        SupportsSpeMv(int lhs, int rhs, int out, uint64_t epilogue, int nb, int kb, bool perm_inner);
 
 SpeKernelNs SelectSpeConv2dTransposeMmt4dPackWeightNs(SpeKernelTarget arch, int dtype, int nb, int kb, bool perm_inner);
 SpeKernelNs SelectSpeConv2dTransposeFinalizeNs(SpeKernelTarget arch, int dtype);
@@ -284,7 +284,8 @@ SpeKernelNs SelectSpePool2dMaxNcV2Ns(SpeKernelTarget arch,
 /// 32/8 the mmt4d-style packed layout); the packed layout only matches the ime2
 /// artifacts and falls back to the scalar reference implementation.
 // perm_inner=true selects [nc,kc,kb,nb]: FP32 16x8, FP16 32x8, RVV/scalar.
-SpeKernelNs SelectSpeMvNs(SpeKernelTarget arch, int dtype, uint64_t epilogue_type, int nb, int kb, bool perm_inner);
+SpeKernelNs
+SelectSpeMvNs(SpeKernelTarget arch, int lhs, int rhs, int out, uint64_t epilogue_type, int nb, int kb, bool perm_inner);
 
 SpeKernelNs SelectSpeMemcpyNs(SpeKernelTarget arch);
 SpeKernelNs SelectSpeMemcpy2dNs(SpeKernelTarget arch, int bytes);

@@ -35,10 +35,10 @@ template <typename T, size_t epilogue> void CheckPackedMV(bool rvv) {
                 Params params{};
                 params.parameters.MinMaxClip.f_min_value = -.25f;
                 params.parameters.MinMaxClip.f_max_value = .5f;
-                auto kernel                              = ext::scalar::spe_mv<T, nb, kb, epilogue, true>;
+                auto kernel                              = ext::scalar::spe_mv<T, T, T, nb, kb, epilogue, true>;
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
                 if (rvv) {
-                    kernel = ext::rvv::spe_mv<T, nb, kb, epilogue, true>;
+                    kernel = ext::rvv::spe_mv<T, T, T, nb, kb, epilogue, true>;
                 }
 #else
                 (void) rvv;

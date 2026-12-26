@@ -318,10 +318,10 @@ DenseQuantization ResolveDenseQuantization(const OpTileInvocation & invocation,
     const auto * op = invocation.op;
     quant.enabled = IsQuantizedDense(invocation);
     if (!quant.enabled) { return quant; }
-    quant.hp = (op->attribute("epilogue").dyn_cast<::pir::Int64Attribute>().data() &
-                ::paddle::dialect::SpineEpilogue::kHpRequant) != 0;
-    quant.dequant = (op->attribute("epilogue").dyn_cast<::pir::Int64Attribute>().data() &
-                     ::paddle::dialect::SpineEpilogue::kDequant) != 0;
+    using Epi = ::paddle::dialect::SpineEpilogue;
+    const auto flags = op->attribute("epilogue").dyn_cast<::pir::Int64Attribute>().data();
+    quant.hp = (flags & (Epi::kHpRequant | Epi::kHpDequant)) != 0;
+    quant.dequant = (flags & (Epi::kDequant | Epi::kHpDequant)) != 0;
     quant.minimum = minimum;
     quant.maximum = maximum;
     const auto & original_scale = BoundOperand(invocation, 6);
@@ -1160,7 +1160,7 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
         ir::Expr epilogue_init =
             QuantizedEpilogue(quant.enabled && !quant.dequant && !has_binary ? epilogue_stride : epilogue_float, quant,
                               nb, ir::Expr(int64_t(0)), has_binary);
-        if (has_binary && quant.enabled) {
+        if (has_binary && quant.enabled && !quant.dequant) {
             epilogue_init = AttachResidualEpilogue(epilogue_init, invocation);
         }
 
@@ -2146,7 +2146,7 @@ ir::stmt::BlockRef LowerMatmulMmt4dConstant(const OpTileInvocation & invocation,
     ir::Expr epilogue_init = QuantizedEpilogue(
         quant.enabled && !quant.dequant && !has_binary ? epilogue_stride : epilogue_float, quant, nb,
         ir::Expr(int64_t(0)), has_binary);
-    if (has_binary && quant.enabled) {
+    if (has_binary && quant.enabled && !quant.dequant) {
         epilogue_init = AttachResidualEpilogue(epilogue_init, invocation);
     }
 

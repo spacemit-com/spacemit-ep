@@ -273,7 +273,7 @@ K 和通道数取奇数以覆盖向量尾部，不假定固定 VLEN。
 
 ### `spe_mv` 后处理与 K 阈值更新
 
-`spe_mv` 现提供 `spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE|EPILOGUE_TYPE_MINMAXCLIP, false>(..., void *epilogue)`。
+`spe_mv` 现提供 `spe_mv<T,T,T, 1, 1, EPILOGUE_TYPE_NONE|EPILOGUE_TYPE_MINMAXCLIP, false>(..., void *epilogue)`。
 偏置仍为第三个指针参数，`epilogue` 仅在按最小值和最大值限幅时携带 `spe_epilogue_params_t<float>`。
 RVV 实现在 `K <= 2*V` 时使用小 K 内联汇编路径，在 `K <= 4*V` 时使用四向量路径，通用回退路径使用按 4/1 行处理的内建函数。
 在 VLEN=1024 的 A100 工作线程上，F32 的 `V` 为 32，F16 为 64。
@@ -487,7 +487,7 @@ LD_LIBRARY_PATH=/tmp:/usr/lib ./spacemit_spekernel_ext_perf_test \
 
 ## IME2 打包布局 MV（2026-08-27）
 
-ime2 `spe_mv` 模板现将权重布局参数化，签名为 `spe_mv<T, nb, kb, epilogue_type, perm_inner>`，IME2 显式传入 `perm_inner=false`。
+ime2 `spe_mv` 模板现将权重布局参数化，签名为 `spe_mv<T,T,T, nb, kb, epilogue_type, perm_inner>`，IME2 显式传入 `perm_inner=false`。
 `nb=kb=1` 沿用上一节内核的行优先 [m][k] 权重。
 `nb=32, kb=8` 使用 mmt4d 风格的打包权重 `[nc][kc][32][8]`（nc = ceil(m/32)，kc = ceil(k/8)，两个维度的尾部均由打包器补零）。
 `SelectSpeMvNs` 在 IME2 且 `perm_inner=false` 时选择此布局，特化阶段准备匹配的权重，代码生成时显式传入布局参数。

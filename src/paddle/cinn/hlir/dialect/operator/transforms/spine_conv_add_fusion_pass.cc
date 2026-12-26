@@ -14,6 +14,7 @@
 #include "paddle/phi_meta/common/float16.h"
 #include "paddle/pir/include/core/builtin_op.h"
 #include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
+#include "spe_kernel_artifacts.h"
 #include "utils/node_helper.h"
 
 #include <algorithm>
@@ -408,12 +409,14 @@ class ConvAddFusionPass final : public ::pir::Pass {
         } else if (!dtype.isa<::pir::Float16Type>() && !dtype.isa<::pir::Float32Type>()) {
             return false;
         }
+        const auto input_dtype = ::pir::ValueDtype(producer->operand_source(0));
+        const bool dequant = is_float && input_dtype.isa<::pir::Int8Type>();
         if (::pir::ValueDtype(result) != dtype || ::pir::ValueDtype(mm_result) != dtype ||
-            ::pir::ValueDtype(residual) != dtype || ::pir::ValueDtype(producer->operand_source(0)) != dtype) {
+            ::pir::ValueDtype(residual) != dtype || (!dequant && input_dtype != dtype)) {
             return false;
         }
 
-        const std::string expected_prec = is_int8 ? "int8" : "float";
+        const std::string expected_prec = (is_int8 || dequant) ? "int8" : "float";
         int64_t           old_nb = 0, old_kb = 0, input_channels = 0;
         bool              old_perm_inner = false;
         if (is_conv) {
@@ -619,35 +622,49 @@ class ConvAddFusionPass final : public ::pir::Pass {
             return true;
         }
 
-        // Float path (FP16 / FP32)
-        const auto tile = hlir::framework::DecideMmt4dAddTile(caps_, dtype, input_channels, is_matmul,
-                                                              /*hp_scale_safe=*/false, disable_hp_);
-        if (!tile || tile->nb != old_nb || tile->kb != old_kb || tile->perm_inner != old_perm_inner) {
-            return false;
-        }
+        // A real-valued Add has no quantization tail. A DEQUANT producer
+        // already owns its checked tile, scales, bias and zero-point correction.
+        auto attrs = producer->attributes();
+        attrs["binary_type"] = ::pir::StrAttribute::get(add->ir_context(), "add");
+        auto operands = producer->operands_source();
         ::pir::Builder builder(add->ir_context(), &block);
         builder.set_insertion_point(add);
-        ::pir::Value bias = producer->operand_source(2);
-        if (tile->hp_epilogue) {
-            if (!bias) {
-                const int64_t oc = ::pir::ValueDims(result).back();
-                if (oc <= 0) {
-                    return false;
-                }
-                bias = ::paddle::dialect::BuildAssignValue(builder, 0.0, { oc },
-                                                           ::pir::Float16Type::get(add->ir_context()));
-            } else if (!::pir::ValueDtype(bias).isa<::pir::Float16Type>()) {
-                bias = builder.Build<CastOp>(bias, ::phi::DataType::FLOAT16).result(0);
+        if (dequant) {
+            const auto flags = ::pir::IntAttr(producer, "epilogue");
+            const auto mb = ::pir::IntAttr(producer, "mb");
+            using backends::SpeKernelDType;
+            const auto out = dtype.isa<::pir::Float16Type>() ? SpeKernelDType::kFloat16 : SpeKernelDType::kFloat32;
+            if (!(flags & (SpineEpilogue::kDequant | SpineEpilogue::kHpDequant)) ||
+                !backends::SupportsSpeMmt4dAdd(caps_.KernelTarget(), static_cast<int>(SpeKernelDType::kInt8),
+                                               static_cast<int>(out), mb, old_nb, old_kb, old_perm_inner, flags)) {
+                return false;
             }
-        } else if (bias && !::pir::ValueDtype(bias).isa<::pir::Float32Type>()) {
-            bias = builder.Build<CastOp>(bias, ::phi::DataType::FLOAT32).result(0);
+        } else {
+            const auto tile = hlir::framework::DecideMmt4dAddTile(caps_, dtype, input_channels, is_matmul,
+                                                                  /*hp_scale_safe=*/false, disable_hp_);
+            if (!tile || tile->nb != old_nb || tile->kb != old_kb || tile->perm_inner != old_perm_inner) {
+                return false;
+            }
+            auto & bias = operands[2];
+            if (tile->hp_epilogue) {
+                if (!bias) {
+                    const int64_t oc = ::pir::ValueDims(result).back();
+                    if (oc <= 0) {
+                        return false;
+                    }
+                    bias = ::paddle::dialect::BuildAssignValue(builder, 0.0, { oc },
+                                                               ::pir::Float16Type::get(add->ir_context()));
+                } else if (!::pir::ValueDtype(bias).isa<::pir::Float16Type>()) {
+                    bias = builder.Build<CastOp>(bias, ::phi::DataType::FLOAT16).result(0);
+                }
+            } else if (bias && !::pir::ValueDtype(bias).isa<::pir::Float32Type>()) {
+                bias = builder.Build<CastOp>(bias, ::phi::DataType::FLOAT32).result(0);
+            }
+            attrs["mb"] = ::pir::Int64Attribute::get(add->ir_context(), tile->mb);
+            const auto flags =
+                (tile->hp_epilogue ? SpineEpilogue::kHpAddBias : SpineEpilogue::kAddBias) | SpineEpilogue::kRelu;
+            attrs["epilogue"] = ::pir::Int64Attribute::get(add->ir_context(), flags);
         }
-        auto attrs           = producer->attributes();
-        attrs["mb"]          = ::pir::Int64Attribute::get(add->ir_context(), tile->mb);
-        attrs["binary_type"] = ::pir::StrAttribute::get(add->ir_context(), "add");
-        const auto flags =
-            (tile->hp_epilogue ? SpineEpilogue::kHpAddBias : SpineEpilogue::kAddBias) | SpineEpilogue::kRelu;
-        attrs["epilogue"] = ::pir::Int64Attribute::get(add->ir_context(), flags);
         ::pir::Value fused_residual = residual;
         ::pir::Type  fused_type     = add->result(0).type();
         if (restore_reshape != nullptr) {
@@ -655,20 +672,8 @@ class ConvAddFusionPass final : public ::pir::Pass {
                 builder.Build<::paddle::dialect::ReshapeOp>(residual, ::pir::ValueDims(mm_result)).result(0);
             fused_type = mm_result.type();
         }
-        std::vector<::pir::Value> operands{ producer->operand_source(0),
-                                            producer->operand_source(1),
-                                            bias,
-                                            producer->operand_source(3),
-                                            producer->operand_source(4),
-                                            producer->operand_source(5),
-                                            ::pir::Value(),
-                                            ::pir::Value(),
-                                            ::pir::Value(),
-                                            fused_residual,
-                                            ::pir::Value(),
-                                            ::pir::Value(),
-                                            ::pir::Value(),
-                                            ::pir::Value() };
+        operands.resize(Conv2dIm2colMmt4dWithBinaryOp::kOperandCount);
+        operands[Conv2dIm2colMmt4dWithBinaryOp::kResidual] = fused_residual;
         ::pir::Value fused_result;
         if (is_conv) {
             fused_result = builder.Build<Conv2dIm2colMmt4dWithBinaryOp>(operands, attrs, fused_type).result(0);

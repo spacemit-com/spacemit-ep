@@ -174,9 +174,9 @@ RVV 将 DQ 与 FP32 矩累加融合，将仿射变换与 Q 融合，共遍历通
 
 ### 打包的 MV
 
-`spe_mv<T,nb,8,epilogue,true>` 使用 `[nc,kc,kb,nb]` 权重。FP32 取 NB=16，FP16 取 NB=32。
+`spe_mv<T,T,T,nb,8,epilogue,true>` 使用 `[nc,kc,kb,nb]` 权重。FP32 取 NB=16，FP16 取 NB=32。
 沿 N 向量化，广播每个有效 K 上的输入，以 FP32 累加 FP16 乘积。输入、偏置和输出均无需填充。权重在共享初始化阶段打包，内核不重排也不持有权重。
-行主序使用 `spe_mv<T,1,1,epilogue,false>`。
+行主序使用 `spe_mv<T,T,T,1,1,epilogue,false>`。
 所有架构均使用这个五参数模板，内层为 K 的权重仍由 IME2 或标量实现处理，并使用 `perm_inner=false`。
 完整约定见 `doc/okf-helper/references/nn.md`。
 
@@ -217,3 +217,11 @@ RMS 输入转换、Skip 的 FP32 求和、Instance 中心化方差和 Group 各�
 NHWC 的 Instance 在三次空间遍历中对独立通道向量化，NCHW 则对空间采样点向量化。Group 在同一组的统计中合并全部通道块。
 由布局决定的归约顺序可能与标量或 NC 不同，显式舍入边界保持不变。未引入 IME 依赖。
 参见[空间 API 约定](../okf-helper/references/normalization.md#compact-affine-spatial-entries)。
+
+### INT8 MV
+
+`spe_mv<int8_t,int8_t,Out,1,1,Epilogue,false>` 直接读取行主序 `[M,K]` 权重。
+当 0 < K ≤ VLENB 时，在各输出行间复用一个输入寄存器。长行使用 LMUL=2 加载有符号字节。
+两条路径都将 INT16 乘积拓宽归约到 INT32。
+每段最多处理 65536 个 K 元素，以 INT64 汇总各段结果。每行归约后立即做后处理并写回。
+INT8 REQUANT 和 FP16/FP32 DEQUANT 语义见 [MV 约定](scalar.md#int8-mv)。
