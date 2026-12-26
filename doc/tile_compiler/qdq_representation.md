@@ -133,26 +133,30 @@ Tile 根据该列表构建指针数组，供主机端 Init 执行期间使用。
 ## 共享 Conv1x1 / Constant-RHS MatMul + Add 融合
 
 Default 与 TileCompiler 在 Stage2 共享同一改写（`TargetSpecializationOptions::enable_conv_add_fusion = true`），执行时机在特化及激活融合之后、分离初始化和前向计算之前。
-该融合覆盖 **INT8**（`int8 + int8 -> int8` 再量化）、**FP16** 和 **FP32** 三种精度，以及两类生产者：
-1. 逐点 NHWC `pd_op.conv2d_im2col_mmt4d`（要求 `group == 1`、`kernel_size == [1,1]`、`strides == [1,1]`、`dilations == [1,1]`、`paddings == [0,0,0,0]`，严格拒绝非逐点卷积）→ `pd_op.conv2d_im2col_mmt4d_with_binary`。
-2. 常量 RHS `pd_op.matmul_mmt4d_constant`（严格拒绝运行时 RHS `pd_op.matmul_mmt4d` 及 INT8 DEQUANT 实数输出）→ `pd_op.matmul_mmt4d_constant_with_binary`。
+该融合支持浮点、INT8 再量化和 INT8 反量化输出，限于两类生产者。
 
-残差必须与生产者输出**严格同形状（不接受广播）**：静态全正等形，或由符号形状分析（`ShapeConstraintIRAnalysis::TryGetShapeOrDataForValue` 与逐轴 `IsEqual`）证明动态轴相等（运行时 ReDispatch 仍复核等形）。
-生产者可位于 `pd_op.add` 的任一输入；无条件融合。这不涵盖广播、非逐点 Conv、Direct/DW/GDW、展开卷积、Conv1D/3D、运行时 RHS MatMul 或 Mul。
+1. 逐点 NHWC `pd_op.conv2d_im2col_mmt4d` 要求 `group == 1`、`kernel_size == strides == dilations == [1,1]`、`paddings == [0,0,0,0]`，融合后为 `pd_op.conv2d_im2col_mmt4d_with_binary`。
+2. 常量 RHS 的 `pd_op.matmul_mmt4d_constant` 融合后为 `pd_op.matmul_mmt4d_constant_with_binary`。运行时 RHS 的 `pd_op.matmul_mmt4d` 保留独立 Add。
 
-槽位 0 至 8 保留上述稠密算子布局，槽位 9 为只读残差张量，槽位 10 至 13 在 INT8 模式下依次为残差 F32 缩放因子、残差 I8 零点、最终 F32 缩放因子及最终 I8 零点（FP16/FP32 模式下槽位 6..8 与 10..13 均留空）。
-`binary_type` 必须为 `add`。两类算子均为纯 SSA 操作（无副作用），通过 v2 接口 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2` 的独立只读残差参数 `out_rhs` 和独立输出 `out` 执行，不改写残差存储，也不要求残差与输出共享缓冲区或相同的物理行步长。
-因此残差可来自图输入、导出输出、跨分支共享值、视图或与特征同一输入，CSE / DCE / WeightCopy / `TensorLayoutPlan` 均无需针对残差相加做原地覆写特判。
+生产者可位于 Add 的任一侧。生产者结果必须仅供这次 Add 使用且未导出。残差、生产者输出和 Add 输出必须同类型且同形状，不接受广播。静态维度须为正，动态维度须经符号形状分析逐轴证明相等，运行时 ReDispatch 再核对一次。此规则不涉及 Direct、DW/GDW、展开卷积、Conv1D/3D 或 Mul。
 
-统一算术语义为 **Clip-before-Add**（先加偏置并做 MinMaxClip，再加残差）：
-- **INT8**：根据带类型的 `col_scale`、`col_sum` 或 `colsum_colscale_hp`，结合原始权重打包算子还原原始参数，重建融合准备操作：普通精度（140）以 `(1,0)` 归一化重建实数域准备操作，Conv/MatMul 的编码域裁剪边界转换为 Add 前实数域边界 `(code - out_zp) * out_scale`；HP 精度（224）则按最终输出缩放 `y_s` 归一化到目标量化域（`ColSumColScaleHpOp` 传入 `(y_s, 0)`，裁剪边界 `(code - out_zp) * out_scale / y_s`，残差缩放 `r_s / y_s`，`out_scale = 1.0`，详见下方“稠密 HP 后处理契约”）。先裁剪再加残差，最后按最终 `(output_scale, output_zp)` 再量化并饱和到 `[-128,127]`。
-- **FP16 / FP32**：直接保留生产者已有裁剪边界（槽位 3/4），先执行 `clamp(dot + bias, lo, hi)` 再加 `residual`（FP16 路径为 `fp16(clip(fp16(dot + bias), lo, hi)) + res_fp16`），epilogue 统一携带 `MinMaxClip` 位（136 或 FP16 HP 192）。
+### 残差和编码槽位
 
-HP 策略对 K1 与 K3 一视同仁（与未融合 `DecideInnerTileMMT4D` 保持一致，由 `DecideMmt4dAddTile` 统一决策，仅 block size / `perm_inner` 与实际产物能力存在硬件差异）：
-- **INT8 Conv / MatMul**：K3/IME2 与 K1/IME1 在满足 `hp_scale_safe`（且 Conv 满足 `IC <= 256`）时均启用 HP（224，K3 用 `32x32x16`、K1 用 `8x16x8`，若 MatMul 原无偏置则补零偏置向量），否则走普通精度（140，K3 用 `16x32x16`、K1 用 `8x16x8`）。
-- **FP16 Conv / MatMul**：策略层统一在 Conv 且 `IC <= 256` 时尝试 HP（192），由 `SupportsMatrixAddTile` 按产物能力兜底——K3/IME2 `16x32x8` 命中 192（否则 136），K1/RVV `8x16x8, perm_inner=true` 回退 136。
-- **FP32 Conv / MatMul**：K3/RVV 选 `8x32x8, perm_inner=true`（136）；K1/RVV 选 `8x16x8, perm_inner=true`（136）。
-所有路径均已彻底移除 `InplaceADD` 标志与 v1 内核依赖。
+`binary_type` 为 `add`。前九个槽位沿用稠密算子的布局，槽位 9 为只读残差 `out_rhs`，与 `out` 共享元素类型，物理行步长可以不同。只有 INT8 输出需要在槽位 10 至 13 提供残差 F32 缩放因子、残差 I8 零点、最终 F32 缩放因子及最终 I8 零点。两类融合算子均产生独立 SSA 结果，因而残差仍可来自图输入、导出输出、共享值或视图。
+
+| 路径 | 槽位 6 | 槽位 7 | 槽位 8 | 槽位 10 至 13 |
+|---|---|---|---|---|
+| INT8 DEQUANT（138） | FP32 scale | INT32 列修正 | 空 | 空 |
+| INT8 HP DEQUANT（208） | FP16 scale | 空，修正已折入偏置 | 空 | 空 |
+| INT8 REQUANT（140） | FP32 scale | INT32 列修正 | 归一化零点 | 残差和输出编码 |
+| INT8 HP REQUANT（224） | FP16 scale | 空 | 空 | 归一化后的残差和输出编码 |
+| FP16 / FP32（136、192） | 空 | 空 | 空 | 空 |
+
+### 先裁剪再加残差
+
+- **DEQUANT** 复用已通过安全检查的生产者分块、权重、偏置、裁剪边界和量化参数。融合前检查目标是否提供相同分块、输出类型和 epilogue 的 `spe_mmt4d_add_quantize_v2`，若缺失则保留独立 Add。普通精度在 FP32 域做修正、缩放、偏置和裁剪，再转成输出类型。HP 使用 FP16 参数并在 FP16 域完成偏置与裁剪。两条路径都在输出类型下加残差，因而 208 的 FP32 输出先扩宽到 FP32 再加 FP32 残差。HP 无法精确表示的静态 Clip 端点和运行时 Clip 边界保留在独立算子上。
+- **REQUANT** 根据 `col_scale`、`col_sum` 或 `colsum_colscale_hp` 及权重打包算子重建融合参数。普通精度（140）使用 `(1,0)` 归一化，裁剪边界转换为 `(code - out_zp) * out_scale`。HP（224）以最终输出缩放因子 `y_s` 归一化，给 `ColSumColScaleHpOp` 传入 `(y_s, 0)`，裁剪边界为 `(code - out_zp) * out_scale / y_s`，残差缩放为 `r_s / y_s`，`out_scale = 1.0`。两者都在加残差后再量化并饱和到 `[-128,127]`。K1、K3 仅在 HP 数值证明通过且 Conv 满足 `IC <= 256` 时才使用 224。
+- **浮点** 调用 `spe_mmt4d_add_v2`，保留生产者已有的裁剪边界。FP16 Conv 在 `IC <= 256` 且有对应产物时尝试 192，其他浮点组合用 136。K3 FP16 HP 使用 `16x32x8`，K1 FP16 使用 `8x16x8, perm_inner=true`。FP32 在 K3、K1 分别使用 `8x32x8`、`8x16x8`，均为 `perm_inner=true`。
 
 ## 原生 ConvTranspose
 
@@ -218,7 +222,7 @@ Default 动态实数输出 MatMul 保留相同的语义槽位。第 3、4 号槽
 
 仅当没有 Q 算子直接使用 Conv 输出时，共享 QDQ 变换才会绑定 `DQ(feature), DQ(weight) -> Conv`。
 计算精度仍为 `int8`，实数结果默认为 FP32，也可显式声明为 FP16。已导出或共享的 DQ 仍可观察。
-特化后的 MMT4D 结果保留该浮点类型，使用 `ADD_BIAS_MINMAXCLIP_DEQUANT`（138），参数计算如下。
+特化后的 MMT4D 结果保留该浮点类型，普通路径使用 `ADD_BIAS_MINMAXCLIP_DEQUANT`（138），参数计算如下。
 
 ```text
 col_sum[nc,nb] = -int32(F_zp) * sum_reduction_axes(int32(packed_W))
@@ -230,11 +234,11 @@ out_zp        = null
 准备阶段复用 ColScale，将分母设为 1，偏置保留实数单位，并沿用原有的有符号字节打包和填充方式。
 只有 DEQUANT 算法允许省略输出零点，整数 REQUANT 不变。实数输出的 INT8 Conv 使用 MMT4D，也可使用从旧版迁移的 Direct 实现。
 K1 的 3x3 Direct2D S1/S2 和 K3 的 Direct1D 1xKW（`KW >= 2`, `S=1`, `D ∈ [1, 16]`）均可产生 FP32 输出（K3 Direct1D 亦支持静态 INT8 REQUANT 输出）。
-Direct 仍不支持 FP16 输出，DW 和 Expand 仍使用整数输出产物。所有 Direct 情形均保留 FP32 偏置和缩放因子，使用普通尾处理。
-打包前，输出类型参与分块选择。K3 对两种实数输出都使用 m16n32k16。
+Direct 支持 FP16 和 FP32 输出，DW 和 Expand 仍使用整数输出产物。所有 Direct 情形均保留 FP32 偏置和缩放因子，使用普通尾处理。
+打包前，输出类型参与分块选择。K3 对两种实数输出都支持普通 m16n32k16 与 HP m32n32k16。
 K1 保留 m8n16k8，使用 IME1 FP16/FP32 DEQUANT 及对应的标量参考实现。
-FP16 在 FP32 缩放、加偏置和裁剪后仅缩窄一次，不会换用较宽类型的标量回退实现。
-整数累加前无需实际生成浮点 DQ 值，因此不保证对任意缩放因子都与经过 FP16 中间舍入的结果逐位等价。即使输出为 FP16，偏置和缩放因子也仍按 FP32 准备。
+普通 FP16 输出在 FP32 缩放、加偏置和裁剪后仅缩窄一次，不会换用较宽类型的标量回退实现。
+整数累加前无需实际生成浮点 DQ 值，因此不保证对任意缩放因子都与经过 FP16 中间舍入的结果逐位等价。普通 138 的偏置和缩放因子按 FP32 准备。
 
 普通 REQUANT 中 `out_zp` 保持独立。最终尾处理先对归一化后的实数结果舍入，再加输出零点。
 将零点并入偏置会改变中点取偶的结果，例如 round_even(0.5)+3 与 round_even(3.5) 不同。
@@ -293,7 +297,7 @@ PIR 常量上下文在归约之前检查原始有符号 INT8 数据大小及逻�
 特化先查询符合条件的目标候选项，只有在 HP 候选项可用时才进行 INT8 数值证明。若证明失败，同一策略会在打包前选择普通分块。
 卷积 MMT4D 的各个变体和常量 MatMul 都按最终选定的分块打包并准备参数。
 若为 IME2（VLEN=1024）、输入类型是 INT8 或 FP16，且原始输入通道数在 [1, 256] 内，则选择 `HP_ADD_BIAS | MinMaxClip`。
-INT8 还要求对常量缩放因子做数值证明，每个 F32 的 `Ws*Is/Os` 都必须落在闭区间 `[2^-8, max_binary16/(127*127*K)]` 内。
+INT8 再量化还要求对常量缩放因子做数值证明，每个 F32 的 `Ws*Is/Os` 都必须落在闭区间 `[2^-8, max_binary16/(127*127*K)]` 内。
 `K` 是打包、对齐和展开前原始卷积核每组的 `IC*KH*KW`。
 Default 稠密算子初始化也使用内部共享策略 `spacemit::utils::IsInt8HpRequantScaleSafe`。
 下界由该策略的精度要求给出，并非 binary16 的最小正规数。给定固定的缩放因子、偏置和零点，FP32 折叠序列相对于列和单调。
@@ -306,16 +310,20 @@ Default 稠密算子初始化也使用内部共享策略 `spacemit::utils::IsInt
 右操作数为常量的 INT8 再量化 MatMul 使用相同的缩放因子证明和 HP 参数准备流程。
 逻辑 K、N 根据原始二维右操作数及 `transB` 确定，不受卷积专用 IC 限制。证明时先确认右操作数为初始化器且输出为 INT8，再读取输出编码。
 若偏置缺省，在 HP 准备前生成逻辑长度为 N 的 FP32 零向量。有任何缩放因子不安全或无法完成证明时，保留普通再量化。
-浮点 MatMul、运行时右操作数以及输出 FP16/FP32 的 DEQUANT 均不会选择 HP。
+浮点 MatMul、运行时右操作数和动态量化编码保持普通路径。
+
+实数输出的 INT8 MMT4D 使用独立的逐通道 HP 证明。对静态、对称权重，令 `s = F_scale * W_scale`、`b = Bias_real - F_zp * sum(W) * s`，缺省偏置按零处理。准备时传入中性输出编码 (1, 0)，产生半精度 `s16` 和 `b16`。原始缩放因子须至少为最小正规半精度值 2⁻¹⁴。检查 `128 * sum(abs(W))` 在 INT32 内，缩放后的最大点积、折入的偏置及其绝对值和均适合 FP16。非零折入偏置不能下溢成零，且输入为零点时，半精度结果必须等于原偏置的半精度值。任何一列无法证明则整层回退 138。禁用半精度尾处理时也回退。
+
+208 的计算顺序为整数点积、乘 s16、缩窄到 FP16、加 b16、FP16 裁剪、转换到输出类型。FP32 输出保留半精度舍入，无法保证与 138 逐元素相同。若融合残差，则在最后按输出精度相加。K1 与 K3 的分块同各自的 HP 再量化路径。
 
 对于再量化，INT8 MMT4D 产物选择器接受 K3/IME2 的 `m16n32k16`/140 与 `m32n32k16`/224，以及 K1/IME1 的 `m8n16k8`/140 与 `m8n16k8`/224。
-DEQUANT 保留 `m16n32k16`/138 与 `m8n16k8`/138。
+DEQUANT 支持 K3 的 `m16n32k16`/138、`m32n32k16`/208 及 K1 的 `m8n16k8`/138、208。
 `DecideInnerTileMMT4D` 与 `DecideMmt4dAddTile` 选择相匹配的 M 块：K3 INT8 HP 使用 m32、普通使用 m16，K1 INT8 HP 与普通均使用 `m8n16k8`，K3 FP16 HP 保留 `m16n32k8`/192。
-IME2 产物保留两个量化实例，也保留适用于 3x4、6x8 和 7x8 卷积核、步长 2、膨胀率 1 的展开融合打包实现，支持 m16/m32 与 k16。
+IME2 产物保留已有再量化实例，也保留适用于 3x4、6x8 和 7x8 卷积核、步长 2、膨胀率 1 的展开融合打包实现，支持 m16/m32 与 k16。
 HP 分块及掩码遵循已有 kernel 实例，不引入 `m32n32k8` 或 HP 搭配普通 `REQUANT`（196）的组合。
 代码生成原样转发已记录的分块和尾处理类型。
 `kernel_abi.cc::EpilogueToken` 将 192 映射到 `EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP`，将 224 映射到 `EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT`。
-生成的源码包含定义这两个标记的 kernel 头文件。只有产物选择和模板标记生成均支持所需的尾处理类型，模型才能编译成功。
+208 映射到 `EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT`。生成源码包含这些标记的 kernel 头文件。只有产物选择和模板标记生成均支持所需的尾处理类型，模型才能编译成功。
 
 INT8 HP 使用 `pd_op.colsum_colscale_hp`，经 lowering 调用扩展 kernel `spe_colsum_colscale_hp<int8_t, _spe_fp16_>`。
 它由打包权重计算以下逐输出通道的逻辑向量。

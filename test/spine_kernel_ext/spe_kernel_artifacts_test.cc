@@ -129,23 +129,45 @@ TEST(SpeKernelArtifactsTest, PoolAndDepthwiseDispatchAndValidation) {
     EXPECT_THROW(SelectSpeConv2dDwNcCommonNs(rvv32, f16, 64, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP), std::invalid_argument);
 }
 
+TEST(SpeKernelArtifactsTest, MvQuantizedLayoutsAndFallback) {
+    const auto i8 = SpeKernelDTypeId("int8_t"), f16 = SpeKernelDTypeId("_spe_fp16_"), f32 = SpeKernelDTypeId("float");
+    for (int out : { i8, f16, f32 }) {
+        const auto flags =
+            out == i8 ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
+        const auto select = [&](SpeKernelTarget target, int nb, int kb) {
+            return SelectSpeMvNs(target, i8, i8, out, flags, nb, kb, false);
+        };
+        ExpectNs(select(RvvTarget(), 1, 1), SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv);
+        ExpectNs(select(Ime1Target(), 16, 8), SpeKernelScope::kSpeKernelExt, SpeKernelArch::kIme1);
+        ExpectNs(select(Ime2Target(), 32, 16), SpeKernelScope::kSpeKernelExt, SpeKernelArch::kIme2);
+        ExpectNs(select(Ime2Target(), 32, 8), SpeKernelScope::kSpeKernelExt, SpeKernelArch::kScalar);
+        ExpectNs(select(Ime2Target(kSpeKernelRvv), 32, 16), SpeKernelScope::kSpeKernelExt, SpeKernelArch::kScalar);
+        ExpectNs(select(Ime1Target(), 32, 16), SpeKernelScope::kSpeKernelExt, SpeKernelArch::kScalar);
+        EXPECT_FALSE(SupportsSpeMv(i8, i8, out, flags, 16, 8, true));
+        EXPECT_FALSE(SupportsSpeMv(i8, f32, out, flags, 16, 8, false));
+        EXPECT_FALSE(SupportsSpeMv(i8, i8, out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT, 32, 16, false));
+        EXPECT_THROW(select(Ime2Target(), 16, 16), std::invalid_argument);
+    }
+    EXPECT_FALSE(SupportsSpeMv(i8, i8, i8, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT, 32, 16, false));
+    EXPECT_FALSE(SupportsSpeMv(i8, i8, f16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 32, 16, false));
+}
+
 TEST(SpeKernelArtifactsTest, MvIm2colTileCopyAndResizeDispatch) {
     const int  f32 = SpeKernelDTypeId("float"), f16 = SpeKernelDTypeId("_spe_fp16_"), i8 = SpeKernelDTypeId("int8_t");
     const auto rvv = RvvTarget(32), ime2 = Ime2Target(), scalar = ScalarTarget();
 
     // MV: row-major RVV, transposed inner-N RVV, packed IME2 vs non-IME2 scalar fallback
-    ExpectNs(SelectSpeMvNs(rvv, f32, EPILOGUE_TYPE_NONE, 1, 1, false), SpeKernelScope::kSpeKernelExt,
+    ExpectNs(SelectSpeMvNs(rvv, f32, f32, f32, EPILOGUE_TYPE_NONE, 1, 1, false), SpeKernelScope::kSpeKernelExt,
              SpeKernelArch::kRvv);
-    ExpectNs(SelectSpeMvNs(rvv, i8, EPILOGUE_TYPE_NONE, 1, 1, false), SpeKernelScope::kSpeKernelExt,
-             SpeKernelArch::kScalar);
-    ExpectNs(SelectSpeMvNs(rvv, f32, EPILOGUE_TYPE_MINMAXCLIP, 16, 8, true), SpeKernelScope::kSpeKernelExt,
+    EXPECT_THROW(SelectSpeMvNs(rvv, i8, i8, i8, EPILOGUE_TYPE_NONE, 1, 1, false), std::invalid_argument);
+    ExpectNs(SelectSpeMvNs(rvv, f32, f32, f32, EPILOGUE_TYPE_MINMAXCLIP, 16, 8, true), SpeKernelScope::kSpeKernelExt,
              SpeKernelArch::kRvv);
-    ExpectNs(SelectSpeMvNs(rvv, f16, EPILOGUE_TYPE_NONE, 32, 8, true), SpeKernelScope::kSpeKernelExt,
+    ExpectNs(SelectSpeMvNs(rvv, f16, f16, f16, EPILOGUE_TYPE_NONE, 32, 8, true), SpeKernelScope::kSpeKernelExt,
              SpeKernelArch::kRvv);
-    EXPECT_THROW(SelectSpeMvNs(rvv, f32, EPILOGUE_TYPE_NONE, 32, 8, true), std::invalid_argument);
-    ExpectNs(SelectSpeMvNs(ime2, f16, EPILOGUE_TYPE_NONE, 32, 8, false), SpeKernelScope::kSpeKernelExt,
+    EXPECT_THROW(SelectSpeMvNs(rvv, f32, f32, f32, EPILOGUE_TYPE_NONE, 32, 8, true), std::invalid_argument);
+    ExpectNs(SelectSpeMvNs(ime2, f16, f16, f16, EPILOGUE_TYPE_NONE, 32, 8, false), SpeKernelScope::kSpeKernelExt,
              SpeKernelArch::kIme2);
-    ExpectNs(SelectSpeMvNs(rvv, f16, EPILOGUE_TYPE_NONE, 32, 8, false), SpeKernelScope::kSpeKernelExt,
+    ExpectNs(SelectSpeMvNs(rvv, f16, f16, f16, EPILOGUE_TYPE_NONE, 32, 8, false), SpeKernelScope::kSpeKernelExt,
              SpeKernelArch::kScalar);
 
     // TileCopy, Im2col (fixed + common), Resize2D
@@ -340,6 +362,28 @@ TEST(SpeKernelArtifactsTest, ConvTransposeDispatchAndCol2imPairs) {
     EXPECT_THROW(SelectSpeCol2im2dNcNs(scalar, f32, f32, 3, 3, 1, 1), std::invalid_argument);
     EXPECT_THROW(SelectSpeConv2dTransposeMmt4dPackWeightNs(scalar, i8, 32, 16, true), std::invalid_argument);
     EXPECT_THROW(SelectSpeMmt4dQuantizeNs(scalar, i8, i8, i32, 32, 32, 16, EPILOGUE_TYPE_NONE), std::invalid_argument);
+}
+
+TEST(SpeKernelArtifactsTest, RealMmt4dAddSharesMatrixTilesAndExcludesBareAccumulators) {
+    const int      i8 = SpeKernelDTypeId("int8_t"), i32 = SpeKernelDTypeId("int32_t");
+    constexpr auto hp = EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT, dq = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
+    for (const auto out : { SpeKernelDTypeId("float"), SpeKernelDTypeId("_spe_fp16_") }) {
+        for (const auto flags : { hp, dq }) {
+            const int m = flags == hp ? 32 : 16;
+            for (bool add : { false, true }) {
+                const auto supports = add ? SupportsSpeMmt4dAdd : SupportsSpeMmt4d;
+                EXPECT_TRUE(supports(ScalarTarget(), i8, out, m, 32, 16, false, flags));
+                EXPECT_TRUE(supports(ScalarTarget(), i8, out, 8, 16, 8, false, flags));
+                EXPECT_FALSE(supports(Ime2Target(), i8, out, 48 - m, 32, 16, false, flags));
+                EXPECT_FALSE(supports(Ime1Target(), i8, out, 8, 16, 8, true, flags));
+            }
+            ExpectNs(SelectSpeMmt4dAddQuantizeNs(Ime2Target(), i8, i8, out, m, 32, 16, flags),
+                     SpeKernelScope::kSpeKernel, SpeKernelArch::kIme2);
+            ExpectNs(SelectSpeMmt4dAddQuantizeNs(Ime1Target(), i8, i8, out, 8, 16, 8, flags),
+                     SpeKernelScope::kSpeKernel, SpeKernelArch::kIme1);
+        }
+    }
+    EXPECT_FALSE(SupportsSpeMmt4dAdd(ScalarTarget(), i8, i32, 16, 32, 16, false, EPILOGUE_TYPE_NONE));
 }
 
 TEST(SpeKernelArtifactsTest, GatherDispatchFollowsCapabilities) {

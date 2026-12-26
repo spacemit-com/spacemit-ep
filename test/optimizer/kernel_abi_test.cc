@@ -118,6 +118,8 @@ std::vector<EntryCase> AllRegisteredCases() {
         { "spe.semantic", std::string("pd_op.mean") }
     };
 
+    const std::string kMvDef  = "float, float, float, 1, 1, EPILOGUE_TYPE_NONE, false";
+    const std::string kMvExp  = "int8_t, uint8_t, int64_t, 17, 19, EPILOGUE_TYPE_MINMAXCLIP_REQUANT, true";
     const std::string kWinDef = "float, 1, 1, 1, 1, 1, 1, 1, EPILOGUE_TYPE_NONE";
     const std::string kWinExp = "_spe_fp16_, 17, 5, 7, 2, 3, 4, 6, EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
     const std::string kMmtDef =
@@ -298,11 +300,7 @@ std::vector<EntryCase> AllRegisteredCases() {
          "_spe_fp16_, 17, 8, EPILOGUE_TYPE_MINMAXCLIP_REQUANT"                                                                                                                                           },
         { "spekernel_ext", "spe_pool2d_avg_nc",                      false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
         { "spekernel_ext", "spe_pool2d_max_nc",                      false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
-        { "spekernel_ext",
-         "spe_mv",                                                   false,
-         epi_none,                                                                           "float, 1, 1, EPILOGUE_TYPE_NONE, false",
-         {},
-         "_spe_fp16_, 17, 19, EPILOGUE_TYPE_MINMAXCLIP_REQUANT, true"                                                                                                                                    },
+        { "spekernel_ext", "spe_mv",                                 false, epi_none,        kMvDef,                                   {},              kMvExp                                           },
         { "spekernel_ext", "spe_reduce_nc",                          false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",
          sem_reduce_exp,                                                                                                                                "_spe_fp16_, int64_t, spe_reduce_op::ReduceMean" },
         { "spekernel_ext", "spe_reduce_cn",                          false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",

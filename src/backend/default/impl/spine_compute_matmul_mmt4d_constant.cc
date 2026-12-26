@@ -35,9 +35,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         if (quantized_ && config_.perm_inner) {
             SPINE_THROW_INVALID_ARGUMENT("native dense algorithm dtype/packing mismatch");
         }
-        const bool dequant = quantized_ &&
-                             (output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16) &&
-                             (item.GetIntAttribute("epilogue") & (1u << sk::spe_epilogue_type::DEQUANT));
+        const bool dequant = quantized_ && detail::IsDenseDequant(item.GetIntAttribute("epilogue"));
         epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb, dequant);
         if (TensorBytes(inputs[5]) < size_t(Multiply(Multiply(packed_.kc, config_.kb), packed_.bytes))) {
             SPINE_THROW_INVALID_ARGUMENT("packed dense requires an explicit aligned-K padding row");
@@ -303,12 +301,6 @@ std::unique_ptr<ComputeDispatch> CreateMatmulMmt4dConstantDispatch(const Operato
                                                                    const std::vector<SpineTensorInfo> & inputs,
                                                                    const SpineTensorInfo &              output,
                                                                    const NativeKernelOptions &          options) {
-    if (item.OpType() == "pd_op.matmul_mmt4d_constant_with_binary") {
-        SPINE_EXPECT(inputs.size() == 14 && inputs[9].dtype == inputs[0].dtype && inputs[9].dtype == output.dtype &&
-                         (output.dtype == core::dtype::kInt8 || output.dtype == core::dtype::kFloat16 ||
-                          output.dtype == core::dtype::kFloat32),
-                     "MatMul Add requires matching INT8/FP16/FP32 data and output dtypes");
-    }
     detail::ValidatePackedDenseTypes(item, inputs, output);
     return std::make_unique<SpineMatmulMmt4dConstantDispatch>(item, inputs, output, options);
 }

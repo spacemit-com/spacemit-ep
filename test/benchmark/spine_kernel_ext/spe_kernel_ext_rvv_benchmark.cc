@@ -195,8 +195,8 @@ template <typename T, int64_t k> void SpeMv(benchmark::State & state) {
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
-                    mlir::speir::spekernel_ext::rvv::spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE, false>(vec, weight, bias, out,
-                                                                                                k, m, nullptr);
+                    mlir::speir::spekernel_ext::rvv::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_NONE, false>(
+                        vec, weight, bias, out, k, m, nullptr);
                 }
             });
         },
@@ -227,8 +227,8 @@ template <typename T, int64_t k> void SpeMvIme2Packed(benchmark::State & state) 
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kInnerCount; ++i) {
-                    mlir::speir::spekernel_ext::ime2::spe_mv<T, 32, 8, EPILOGUE_TYPE_NONE, false>(vec, weight, bias,
-                                                                                                  out, k, m, nullptr);
+                    mlir::speir::spekernel_ext::ime2::spe_mv<T, T, T, 32, 8, EPILOGUE_TYPE_NONE, false>(
+                        vec, weight, bias, out, k, m, nullptr);
                 }
             });
         },
@@ -267,8 +267,8 @@ template <typename T, int64_t k> void SpeMvRvvPacked(benchmark::State & state) {
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
-                    mlir::speir::spekernel_ext::rvv::spe_mv<T, nb, 8, EPILOGUE_TYPE_NONE, true>(vec, weight, bias, out,
-                                                                                                k, m, nullptr);
+                    mlir::speir::spekernel_ext::rvv::spe_mv<T, T, T, nb, 8, EPILOGUE_TYPE_NONE, true>(
+                        vec, weight, bias, out, k, m, nullptr);
                 }
             });
         },
@@ -294,8 +294,8 @@ template <typename T, int64_t k> void SpeMvIme2(benchmark::State & state) {
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kInnerCount; ++i) {
-                    mlir::speir::spekernel_ext::ime2::spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE, false>(vec, weight, bias, out,
-                                                                                                 k, m, nullptr);
+                    mlir::speir::spekernel_ext::ime2::spe_mv<T, T, T, 1, 1, EPILOGUE_TYPE_NONE, false>(
+                        vec, weight, bias, out, k, m, nullptr);
                 }
             });
         },

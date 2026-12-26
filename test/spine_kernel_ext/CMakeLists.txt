@@ -27,6 +27,7 @@ set(SPINE_KERNEL_EXT_TEST_SRCS
     spe_kernel_ext_quantization_test.cc
     spe_kernel_ext_quantized_average_test.cc
     spe_kernel_ext_quantized_dw_test.cc
+    spe_kernel_ext_quantized_mv_test.cc
     spe_kernel_ext_reduce_avg_nc_test.cc
     spe_kernel_ext_reduce_max_nc_test.cc
     spe_kernel_ext_reduce_test.cc
@@ -60,6 +61,11 @@ target_link_libraries(spacemit_ep_test_spine_kernel_ext
 if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
   target_compile_definitions(spacemit_ep_test_spine_kernel_ext
                              PRIVATE SPACEMIT_SPEKERNEL_TEST_RVV=1)
+endif()
+
+if(SPINE_KERNEL_ENABLE_IME1 AND SPINE_COMPILER_SUPPORT_RISCV_SPACEMIT_IME1)
+  target_compile_definitions(spacemit_ep_test_spine_kernel_ext
+                             PRIVATE SPACEMIT_SPEKERNEL_TEST_IME1=1)
 endif()
 
 if(SPINE_KERNEL_ENABLE_IME2

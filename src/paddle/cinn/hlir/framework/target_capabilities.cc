@@ -282,13 +282,13 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
         tile.hp_epilogue = channels > 0 && channels <= kHpMaxInputChannels &&
                            (!dtype.isa<::pir::Int8Type>() || int8_hp_scale_safe);
     } else if (op->name() == "pd_op.matmul" && dtype.isa<::pir::Int8Type>()) {
-        // The proof includes constant RHS and requant output eligibility.
+        // The proof includes constant RHS and the output-specific scale bounds.
         // MatMul uses logical K in the scale proof, not Conv's IC threshold.
         tile.hp_epilogue = int8_hp_scale_safe;
     }
     // Precision policy participates in blocking selection; changing only the
     // epilogue after packing would violate the selected kernel ABI.
-    if (disable_float16_epilogue || real_output_int8) tile.hp_epilogue = false;
+    if (disable_float16_epilogue) tile.hp_epilogue = false;
     if (dtype.isa<::pir::Int8Type>()) {
         // Match the legacy MMT4D dispatch for ordinary and expanded Conv.
         // Output dtype cannot silently switch a narrow target to a wide tile.
@@ -345,7 +345,8 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
     const auto available = [&]() {
         // Floating MatMul also lowers with the universal bias + unbounded
         // clip instance, regardless of the presence of its optional bias.
-        const auto epilogue = real_output_int8 ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT :
+        const auto epilogue = real_output_int8 ?
+                (tile.hp_epilogue ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT) :
             dtype.isa<::pir::Int8Type>() ?
                 (tile.hp_epilogue ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) :
                 (tile.hp_epilogue ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
@@ -432,7 +433,7 @@ InnerTile DecideMvWeightTile(const TargetCapabilities & caps, ::pir::Type weight
     }
     const InnerTile tile{ 1, half ? 32 : 16, 8, !half || !caps.HasIme2() || caps.VlenBits() != 1024 };
     if (SupportsSpeConv2dMmt4dPackWeight(compute, tile.nb, tile.kb, tile.perm_inner) &&
-        SupportsSpeMv(compute, EPILOGUE_TYPE_NONE, tile.nb, tile.kb, tile.perm_inner)) {
+        SupportsSpeMv(compute, compute, compute, EPILOGUE_TYPE_NONE, tile.nb, tile.kb, tile.perm_inner)) {
         return tile;
     }
     return { 1, 1, 1 };
@@ -465,7 +466,7 @@ InnerTile DecideSEWeightTile(const TargetCapabilities & caps, ::pir::Type featur
     if (tile.nb != 1 || tile.kb != 1) {
         return tile;
     }
-    PADDLE_ENFORCE_EQ(SupportsSpeMv(compute, EPILOGUE_TYPE_NONE, 1, 1, false), true,
+    PADDLE_ENFORCE_EQ(SupportsSpeMv(compute, compute, compute, EPILOGUE_TYPE_NONE, 1, 1, false), true,
                       ::common::errors::InvalidArgument("SE has no compatible MV layout"));
     return { 1, 1, 1 };
 }

@@ -270,6 +270,8 @@ void multiply_tile(ConstPackedPtr<float, Tile2D<8, 8>> lhs,
 }
 ```
 
+普通和带残差的 INT8 MMT4D v2 都支持 FP16、FP32 实数输出。138 使用 FP32 scale、可选偏置及显式修正。208 使用 FP16 scale 和折入列修正的 FP16 偏置，先完成整数点积，缩放后转为 FP16，再加偏置和裁剪。FP32 输出在裁剪后扩宽。残差与输出同型，最后相加。IME1 对两种尾处理使用 8×16×8，IME2 分别使用 16×32×16 与 32×32×16。按 NB 补齐参数，末块也必须可读。详见[准入和准备](../../tile_compiler/qdq_representation.md#dense-hp-epilogue-contract)。
+
 ### `spe_permute`
 
 - 状态（Status）：元素字节数 1、2、4、8 的注册组合为 `stable`
@@ -1014,14 +1016,14 @@ ref::spe_reduce_cn<float, float, spe_reduce_op::ReduceSum>(x, 0, {12, 4}, rows, 
 作用域为 `spekernel_ext`。FP32/FP16 都以 FP32 累加。偏置可为空，使用计算类型 `T`，与 MMT4D 后处理使用 FP32 偏置的约定不同。
 
 ```cpp
-// One signature for scalar, RVV and IME2; perm_inner is always explicit.
-template <typename T, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
+template <typename Lhs, typename Rhs, typename Out,
+          size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
 void spe_mv(void *vec, void *weight, void *bias, void *out,
             int64_t k, int64_t m, void *epilogue);
 ```
 
 `vec[k]`、可选的 `bias[m]` 和 `out[m]` 均按实际逻辑大小存储。
-打包权重分别有 `nc=ceil(m/nb)` 和 `kc=ceil(k/8)` 个块。
+打包权重分别有 `nc=ceil(m/nb)` 和 `kc=ceil(k/kb)` 个块。
 `Conv2dMmt4dPackWeightOp` 初始化器保留长度为一的前导分组轴。支持的浮点后处理为 NONE 和 MINMAXCLIP。
 限幅从 `spe_epilogue_params_t<float>` 读取参数，参数为空时使用 `T` 的取值范围。
 
@@ -1037,7 +1039,7 @@ void spe_mv(void *vec, void *weight, void *bias, void *out,
 FP32 使用 16x8 内层转置打包。此决定只依赖目标，后续 artifact 选择必须保持已准备的布局，包括回退到 scalar 时。
 原生和 TileCompiler 调用方均验证完整打包几何配置并显式传递布局。
 `perm_inner=false` 在 `nb=kb=1` 时表示行优先，对打包权重则表示最内层为 K。`true` 表示打包权重最内层为 N。
-IME2 仅提供 `false` 特化。四参数模板及其符号已移除，所有客户端和生成的模块都必须显式传入第五个参数后重新构建。
+IME2 仅提供 `false` 特化。调用方和已有的 AOT 模块需使用七个模板实参重新构建。
 
 对逻辑权重 `[n,i]`，perm_inner 为 true 时的寻址公式是 `(((n/nb)*kc+i/8)*8+i%8)*nb+n%nb`。
 RVV 将一个输入标量广播到连续的输出通道向量元素上。FP16 使用扩宽 FMA，之后加偏置并按需限幅。
@@ -1045,13 +1047,17 @@ RVV 将一个输入标量广播到连续的输出通道向量元素上。FP16 �
 若核心的 FP32 VLMAX 能覆盖对应 dtype 的 NB，则使用 LMUL=1。更窄的核心使用 LMUL=4 处理同一逻辑块。两者使用完全相同的存储布局。
 
 ```cpp
-rvv::spe_mv<float, 16, 8, EPILOGUE_TYPE_NONE, true>(
+rvv::spe_mv<float, float, float, 16, 8, EPILOGUE_TYPE_NONE, true>(
     vec, packed_weight, bias, out, k, m, nullptr);
 ```
 
 接口约定测试 `spe_kernel_ext_packed_mv_test.cc` 覆盖 scalar/RVV 的独立逻辑参考、K/M 尾部、偏置、限幅和输出保护区。
 artifact 选择测试保留旧布局的反例。SE 集成测试检查初始化打包与前向 `spe.perm_inner` 是否一致。
 基准测试在相同几何配置和测量规则下比较行优先与打包布局的 MV。
+
+**量化 MV**　`Lhs=Rhs=int8_t`、`perm_inner=false` 时，140 输出 INT8，138 输出 FP16 或 FP32。无 HP 变体。Scalar 支持行主序及 16×8、32×8、32×16，RVV 使用行主序，IME1 和 IME2 分别使用 16×8 和 32×16。打包权重按 [NC,KC,NB,KB] 为尾块留足空间。输入向量只读取 K 个元素。
+
+以 INT64 汇总分块点积，加可选的逐列修正和单行修正。缩放和偏置为连续的 FP32 向量，显式偏置优先。138 先在实数域裁剪再转换，140 采用现有再量化舍入和饱和规则。覆盖见 `test/spine_kernel_ext/spe_kernel_ext_quantized_mv_test.cc`。SE 和 LSTM 继续采用浮点 MV，M=1 的 MatMul 保留已有矩阵派发。
 
 ### `spe_tile_cpy_nc`
 
@@ -1447,7 +1453,7 @@ N 不满时，使用跨步字节向量加载，只读取有效行列，再通过
   通道循环跨多个向量拆分工作时，仍保留打包权重的 NB 步长。对于接近 i32 极值的任意列和，回退到 scalar i64，保持已有的累加器范围。
   再量化后处理与 RISC-V scalar 构建一样使用 f32 FMA，先舍入到最近整数且等距取偶数，再加输出零点并在整数编码域限幅。
   浮点 DW 沿用现有内部、混合和边界实现。调用方无需临时缓冲区，ABI 不变。
-- 扩展 scalar `spe_mv<int8_t,NB,KB,REQUANT,false>` 支持 `(NB,KB)=(1,1)`、`(32,8)`、`(32,16)`。
+- 扩展 scalar `spe_mv<int8_t,int8_t,int8_t,NB,KB,REQUANT,false>` 支持 `(NB,KB)=(1,1)`、`(16,8)`、`(32,8)`、`(32,16)`。
   `(1,1)` 读取行优先的 `[M,K]`，打包变体读取 `[ceil(M/NB),ceil(K/KB),NB,KB]`。向量仅含 K 个逻辑元素，不读取填充位置。
   只写回 M 个输出。
 - 普通再量化后处理使用 `spe_epilogue_params_t<float>`。

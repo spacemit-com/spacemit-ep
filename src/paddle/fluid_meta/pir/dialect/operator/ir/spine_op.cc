@@ -157,6 +157,10 @@ void AddAlgorithmQuantization(pir::OperationArgument & argument,
     PADDLE_ENFORCE_EQ(!dequant || (precision == "int8" &&
                           !(epilogue & (SpineEpilogue::kRequant | SpineEpilogue::kHpRequant | SpineEpilogue::kHpAddBias))), true,
                       ::common::errors::InvalidArgument("dequant requires INT8 arithmetic without requant or HP epilogues"));
+    const bool hp_dequant = (epilogue & SpineEpilogue::kHpDequant) != 0;
+    PADDLE_ENFORCE_EQ(!hp_dequant || (precision == "int8" &&
+                          epilogue == (SpineEpilogue::kHpDequant | SpineEpilogue::kHpAddBias | SpineEpilogue::kRelu)),
+                      true, ::common::errors::InvalidArgument("invalid HP dequant epilogue"));
     const bool hp_requant = (epilogue & SpineEpilogue::kHpRequant) != 0;
     const bool hp_bias = (epilogue & SpineEpilogue::kHpAddBias) != 0;
     if (hp_bias) {
@@ -166,13 +170,13 @@ void AddAlgorithmQuantization(pir::OperationArgument & argument,
     }
     PADDLE_ENFORCE_EQ(precision == "float" || precision == "int8", true,
                       ::common::errors::InvalidArgument("algorithm precision must be float or int8"));
-    if (precision == "int8" && hp_requant) {
+    if (precision == "int8" && (hp_requant || hp_dequant)) {
         PADDLE_ENFORCE_EQ(hp_bias && !(epilogue & SpineEpilogue::kRequant) && scale && !col_sum && !out_zp, true,
-                          ::common::errors::InvalidArgument("HP requantization requires half parameters and folded correction/zp"));
+                          ::common::errors::InvalidArgument("HP quantization requires half parameters and folded correction/zp"));
         const auto scale_type = scale.type().dyn_cast<DenseTensorType>();
         PADDLE_ENFORCE_EQ(input.type().dyn_cast<DenseTensorType>().dtype().isa<pir::Int8Type>() &&
                               scale_type && scale_type.dtype().isa<pir::Float16Type>(), true,
-                          ::common::errors::InvalidArgument("HP requantization requires i8 input and f16 scale"));
+                          ::common::errors::InvalidArgument("HP quantization requires i8 input and f16 scale"));
     } else if (precision == "int8") {
         PADDLE_ENFORCE_EQ(static_cast<bool>(scale && col_sum) && (dequant ? !out_zp : static_cast<bool>(out_zp)), true,
                           ::common::errors::InvalidArgument("int8 algorithm requires scale/correction and an output zero-point only for requant"));
@@ -982,7 +986,7 @@ static void BuildConvIm2colMmt4d(pir::Builder &               builder,   // NOLI
     PADDLE_ENFORCE_EQ(static_cast<bool>(input_type), true,
                       ::common::errors::InvalidArgument("pd_op.conv2d_im2col_mmt4d input must be a dense tensor"));
     if (!output_dtype) output_dtype = input_type.dtype();
-    const bool dequant = (epilogue & SpineEpilogue::kDequant) != 0;
+    const bool dequant = (epilogue & (SpineEpilogue::kDequant | SpineEpilogue::kHpDequant)) != 0;
     PADDLE_ENFORCE_EQ(dequant ? (precision == "int8" &&
                               (output_dtype.isa<pir::Float16Type>() || output_dtype.isa<pir::Float32Type>())) :
                               output_dtype == input_type.dtype(), true,
@@ -1114,56 +1118,65 @@ bool Conv2dIm2colMmt4dOp::InferSymbolicShape(pir::InferSymbolicShapeContext * in
     return InferConvAlgorithmShape(operation(), infer_context);
 }
 
+namespace {
+
+// Both fused ops retain the producer's nine operands. Only an encoded
+// INT8 result needs the extra residual and output scale/zero-point pairs.
+template <typename Op>
+void BuildMmt4dAdd(pir::OperationArgument &        argument,
+                   const std::vector<pir::Value> & operands,
+                   const pir::AttributeMap &       attributes,
+                   pir::Type                       result_type) {
+    PADDLE_ENFORCE_EQ(operands.size(), Op::kOperandCount,
+                      ::common::errors::InvalidArgument("MMT4D Add requires fourteen operands"));
+    PADDLE_ENFORCE_EQ(String(attributes, "binary_type", "") == "add", true,
+                      ::common::errors::InvalidArgument("MMT4D Add binary_type must be add"));
+    const auto output = result_type.dyn_cast<DenseTensorType>();
+    const auto dtype  = output ? output.dtype() : pir::Type{};
+    const bool real   = output && (dtype.isa<pir::Float16Type>() || dtype.isa<pir::Float32Type>());
+    PADDLE_ENFORCE_EQ(output && (real || dtype.isa<pir::Int8Type>()), true,
+                      ::common::errors::InvalidArgument("MMT4D Add requires INT8/FP16/FP32 output"));
+    PADDLE_ENFORCE_EQ(operands[Op::kResidual] && operands[Op::kResidual].type() == result_type, true,
+                      ::common::errors::InvalidArgument("MMT4D Add residual must have the output type and shape"));
+    const auto precision = String(attributes, "precision", "float");
+    const auto epilogue  = Int(attributes, "epilogue");
+    const bool dequant   = (epilogue & (SpineEpilogue::kDequant | SpineEpilogue::kHpDequant)) != 0;
+    PADDLE_ENFORCE_EQ(precision == (dequant || !real ? "int8" : "float") && (!dequant || real), true,
+                      ::common::errors::InvalidArgument("MMT4D Add output must agree with precision and epilogue"));
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        const DenseTensorType type = operands[slot] ? operands[slot].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
+        PADDLE_ENFORCE_EQ(type && (dequant ? type.dtype().isa<pir::Int8Type>() : type.dtype() == dtype), true,
+                          ::common::errors::InvalidArgument("MMT4D Add activation/weight dtype mismatch"));
+    }
+    for (auto slot : { Op::kResidualScale, Op::kResidualZero, Op::kOutputScale, Op::kOutputZero }) {
+        PADDLE_ENFORCE_EQ(static_cast<bool>(operands[slot]), !real,
+                          ::common::errors::InvalidArgument("only INT8 output requires residual and output encodings"));
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        argument.AddInput(operands[i]);
+    }
+    AddAlgorithmQuantization(argument, operands[0], operands[6], operands[7], operands[8], precision, epilogue,
+                             operands[2]);
+    for (size_t i = Op::kResidual; i < operands.size(); ++i) {
+        argument.AddInput(operands[i]);
+    }
+    for (const auto & attribute : attributes) {
+        if (attribute.first != "precision") argument.AddAttribute(attribute.first, attribute.second);
+    }
+    argument.AddOutput(result_type);
+}
+
+}  // namespace
+
 void Conv2dIm2colMmt4dWithBinaryOp::Build(pir::Builder &                  builder,
                                           pir::OperationArgument &        argument,
                                           const std::vector<pir::Value> & operands,
                                           const pir::AttributeMap &       attributes,
                                           pir::Type                       result_type) {
-    PADDLE_ENFORCE_EQ(operands.size(), kOperandCount,
-                      ::common::errors::InvalidArgument("Conv Add requires fourteen operands"));
-    const auto binary = attributes.find("binary_type");
-    PADDLE_ENFORCE_EQ(binary != attributes.end() && binary->second.isa<pir::StrAttribute>() &&
-                          binary->second.dyn_cast<pir::StrAttribute>().AsString() == "add",
-                      true, ::common::errors::InvalidArgument("Conv Add binary_type must be add"));
     const auto output = result_type.dyn_cast<DenseTensorType>();
-    const auto dtype  = output ? output.dtype() : pir::Type{};
-    PADDLE_ENFORCE_EQ(output && output.dims().size() == 4 &&
-                          (dtype.isa<pir::Int8Type>() || dtype.isa<pir::Float16Type>() || dtype.isa<pir::Float32Type>()),
-                      true, ::common::errors::InvalidArgument("Conv Add requires rank-four INT8/FP16/FP32 output"));
-    for (auto slot : { 0U, 1U, kResidual }) {
-        const auto type = operands[slot] ? operands[slot].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
-        PADDLE_ENFORCE_EQ(type && type.dtype() == dtype, true,
-                          ::common::errors::InvalidArgument("Conv Add data dtypes must match output dtype"));
-    }
-    PADDLE_ENFORCE_EQ(operands[kResidual].type() == result_type, true,
-                      ::common::errors::InvalidArgument("Conv Add does not broadcast its residual"));
-    const auto precision = String(attributes, "precision", "float");
-    PADDLE_ENFORCE_EQ(precision == (dtype.isa<pir::Int8Type>() ? "int8" : "float"), true,
-                      ::common::errors::InvalidArgument("Conv Add precision must match data dtype"));
-    if (precision == "float") {
-        for (auto slot : { 6U, 7U, 8U, kResidualScale, kResidualZero, kOutputScale, kOutputZero }) {
-            PADDLE_ENFORCE_EQ(!operands[slot], true,
-                              ::common::errors::InvalidArgument("float Conv Add quantization operands must be empty"));
-        }
-        const auto epilogue = Int(attributes, "epilogue");
-        if (epilogue & SpineEpilogue::kHpAddBias) {
-            const auto bias_type = operands[2] ? operands[2].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
-            PADDLE_ENFORCE_EQ(bias_type && bias_type.dtype().isa<pir::Float16Type>(), true,
-                              ::common::errors::InvalidArgument("HP Conv Add bias must be f16"));
-        }
-    } else {
-        for (auto slot : { kResidualScale, kResidualZero, kOutputScale, kOutputZero }) {
-            PADDLE_ENFORCE_EQ(static_cast<bool>(operands[slot]), true,
-                              ::common::errors::InvalidArgument("int8 Conv Add requires residual/output encoding"));
-        }
-    }
-    for (auto value : operands) {
-        argument.AddInput(value);
-    }
-    for (const auto & attribute : attributes) {
-        argument.AddAttribute(attribute.first, attribute.second);
-    }
-    argument.AddOutput(result_type);
+    PADDLE_ENFORCE_EQ(output && output.dims().size() == 4, true,
+                      ::common::errors::InvalidArgument("Conv Add output rank must be == 4"));
+    BuildMmt4dAdd<Conv2dIm2colMmt4dWithBinaryOp>(argument, operands, attributes, result_type);
     (void) builder;
 }
 
@@ -2990,7 +3003,7 @@ void MatmulMmt4dConstantOp::Build(pir::Builder &               builder,   // NOL
     PADDLE_ENFORCE_EQ(static_cast<bool>(lhs_type), true,
                       ::common::errors::InvalidArgument("pd_op.matmul_mmt4d_constant lhs must be a dense tensor"));
     if (!output_dtype) output_dtype = lhs_type.dtype();
-    const bool dequant = (epilogue & SpineEpilogue::kDequant) != 0;
+    const bool dequant = (epilogue & (SpineEpilogue::kDequant | SpineEpilogue::kHpDequant)) != 0;
     PADDLE_ENFORCE_EQ(dequant ? (precision == "int8" &&
                               (output_dtype.isa<pir::Float16Type>() || output_dtype.isa<pir::Float32Type>())) :
                               output_dtype == lhs_type.dtype(), true,
@@ -3047,52 +3060,10 @@ void MatmulMmt4dConstantWithBinaryOp::Build(pir::Builder &                  buil
                                             const std::vector<pir::Value> & operands,
                                             const pir::AttributeMap &       attributes,
                                             pir::Type                       result_type) {
-    PADDLE_ENFORCE_EQ(operands.size(), kOperandCount,
-                      ::common::errors::InvalidArgument("MatMul Add requires fourteen operands"));
-    const auto binary = attributes.find("binary_type");
-    PADDLE_ENFORCE_EQ(binary != attributes.end() && binary->second.isa<pir::StrAttribute>() &&
-                          binary->second.dyn_cast<pir::StrAttribute>().AsString() == "add",
-                      true, ::common::errors::InvalidArgument("MatMul Add binary_type must be add"));
     const auto output = result_type.dyn_cast<DenseTensorType>();
-    const auto dtype  = output ? output.dtype() : pir::Type{};
-    PADDLE_ENFORCE_EQ(output && output.dims().size() >= 2 &&
-                          (dtype.isa<pir::Int8Type>() || dtype.isa<pir::Float16Type>() || dtype.isa<pir::Float32Type>()),
-                      true, ::common::errors::InvalidArgument("MatMul Add requires rank>=2 INT8/FP16/FP32 output"));
-    for (auto slot : { 0U, 1U, kResidual }) {
-        const auto type = operands[slot] ? operands[slot].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
-        PADDLE_ENFORCE_EQ(type && type.dtype() == dtype, true,
-                          ::common::errors::InvalidArgument("MatMul Add data dtypes must match output dtype"));
-    }
-    PADDLE_ENFORCE_EQ(operands[kResidual].type() == result_type, true,
-                      ::common::errors::InvalidArgument("MatMul Add does not broadcast its residual"));
-    const auto precision = String(attributes, "precision", "float");
-    PADDLE_ENFORCE_EQ(precision == (dtype.isa<pir::Int8Type>() ? "int8" : "float"), true,
-                      ::common::errors::InvalidArgument("MatMul Add precision must match data dtype"));
-    if (precision == "float") {
-        for (auto slot : { 6U, 7U, 8U, kResidualScale, kResidualZero, kOutputScale, kOutputZero }) {
-            PADDLE_ENFORCE_EQ(
-                !operands[slot], true,
-                ::common::errors::InvalidArgument("float MatMul Add quantization operands must be empty"));
-        }
-        const auto epilogue = Int(attributes, "epilogue");
-        if (epilogue & SpineEpilogue::kHpAddBias) {
-            const auto bias_type = operands[2] ? operands[2].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
-            PADDLE_ENFORCE_EQ(bias_type && bias_type.dtype().isa<pir::Float16Type>(), true,
-                              ::common::errors::InvalidArgument("HP MatMul Add bias must be f16"));
-        }
-    } else {
-        for (auto slot : { kResidualScale, kResidualZero, kOutputScale, kOutputZero }) {
-            PADDLE_ENFORCE_EQ(static_cast<bool>(operands[slot]), true,
-                              ::common::errors::InvalidArgument("int8 MatMul Add requires residual/output encoding"));
-        }
-    }
-    for (auto value : operands) {
-        argument.AddInput(value);
-    }
-    for (const auto & attribute : attributes) {
-        argument.AddAttribute(attribute.first, attribute.second);
-    }
-    argument.AddOutput(result_type);
+    PADDLE_ENFORCE_EQ(output && output.dims().size() >= 2, true,
+                      ::common::errors::InvalidArgument("MatMul Add output rank must be >= 2"));
+    BuildMmt4dAdd<MatmulMmt4dConstantWithBinaryOp>(argument, operands, attributes, result_type);
     (void) builder;
 }
 

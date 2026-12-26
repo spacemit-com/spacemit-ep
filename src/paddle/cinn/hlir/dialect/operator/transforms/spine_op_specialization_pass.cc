@@ -17,6 +17,7 @@
 
 #include "paddle/cinn/hlir/framework/target_capabilities.h"
 #include "paddle/cinn/hlir/spe/loop_schedule_declare.h"
+#include "spe_kernel_data_types.h"
 #include "paddle/common/conv_transpose_storage.h"
 #include "paddle/common/conv_transpose_quantization.h"
 #include "paddle/common/ddim.h"
@@ -82,9 +83,10 @@ using ::paddle::dialect::SpineEpilogue;
 // Null bounds represent an unbounded clip; lowering forwards this attribute.
 int64_t DenseEpilogue(bool hp_bias, const std::string & precision, ::pir::Type output_dtype = {}) {
     if (precision == "int8" && output_dtype && !output_dtype.isa<::pir::Int8Type>()) {
-        PADDLE_ENFORCE_EQ(!hp_bias && (output_dtype.isa<::pir::Float32Type>() || output_dtype.isa<::pir::Float16Type>()),
-                          true, ::common::errors::InvalidArgument("real-output INT8 dense requires the FP32 dequant epilogue"));
-        return SpineEpilogue::kAddBiasRelu | SpineEpilogue::kDequant;
+        PADDLE_ENFORCE_EQ(output_dtype.isa<::pir::Float32Type>() || output_dtype.isa<::pir::Float16Type>(),
+                          true, ::common::errors::InvalidArgument("INT8 dequant output must be f16 or f32"));
+        return hp_bias ? SpineEpilogue::kHpDequant | SpineEpilogue::kHpAddBias | SpineEpilogue::kRelu :
+                         SpineEpilogue::kAddBiasRelu | SpineEpilogue::kDequant;
     }
     const int64_t requant = hp_bias ? SpineEpilogue::kHpRequant : SpineEpilogue::kRequant;
     return (hp_bias ? SpineEpilogue::kHpAddBias : SpineEpilogue::kAddBias) | SpineEpilogue::kRelu |
@@ -129,7 +131,7 @@ std::vector<double> ReadPreparedBias(::pir::Value value, const ::pir::TensorData
         if (!type || (!type.dtype().isa<::pir::Float32Type>() && !type.dtype().isa<::pir::Float16Type>())) return {};
         for (auto & scalar : values) {
             scalar = type.dtype().isa<::pir::Float16Type>() ?
-                static_cast<float>(phi::dtype::float16(static_cast<float>(scalar))) : static_cast<float>(scalar);
+                static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(scalar))) : static_cast<float>(scalar);
         }
         return values;
     }
@@ -179,6 +181,23 @@ bool ColumnCorrectionSafe(const ::pir::TensorDataContext & constants, ::pir::Val
         if (dynamic_zero ? !(fits(-128) && fits(127) && fits(1)) : !fits(zero)) return false;
     }
     return true;
+}
+
+// HP stores the rounded scale separately from the folded column correction.
+// Check both half intermediates and the cancellation at the input zero point.
+bool HpDequantSafe(float scale, float bias, int64_t zero, int64_t sum, int64_t l1) {
+    if (l1 > INT32_MAX / 128 || !std::isfinite(scale) || scale < 0x1p-14f) return false;
+    const auto half = [](float x) { return static_cast<float>(static_cast<_spe_fp16_>(x)); };
+    const float packed_scale = half(scale);
+    const float dot_at_zero = static_cast<float>(zero * sum);
+    const volatile float correction = -dot_at_zero * scale;
+    const float folded = correction + bias;
+    const float packed_bias = half(folded);
+    const float bound = static_cast<float>(128 * l1) * packed_scale;
+    if (!std::isfinite(packed_scale) || !std::isfinite(packed_bias) ||
+        (folded != 0.f && packed_bias == 0.f) || !std::isfinite(bound) || bound > 65504.f ||
+        half(bound) + std::abs(packed_bias) > 65504.f) return false;
+    return half(half(dot_at_zero * packed_scale) + packed_bias) == half(bias);
 }
 
 bool ReadTransB(::pir::Operation * op) {
@@ -731,6 +750,9 @@ class OpSpecializationPass : public ::pir::Pass {
             !::pir::GraphTensors(*this)) { return false; }
         const auto shape = ValueShape(op->operand_source(1));
         auto & context = *::pir::GraphTensors(*this);
+        const auto output = ::pir::ValueDtype(op->result(0));
+        const bool dequant = output.isa<::pir::Float32Type>() || output.isa<::pir::Float16Type>();
+        if (dequant && (op->operand_source(7) || op->operand_source(8))) return false;
         int64_t logical_k = 1, channels = 0;
         if (IsConv(op)) {
             if (shape.size() < 3 || shape.size() > 5 || shape[0] <= 0) { return false; }
@@ -740,9 +762,7 @@ class OpSpecializationPass : public ::pir::Pass {
                 logical_k *= shape[axis];
             }
         } else if (op->isa<MatmulOp>()) {
-            const auto output = op->result(0).type().dyn_cast<DenseTensorType>();
-            if (!output || !output.dtype().isa<::pir::Int8Type>() ||
-                !op->operand_source(7) || !op->operand_source(8) ||
+            if ((!dequant && (!output.isa<::pir::Int8Type>() || !op->operand_source(7) || !op->operand_source(8))) ||
                 !context.IsInitializer(op->operand_source(1)) || shape.size() != 2) { return false; }
             channels = shape[ReadTransB(op) ? 0 : 1];
             logical_k = shape[ReadTransB(op) ? 1 : 0];
@@ -751,13 +771,14 @@ class OpSpecializationPass : public ::pir::Pass {
             return false;
         }
         for (int slot : { 3, 5, 7 }) {
+            if (dequant && slot == 7) continue;
             if (!op->operand_source(slot)) { return false; }
             const auto type = op->operand_source(slot).type().dyn_cast<DenseTensorType>();
             if (!type || !type.dtype().isa<::pir::Float32Type>()) { return false; }
         }
         const auto fs = context.Read(op->operand_source(3));
         const auto ws = context.Read(op->operand_source(5));
-        const auto os = context.Read(op->operand_source(7));
+        const auto os = dequant ? std::vector<double>{1.0} : context.Read(op->operand_source(7));
         if (fs.size() != 1 || os.size() != 1 || (ws.size() != 1 && ws.size() != static_cast<size_t>(channels))) {
             return false;
         }
@@ -768,7 +789,7 @@ class OpSpecializationPass : public ::pir::Pass {
         }
         const auto input_zero = context.Read(op->operand_source(4));
         const auto weight_zero = context.Read(op->operand_source(6));
-        const auto output_zero = context.Read(op->operand_source(8));
+        const auto output_zero = dequant ? std::vector<double>{0.0} : context.Read(op->operand_source(8));
         if (input_zero.size() != 1 || output_zero.size() != 1 || weight_zero.empty() ||
             !std::all_of(weight_zero.begin(), weight_zero.end(), [](double value) { return value == 0; })) return false;
         const auto weight = op->operand_source(1);
@@ -779,12 +800,21 @@ class OpSpecializationPass : public ::pir::Pass {
         const auto bias = bias_value ? ReadPreparedBias(bias_value, context) : std::vector<double>{};
         if (bias_value && bias.size() != static_cast<size_t>(channels)) return false;
         ::pir::TensorDataContext::Int8Statistics statistics;
+        const size_t axis = op->isa<MatmulOp>() && !ReadTransB(op) ? 1 : 0;
+        if (dequant) statistics = context.ReduceInt8(weight, axis);
         // Keep the common preparation kernel's F32 operation order. Scale
         // safety alone is insufficient: the zero-point correction and real
         // bias are folded together before narrowing the HP payload to F16.
         for (int64_t channel = 0; channel < channels; ++channel) {
             const float scale = static_cast<float>(ws[ws.size() == 1 ? 0 : channel]) * static_cast<float>(fs[0]) /
                                 static_cast<float>(os[0]);
+            if (dequant) {
+                const auto & stats = (*statistics)[channel];
+                const float real_bias = bias_value ? static_cast<float>(bias[channel]) : 0.f;
+                if (!HpDequantSafe(scale, real_bias, static_cast<int64_t>(input_zero[0]), stats.sum, stats.l1))
+                    return false;
+                continue;
+            }
             if (!::spacemit::utils::IsInt8HpRequantScaleSafe(scale, logical_k)) return false;
             const auto fits = [&](int64_t sum) {
                 const double column = -input_zero[0] * static_cast<double>(sum);
@@ -793,13 +823,12 @@ class OpSpecializationPass : public ::pir::Pass {
                 const float real_bias = bias_value ? static_cast<float>(bias[channel]) / static_cast<float>(os[0]) : 0.f;
                 const float corrected = scaled_column + real_bias;
                 const float folded = corrected + static_cast<float>(output_zero[0]);
-                return std::isfinite(static_cast<float>(phi::dtype::float16(folded)));
+                return std::isfinite(static_cast<float>(static_cast<_spe_fp16_>(folded)));
             };
             // For a fixed channel, folding is monotone in the column sum.
             // Test both endpoints before looking at the actual INT8 codes.
             if (fits(-128 * logical_k) && fits(127 * logical_k)) continue;
             if (!statistics) {
-                const size_t axis = op->isa<MatmulOp>() && !ReadTransB(op) ? 1 : 0;
                 statistics = context.ReduceInt8(weight, axis);
             }
             if (!fits((*statistics)[channel].sum)) return false;
@@ -893,8 +922,6 @@ class OpSpecializationPass : public ::pir::Pass {
         };
         const auto result_dtype = op->result(0).type().cast<DenseTensorType>().dtype();
         const bool dequant = result_dtype.isa<::pir::Float32Type>() || result_dtype.isa<::pir::Float16Type>();
-        PADDLE_ENFORCE_EQ(!dequant || !hp_bias, true,
-                          ::common::errors::InvalidArgument("real-output INT8 dense uses the FP32 dequant epilogue"));
         const auto lhs_scale = op->operand_source(3);
         const auto lhs_zero = op->operand_source(4);
         const auto * quantizer = ActivationQuantizer(op->operand_source(0), lhs_zero);
@@ -962,6 +989,12 @@ class OpSpecializationPass : public ::pir::Pass {
         recipe.output_scale   = denominator;
         recipe.feature_zero = lhs_zero;
         recipe.output_zero = dequant ? ::pir::Value{} : op->operand_source(8);
+        // HP folds the column correction into real-domain bias. Its preparation
+        // uses a neutral output encoding that is never attached to the compute op.
+        if (hp_bias && dequant) {
+            recipe.output_zero = ::paddle::dialect::BuildAssignValue(
+                builder, 0.0, { 1 }, ::pir::Int8Type::get(builder.ir_context()));
+        }
         recipe.channels       = channels;
         recipe.weight_format  = weight_format;
         recipe.dynamic_feature_zero = dynamic_zero;

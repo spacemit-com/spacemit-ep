@@ -18,6 +18,7 @@
 #include <cstdint>
 
 #include "spe_kernel_ext.h"
+#include "spe_mv_quantized_ime.h"
 
 #if defined(__riscv)
 
@@ -524,49 +525,58 @@ void SpeMvF16Packed(void * vec, void * weight, void * bias, void * out, int64_t 
 }  // namespace
 
 template <>
-void spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>(void *  vec,
-                                                         void *  weight,
-                                                         void *  bias,
-                                                         void *  out,
-                                                         int64_t k,
-                                                         int64_t m,
-                                                         void *  epilogue) {
+void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>(void *  vec,
+                                                                                 void *  weight,
+                                                                                 void *  bias,
+                                                                                 void *  out,
+                                                                                 int64_t k,
+                                                                                 int64_t m,
+                                                                                 void *  epilogue) {
     SpeMvF16<EPILOGUE_TYPE_NONE>(vec, weight, bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
-                                                               void *  weight,
-                                                               void *  bias,
-                                                               void *  out,
-                                                               int64_t k,
-                                                               int64_t m,
-                                                               void *  epilogue) {
+void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
+                                                                                       void *  weight,
+                                                                                       void *  bias,
+                                                                                       void *  out,
+                                                                                       int64_t k,
+                                                                                       int64_t m,
+                                                                                       void *  epilogue) {
     SpeMvF16<EPILOGUE_TYPE_MINMAXCLIP>(vec, weight, bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv<_spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, false>(void *  vec,
-                                                          void *  weight,
-                                                          void *  bias,
-                                                          void *  out,
-                                                          int64_t k,
-                                                          int64_t m,
-                                                          void *  epilogue) {
+void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, false>(void *  vec,
+                                                                                  void *  weight,
+                                                                                  void *  bias,
+                                                                                  void *  out,
+                                                                                  int64_t k,
+                                                                                  int64_t m,
+                                                                                  void *  epilogue) {
     SpeMvF16Packed<EPILOGUE_TYPE_NONE>(vec, weight, bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv<_spe_fp16_, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
-                                                                void *  weight,
-                                                                void *  bias,
-                                                                void *  out,
-                                                                int64_t k,
-                                                                int64_t m,
-                                                                void *  epilogue) {
+void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
+                                                                                        void *  weight,
+                                                                                        void *  bias,
+                                                                                        void *  out,
+                                                                                        int64_t k,
+                                                                                        int64_t m,
+                                                                                        void *  epilogue) {
     SpeMvF16Packed<EPILOGUE_TYPE_MINMAXCLIP>(vec, weight, bias, out, k, m, epilogue);
+}
+
+template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
+void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
+    static_assert(std::is_same_v<Lhs, int8_t> && std::is_same_v<Rhs, int8_t>);
+    static_assert(nb == 32 && kb == 16 && !perm_inner);
+    detail::QuantizedMv<Out, nb, kb, epilogue_type>(vec, weight, bias, out, k, m, epilogue, detail::ImeMvDot<nb, kb>);
 }
 
 }  // namespace mlir::speir::spekernel_ext::ime2
 
 #endif  // defined(__riscv)
+
+SPE_MV_INT8_INSTANCES(SPE_MV_INSTANTIATE_INT8, ime2, 32, 16)

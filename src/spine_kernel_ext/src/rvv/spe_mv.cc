@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "spe_kernel_ext.h"
+#include "spe_mv_quantized.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 namespace {
@@ -792,46 +793,46 @@ void SpeMvF16(void * vec, void * weight, void * bias, void * out, int64_t k, int
 // true; this namespace never consumes an inner-K pack as row-major storage.
 
 template <>
-void spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>(void *  vec,
-                                                    void *  weight,
-                                                    void *  bias,
-                                                    void *  out,
-                                                    int64_t k,
-                                                    int64_t m,
-                                                    void *  epilogue) {
+void spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_NONE, false>(void *  vec,
+                                                                  void *  weight,
+                                                                  void *  bias,
+                                                                  void *  out,
+                                                                  int64_t k,
+                                                                  int64_t m,
+                                                                  void *  epilogue) {
     SpeMvF32<EPILOGUE_TYPE_NONE>(vec, weight, bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv<float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
-                                                          void *  weight,
-                                                          void *  bias,
-                                                          void *  out,
-                                                          int64_t k,
-                                                          int64_t m,
-                                                          void *  epilogue) {
+void spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
+                                                                        void *  weight,
+                                                                        void *  bias,
+                                                                        void *  out,
+                                                                        int64_t k,
+                                                                        int64_t m,
+                                                                        void *  epilogue) {
     SpeMvF32<EPILOGUE_TYPE_MINMAXCLIP>(vec, weight, bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>(void *  vec,
-                                                         void *  weight,
-                                                         void *  bias,
-                                                         void *  out,
-                                                         int64_t k,
-                                                         int64_t m,
-                                                         void *  epilogue) {
+void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false>(void *  vec,
+                                                                                 void *  weight,
+                                                                                 void *  bias,
+                                                                                 void *  out,
+                                                                                 int64_t k,
+                                                                                 int64_t m,
+                                                                                 void *  epilogue) {
     SpeMvF16<EPILOGUE_TYPE_NONE>(vec, weight, bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv<_spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
-                                                               void *  weight,
-                                                               void *  bias,
-                                                               void *  out,
-                                                               int64_t k,
-                                                               int64_t m,
-                                                               void *  epilogue) {
+void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(void *  vec,
+                                                                                       void *  weight,
+                                                                                       void *  bias,
+                                                                                       void *  out,
+                                                                                       int64_t k,
+                                                                                       int64_t m,
+                                                                                       void *  epilogue) {
     SpeMvF16<EPILOGUE_TYPE_MINMAXCLIP>(vec, weight, bias, out, k, m, epilogue);
 }
 
@@ -941,24 +942,62 @@ void PackedMv(void * vec, void * weight, void * bias, void * out, int64_t k, int
 
 }  // namespace
 
-template <typename T, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
+template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
 void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
-    static_assert(perm_inner && nb == (std::is_same_v<T, float> ? 16 : 32) && kb == 8);
-    // Keep one dtype-specific NB tile in a single register on wide-vector cores. Narrow
-    // cores use LMUL=4 to cover the same tile; the stored layout never changes.
-    if (__riscv_vsetvlmax_e32m1() >= nb) {
-        PackedMv<T, nb, kb, epilogue_type, false>(vec, weight, bias, out, k, m, epilogue);
+    using T = Lhs;
+    static_assert(std::is_same_v<T, Rhs>);
+    if constexpr (std::is_same_v<T, int8_t>) {
+        static_assert(nb == 1 && kb == 1 && !perm_inner);
+        detail::QuantizedMv<Out, nb, kb, epilogue_type>(
+            vec, weight, bias, out, k, m, epilogue,
+            [](const int8_t * x, const int8_t * w, int64_t length, int64_t, int32_t * sums) {
+                auto sum = __riscv_vmv_v_x_i32m1(0, 1);
+                for (int64_t i = 0; i < length;) {
+                    const auto vl = __riscv_vsetvl_e8m1(length - i);
+                    const auto product =
+                        __riscv_vwmul_vv_i16m2(__riscv_vle8_v_i8m1(x + i, vl), __riscv_vle8_v_i8m1(w + i, vl), vl);
+                    sum = __riscv_vwredsum_vs_i16m2_i32m1(product, sum, vl);
+                    i += vl;
+                }
+                *sums = __riscv_vmv_x_s_i32m1_i32(sum);
+            });
     } else {
-        PackedMv<T, nb, kb, epilogue_type, true>(vec, weight, bias, out, k, m, epilogue);
+        static_assert(std::is_same_v<T, Out>);
+        static_assert(perm_inner && nb == (std::is_same_v<T, float> ? 16 : 32) && kb == 8);
+        // Keep one dtype-specific NB tile in a single register on wide-vector cores. Narrow
+        // cores use LMUL=4 to cover the same tile; the stored layout never changes.
+        if (__riscv_vsetvlmax_e32m1() >= nb) {
+            PackedMv<T, nb, kb, epilogue_type, false>(vec, weight, bias, out, k, m, epilogue);
+        } else {
+            PackedMv<T, nb, kb, epilogue_type, true>(vec, weight, bias, out, k, m, epilogue);
+        }
     }
 }
 
-template void spe_mv<float, 16, 8, EPILOGUE_TYPE_NONE, true>(void *, void *, void *, void *, int64_t, int64_t, void *);
 template void
-spe_mv<float, 16, 8, EPILOGUE_TYPE_MINMAXCLIP, true>(void *, void *, void *, void *, int64_t, int64_t, void *);
-template void
-spe_mv<_spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, true>(void *, void *, void *, void *, int64_t, int64_t, void *);
-template void
-spe_mv<_spe_fp16_, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, true>(void *, void *, void *, void *, int64_t, int64_t, void *);
+spe_mv<float, float, float, 16, 8, EPILOGUE_TYPE_NONE, true>(void *, void *, void *, void *, int64_t, int64_t, void *);
+template void spe_mv<float, float, float, 16, 8, EPILOGUE_TYPE_MINMAXCLIP, true>(void *,
+                                                                                 void *,
+                                                                                 void *,
+                                                                                 void *,
+                                                                                 int64_t,
+                                                                                 int64_t,
+                                                                                 void *);
+template void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, true>(void *,
+                                                                                          void *,
+                                                                                          void *,
+                                                                                          void *,
+                                                                                          int64_t,
+                                                                                          int64_t,
+                                                                                          void *);
+template void spe_mv<_spe_fp16_, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, true>(void *,
+                                                                                                void *,
+                                                                                                void *,
+                                                                                                void *,
+                                                                                                int64_t,
+                                                                                                int64_t,
+                                                                                                void *);
 
 }  // namespace mlir::speir::spekernel_ext::rvv
+
+SPE_MV_INT8_INSTANCES(SPE_MV_INSTANTIATE_INT8, rvv, 1, 1)

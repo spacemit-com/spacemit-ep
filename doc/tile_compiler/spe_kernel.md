@@ -130,9 +130,9 @@ EmitC 在渲染前检查记录的输出、来源标识和顺序。
 `perm_inner=false` 对应 FP16 `[1,ceil(m/32),ceil(k/8),32,8]`，`true` 对应 `[1,ceil(m/nb),ceil(k/8),8,nb]`。
 两个全连接层必须共用分块和布局。
 
-所有布局和架构都使用 `spe_mv<T,nb,kb,epilogue,perm_inner>`。
-EmitC 只声明该模板，始终生成第五个参数，包括行主序和 IME2 内层为 K 的权重所用的 `false`。
-四参数符号已移除，客户端和生成模块须重新构建。内层为 N 时选择 `perm_inner=true` 的 RVV 或标量产物。
+所有布局和架构都使用 `spe_mv<Lhs,Rhs,Out,nb,kb,epilogue,perm_inner>`。
+EmitC 只声明该模板，始终生成第七个参数，包括行主序和 IME2 内层为 K 的权重所用的 `false`。
+旧签名的客户端和生成模块须重新构建。量化 MV 采用有符号 INT8 输入，输出为 INT8（140）或 FP16/FP32（138），不选择 HP。内层为 N 时选择 `perm_inner=true` 的 RVV 或标量产物。
 FP16 特化在 IME2/VLEN1024 目标上选择 false 布局，其他目标上选择 true 布局，与已编译的内核清单无关。
 FP32 按 NB=16 准备 true 布局。若加速产物不可用，下游内核选择在同一预备布局下回退至标量。
 禁止在前向执行时重排或依据目标隐式改变对已存储权重的解释。
@@ -1701,13 +1701,15 @@ memcpy(dst, src, size)
 | `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP` | 136（`1<<3\|1<<7`） | 加偏置并裁剪（裁剪无界时等价于只加偏置） |
 | `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT` | 140（`1<<2\|1<<3\|1<<7`） | int8 再量化 |
 | `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT` | 138（`1<<1\|1<<3\|1<<7`） | int8 反量化 |
+| `EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT` | 208 | INT8 反量化，FP16 偏置、缩放和裁剪 |
+| `EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT` | 224 | INT8 半精度再量化 |
 
 `spe_epilogue_params_t<float>` 的字段包括 `AddBias{ bias, bias_stride_0 }`、`MinMaxClip{ f_min_value,
 f_max_value, min_value, max_value }`、`MulScalar`、`LeakyRelu`、`PReLU` 等，按后处理掩码选择性填充。
 **不增加独立的 `EPILOGUE_TYPE_ADD_BIAS` 定义或实例**。
 纯偏置用 `ADD_BIAS_MINMAXCLIP` 加无界裁剪区间表示。
 无裁剪时 lowering 将 `f_min_value/f_max_value` 显式写为类型边界，fp16 输出为 ±65504，fp32 为 ±FLT_MAX。
-后处理结构体固定为 `spe_epilogue_params_t<float>`，内核统一按 float 解读。
+后处理结构体固定为 `spe_epilogue_params_t<float>`。HP 的 scale 和 bias 指针指向 FP16 参数，块步长按字节计。
 
 ## 标量显式实例化矩阵（对比测试须使用这些组合，否则链接失败）
 
@@ -1715,7 +1717,7 @@ f_max_value, min_value, max_value }`、`MulScalar`、`LeakyRelu`、`PReLU` 等�
 |---|---|
 | fp32 | `Tile2D_T` `{8,32,8}` / `{8,16,8}` + `ADD_BIAS_MINMAXCLIP(136)`（普通与 `spe_mmt4d_add_v2`）、`NONE(1)` |
 | fp16 | `Tile2D` `{16,32,8}` + `ADD_BIAS_MINMAXCLIP(136)` / `HP_ADD_BIAS_MINMAXCLIP(192)`、`Tile2D_T` `{8,16,8}` + `136`（普通与 `spe_mmt4d_add_v2`） |
-| int8 | `Tile2D` `{8,16,8}` 再量化(140)/HP(224)/反量化(138)/无后处理(1)、`{16,32,16}`(140/138/1)、`{32,32,16}` HP(224)（含 `spe_mmt4d_add_quantize_v2`） |
+| int8 | `Tile2D` `{8,16,8}` (140/224/138/208/1)、`{16,32,16}`(140/138/1)、`{32,32,16}` HP(224/208)。`spe_mmt4d_add_quantize_v2` 支持其中除无后处理(1)以外的组合 |
 
 ## 代码生成的强制规则与实测问题
 

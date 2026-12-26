@@ -964,7 +964,7 @@ for each inner tile / batch / output pixel:
     quantized Multiply(gate row, feature, GateS/GateZ, Fs/Fz, Os/Oz) -> i8
 ```
 
-fp16 `spe_mv<T,nb,kb,epilogue_type,perm_inner>` ABI 以 `T` 类型读取偏置。
+fp16 `spe_mv<T,T,T,nb,kb,epilogue_type,perm_inner>` ABI 以 `T` 类型读取偏置。
 特化阶段为 QDQ SE 的两份偏置插入 fp16 `pd_op.cast` 操作数，常量准备将它们与打包权重一起提升至 `module_init`。
 前向执行直接使用已准备的操作数，无须偏置暂存区或运行时类型转换。MV 以 f32 累加、fp16 存储，两个选定激活也存储 fp16。
 匹配到的 SE 内部 QDQ 有意不回放。
@@ -1332,9 +1332,9 @@ for each sub_op in module_init.body():        # 跳过 cf.yield
 这是 TileCompiler 和 Default 共用的 K1/K3 产物契约，保留负输出，不隐含 ReLU。
 
 INT8 常量 MatMul 支持有符号字节 REQUANT 输出或 FP16/FP32 DEQUANT 输出。
-后者保留 `precision=int8`，使用实数 FP32 偏置和缩放因子、INT32 输入零点列校正及空输出零点。
+后者保留 `precision=int8`，普通模式使用实数 FP32 偏置和缩放因子、INT32 输入零点列校正及空输出零点。
 输入打包、权重步幅和暂存空间按 INT8 元素大小计算，输出字节步幅和存储按结果 dtype 确定。
-K3 的 DEQUANT 和普通 REQUANT 使用现有 `m16n32k16` 内核。
+K3 的普通 DEQUANT 和普通 REQUANT 使用 `m16n32k16` 内核。安全的 HP DEQUANT 使用 `m32n32k16`/208，实数残差在裁剪和输出类型转换后相加。
 缩放安全的常量 RHS REQUANT 选择现有 `m32n32k16` HP 内核，掩码为 224。
 `colsum_colscale_hp` 生成 FP16 偏置和缩放因子，原偏置缺失时也会生成零偏置向量。校正量和输出零点折叠到偏置中。
 lowering 转发特化后的量化后处理掩码，按实际参数 dtype 宽度计算偏置、缩放因子的块步幅和尾部暂存。

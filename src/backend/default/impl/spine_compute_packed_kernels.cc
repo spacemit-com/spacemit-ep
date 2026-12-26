@@ -49,14 +49,20 @@ sk::spe_mmt4d_add_function_def MatrixAddForBlock(uint64_t   arch,
                                                  DLDataType output_type,
                                                  bool       perm_inner,
                                                  size_t     epilogue) {
+    if (input_type == core::dtype::kInt8 && !perm_inner) {
+        switch (core::DTypeKey(output_type)) {
+            case core::DTypeKey(core::dtype::kInt8):
+                return QuantizedMatrixAdd<int8_t, MB, NB, KB>(arch, epilogue);
+            case core::DTypeKey(core::dtype::kFloat16):
+                return QuantizedMatrixAdd<_spe_fp16_, MB, NB, KB>(arch, epilogue);
+            case core::DTypeKey(core::dtype::kFloat32):
+                return QuantizedMatrixAdd<float, MB, NB, KB>(arch, epilogue);
+            default:
+                return nullptr;
+        }
+    }
     if (input_type != output_type) {
         return nullptr;
-    }
-    if (input_type == core::dtype::kInt8) {
-        if (perm_inner) {
-            return nullptr;
-        }
-        return QuantizedMatrixAdd<int8_t, MB, NB, KB>(arch, epilogue);
     }
     if (input_type == core::dtype::kFloat16) {
         return FloatingMatrixAdd<_spe_fp16_, MB, NB, KB>(arch, perm_inner, epilogue);

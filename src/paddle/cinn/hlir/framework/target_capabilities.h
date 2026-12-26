@@ -126,7 +126,7 @@ enum class Mmt4dAlgorithm { kStandard, kExpandedConv };
 /// Direct/depthwise use separate decisions.
 /// INT8 HP additionally requires a proved safe constant-scale range; missing
 /// proof conservatively selects ordinary precision. For MatMul this proof
-/// also establishes constant RHS and INT8 requant output. Expanded Conv retains its
+/// also establishes constant RHS and safe output-specific scales. Expanded Conv retains its
 /// fused-pack geometry even on scalar fallback.
 InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, ::pir::Operation * op,
                                Mmt4dAlgorithm algorithm = Mmt4dAlgorithm::kStandard,

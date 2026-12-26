@@ -322,6 +322,89 @@ TEST(OperatorDynamicQuantizeMatMul, QuantizesTransposedHalfActivationAndStoresAf
     ExpectTensorNear(result.at("y"), kFloat16, { 3, 1 }, { .5, 512.5, 256.5 }, 0);
 }
 
+TEST(OperatorMatmulDequant, Mmt4dAddClipsBeforeSameTypeResidualAndRebindsFrames) {
+    using namespace core::dtype;
+    for (bool conv : { false, true }) {
+        for (auto dtype : { kFloat16, kFloat32 }) {
+            for (double ws : { 0.125, 0x1p-14 }) {
+                SCOPED_TRACE(::testing::Message() << "conv=" << conv << " f16=" << (dtype == kFloat16) << " ws=" << ws);
+                GraphBuilder  b("mmt4d_dequant_add");
+                TensorMap     init;
+                constexpr int rows = 35, k = 3, n = 37;
+                const Dims    xs = conv ? Dims{ 1, 5, 7, k } : Dims{ rows, k };
+                const Dims    ys = conv ? Dims{ 1, 5, 7, n } : Dims{ rows, n };
+                const Dims    wt = conv ? Dims{ n, k, 1, 1 } : Dims{ k, n };
+                b.AddInput("x", xs, kInt8);
+                b.AddInput("r", ys, dtype);
+                std::vector<double> weights(k * n);
+                for (int j = 0; j < n; ++j) {
+                    for (int i = 0; i < k; ++i) {
+                        weights[conv ? j * k + i : i * n + j] = (j + i) % 5 - 1;
+                    }
+                }
+                AddInitializer(b, init, "w", kInt8, wt, weights);
+                AddInitializer(b, init, "xs", kFloat32, {}, { .25 });
+                AddInitializer(b, init, "ws", kFloat32, {}, { ws });
+                AddInitializer(b, init, "xz", kInt8, {}, { 3 });
+                AddInitializer(b, init, "wz", kInt8, {}, { 0 });
+                b.AddTensor("xr", xs, kFloat32);
+                b.AddTensor("wr", wt, kFloat32);
+                b.AddTensor("raw", ys, kFloat32);
+                b.AddTensor("clipped", ys, dtype);
+                b.AddOutput("y", ys, dtype);
+                b.AddOutput("r_copy", ys, dtype);
+                b.AddNode("dx", "DequantizeLinear", { "x", "xs", "xz" }, { "xr" });
+                b.AddNode("dw", "DequantizeLinear", { "w", "ws", "wz" }, { "wr" });
+                auto & op = b.AddNode("project", conv ? "Conv" : "MatMul", { "xr", "wr" }, { "raw" });
+                if (conv) {
+                    op.OpDomain() = framework::kMSInternalNHWCDomain;
+                    op.AddAttribute("kernel_shape", Dims{ 1, 1 });
+                }
+                if (dtype == kFloat16) {
+                    b.AddTensor("half", ys, kFloat16);
+                    b.AddNode("cast", "Cast", { "raw" }, { "half" }).AddAttribute("to", 10);
+                }
+                b.AddNode("relu", "Relu", { dtype == kFloat16 ? "half" : "raw" }, { "clipped" });
+                b.AddNode("add", "Add", { "clipped", "r" }, { "y" });
+                b.AddNode("observe", "Identity", { "r" }, { "r_copy" });
+
+                std::vector<TensorMap>           frames;
+                std::vector<std::vector<double>> expected, residuals;
+                for (int seed : { 1, 4 }) {
+                    std::vector<double> x(rows * k), r(rows * n), y(rows * n);
+                    for (int i = 0; i < rows * k; ++i) {
+                        x[i] = (i * 7 + seed) % 23 - 9;
+                    }
+                    for (int i = 0; i < rows; ++i) {
+                        for (int j = 0; j < n; ++j) {
+                            double dot = 0;
+                            for (int t = 0; t < k; ++t) {
+                                dot += (x[i * k + t] - 3) * weights[conv ? j * k + t : t * n + j];
+                            }
+                            const int idx = i * n + j;
+                            r[idx]        = ((idx + seed) % 5 - 3) * .5 + (dtype == kFloat32 ? 0x1p-14 : 0.0);
+                            y[idx]        = std::max(0.0, dot * .25 * ws) + r[idx];
+                        }
+                    }
+                    frames.push_back({
+                        { "x", MakeTensor(kInt8, xs, x) },
+                        { "r", MakeTensor(dtype, ys, r) }
+                    });
+                    expected.push_back(Values(MakeTensor(dtype, ys, y)));
+                    residuals.push_back(r);
+                }
+                const auto results = RunGraphSequence(
+                    b.Build(), frames, init, 3,
+                    conv ? "conv_nd_mmt4d_int8_with_binary" : "matmul_mmt4d_constant_int8_with_binary");
+                for (size_t i = 0; i < results.size(); ++i) {
+                    ExpectTensorNear(results[i].at("y"), dtype, ys, expected[i], 0);
+                    ExpectTensorNear(results[i].at("r_copy"), dtype, ys, residuals[i], 0);
+                }
+            }
+        }
+    }
+}
+
 TEST(OperatorMatmulDequant, RuntimeAsymmetricRhsKeepsRealRangeAndBothZeroPointCorrections) {
     using namespace core::dtype;
     for (const auto dtype : { kFloat16, kFloat32 }) {

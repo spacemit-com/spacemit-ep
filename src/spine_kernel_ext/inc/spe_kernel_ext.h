@@ -734,9 +734,12 @@ void spe_im2col_2d_nc_common(void *                 data_im,
                              int64_t                input_channels,
                              void *                 pad);
 
+// Signed INT8 MV uses per-channel FP32 scales and optional FP32 bias (explicit bias takes
+// precedence). Correction arrays, if present, start at this invocation's first row/column.
+// REQUANT writes INT8. DEQUANT writes FP16 or FP32 after real-domain clipping.
 // Explicit layout: false is row-major for nb=kb=1, otherwise [nc,kc,nb,kb].
 // true is packed [nc,kc,kb,nb]: FP32 16x8 / FP16 32x8.
-template <typename T, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
+template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
 void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue);
 
 template <typename T, size_t rank>
@@ -1691,8 +1694,8 @@ void spe_im2col_2d_nc_common(void *                 data_im,
                              void *                 pad);
 
 // RVV supports row-major nb=kb=1 with perm_inner=false and packed inner-N
-// with perm_inner=true: FP32 16x8 / FP16 32x8. Inner-K packs use IME2/scalar.
-template <typename T, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
+// with perm_inner=true: FP32 16x8 / FP16 32x8. INT8 uses row-major weights only.
+template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
 void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue);
 
 template <typename T, size_t rank>
@@ -1920,7 +1923,11 @@ void spe_layernorm_quantize_nc(void *  in,
 
 namespace mlir::speir::spekernel_ext {
 
-namespace ime1 {}
+namespace ime1 {
+// INT8 weights use [nc, kc, 16, 8]. Vector, bias and output are unpadded.
+template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
+void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue);
+}  // namespace ime1
 
 namespace ime2 {
 
@@ -1939,11 +1946,11 @@ void spe_conv2d_direct_pack(void *                 data_im,
 // IME2 supports perm_inner=false. The nb/kb parameters select its weight layout:
 //   nb=1, kb=1   row-major [m][k] weights (no packing); the kernel picks its
 //                own internal blocking.
-//   nb=32, kb=8  mmt4d-style packed weights [nc][kc][nb][kb] with
+//   nb=32, kb=8 (FP16) or kb=16 (INT8) packed weights [nc][kc][nb][kb] with
 //                nc = ceil(m/nb) and kc = ceil(k/kb); the packer zero-pads
 //                the k tail of every row block and the m tail rows of the
 //                last row block. Only the leading m outputs are written.
-template <typename T, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
+template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
 void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue);
 
 }  // namespace ime2

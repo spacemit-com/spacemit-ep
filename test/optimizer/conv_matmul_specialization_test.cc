@@ -649,6 +649,71 @@ TEST(OptimizerConvMatmul, ConstantDynamicAndRuntimeMatmulSpecialization) {
     }
 }
 
+TEST(OptimizerConvMatmul, RealOutputMmt4dAddPreservesQuantizationAndRejectsUnsafeFusions) {
+    using namespace core::dtype;
+    enum class Case { Hp, Ordinary, Broadcast, Shared, InexactClip };
+    for (const bool native : { false, true }) {
+        for (const auto tc : { Case::Hp, Case::Ordinary, Case::Broadcast, Case::Shared, Case::InexactClip }) {
+            SCOPED_TRACE(::testing::Message() << "native=" << native << " case=" << static_cast<int>(tc));
+            SpineGraphTestBuilder b("real_output_conv_add");
+            InitializerData       data;
+            const SpineDims       x{ 1, 3, 5, 3 }, y{ 1, 3, 5, 35 }, w{ 35, 3, 1, 1 };
+            b.AddInput("x", x, kInt8);
+            b.AddInput("res", tc == Case::Broadcast ? SpineDims{ 1, 1, 5, 35 } : y, kFloat32);
+            b.AddInitializer("w", w, kInt8);
+            data["w"] = Bytes(std::vector<int8_t>(35 * 3, 2));
+            AddEncoding(b, data, "x", .25f, 3, {});
+            AddEncoding(b, data, "w", tc == Case::Ordinary ? 0x1p-14f : .125f, 0, {});
+            b.AddTensor("xr", x, kFloat32);
+            b.AddTensor("wr", w, kFloat32);
+            b.AddTensor("raw", y, kFloat32);
+            if (tc == Case::Shared) {
+                b.AddOutput("clipped", y, kFloat32);
+            } else {
+                b.AddTensor("clipped", y, kFloat32);
+            }
+            b.AddOutput("y", y, kFloat32);
+            b.AddNode("dx", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xr" });
+            b.AddNode("dw", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wr" });
+            auto & conv     = b.AddNode("conv", "Conv", { "xr", "wr" }, { "raw" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("kernel_shape", SpineDims{ 1, 1 });
+            if (tc == Case::InexactClip) {
+                auto & clip = b.AddNode("clip", "Clip", { "raw" }, { "clipped" });
+                clip.AddAttribute("min", -1.f);
+                clip.AddAttribute("max", .1f);
+            } else {
+                b.AddNode("relu", "Relu", { "raw" }, { "clipped" });
+            }
+            b.AddNode("add", "Add", { "res", "clipped" }, { "y" });
+            OptimizedGraph opt(b.Build(), data, native);
+            const auto     fused = opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary");
+            if (tc == Case::Broadcast || tc == Case::Shared || tc == Case::InexactClip) {
+                EXPECT_TRUE(fused.empty());
+                EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
+                if (tc == Case::InexactClip) {
+                    EXPECT_EQ(opt.Forward("pd_op.clip").size(), 1u);
+                }
+                continue;
+            }
+            ASSERT_EQ(fused.size(), 1u);
+            EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+            auto *     op = fused.front();
+            const bool hp = tc == Case::Hp;
+            EXPECT_EQ(pir::IntAttr(op, "epilogue"), hp ? 208 : 138);
+            EXPECT_TRUE(pir::ValueDtype(op->operand_source(0)).isa<pir::Int8Type>());
+            EXPECT_TRUE(pir::ValueDtype(op->result(0)).isa<pir::Float32Type>());
+            EXPECT_EQ(op->operand_source(9).type(), op->result(0).type());
+            EXPECT_TRUE(static_cast<bool>(op->operand_source(3)));
+            EXPECT_EQ(pir::ValueDtype(op->operand_source(6)).isa<pir::Float16Type>(), hp);
+            EXPECT_EQ(static_cast<bool>(op->operand_source(7)), !hp);
+            for (auto slot : { 8, 10, 11, 12, 13 }) {
+                EXPECT_FALSE(op->operand_source(slot));
+            }
+        }
+    }
+}
+
 TEST(OptimizerConvMatmul, PointwiseConvAndConstantMatmulAddFusionAllDtypesAndDynamicShapes) {
     using namespace core::dtype;
 

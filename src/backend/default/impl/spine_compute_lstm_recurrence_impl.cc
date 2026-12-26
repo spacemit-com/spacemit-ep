@@ -18,7 +18,7 @@ namespace artifacts           = cinn::backends;
 namespace dtype               = core::dtype;
 constexpr int64_t kFloatBytes = sizeof(float);
 constexpr int64_t kHalfBytes  = sizeof(_spe_fp16_);
-using Mv                      = decltype(&ext::scalar::spe_mv<float, 1, 1, EPILOGUE_TYPE_NONE, false>);
+using Mv                      = decltype(&ext::scalar::spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_NONE, false>);
 
 // Operand slots of pd_op.lstm_recurrence.
 enum Slot : size_t { kXw = 0, kR = 1, kBias = 2, kInitialH = 3, kInitialC = 4, kInputSlots = 5 };
@@ -27,38 +27,39 @@ template <typename T, int NB, int KB> Mv SelectRowOrImeMv(artifacts::SpeKernelAr
 #ifdef SPINE_OPERATOR_IMPL_HAS_IME2
     if constexpr (std::is_same_v<T, _spe_fp16_>) {
         if (selected == artifacts::SpeKernelArch::kIme2) {
-            return ext::ime2::spe_mv<T, NB, KB, EPILOGUE_TYPE_NONE, false>;
+            return ext::ime2::spe_mv<T, T, T, NB, KB, EPILOGUE_TYPE_NONE, false>;
         }
     }
 #endif
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if constexpr (NB == 1 && KB == 1) {
         if (selected == artifacts::SpeKernelArch::kRvv) {
-            return ext::rvv::spe_mv<T, NB, KB, EPILOGUE_TYPE_NONE, false>;
+            return ext::rvv::spe_mv<T, T, T, NB, KB, EPILOGUE_TYPE_NONE, false>;
         }
     }
 #endif
     SPINE_EXPECT(selected == artifacts::SpeKernelArch::kScalar, "Default LSTM recurrence MV artifact unavailable");
-    return ext::scalar::spe_mv<T, NB, KB, EPILOGUE_TYPE_NONE, false>;
+    return ext::scalar::spe_mv<T, T, T, NB, KB, EPILOGUE_TYPE_NONE, false>;
 }
 
 template <typename T> Mv SelectPermutedMv(artifacts::SpeKernelArch selected) {
     constexpr int NB = std::is_same_v<T, float> ? 16 : 32;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (selected == artifacts::SpeKernelArch::kRvv) {
-        return ext::rvv::spe_mv<T, NB, 8, EPILOGUE_TYPE_NONE, true>;
+        return ext::rvv::spe_mv<T, T, T, NB, 8, EPILOGUE_TYPE_NONE, true>;
     }
 #endif
     SPINE_EXPECT(selected == artifacts::SpeKernelArch::kScalar,
                  "Default LSTM recurrence permuted MV artifact unavailable");
-    return ext::scalar::spe_mv<T, NB, 8, EPILOGUE_TYPE_NONE, true>;
+    return ext::scalar::spe_mv<T, T, T, NB, 8, EPILOGUE_TYPE_NONE, true>;
 }
 
 Mv SelectMv(uint64_t arch, DLDataType r_dtype, bool packed, int64_t nb, int64_t kb, bool perm_inner) {
     const int  id = static_cast<int>(r_dtype == dtype::kFloat16 ? artifacts::SpeKernelDType::kFloat16 :
                                                                   artifacts::SpeKernelDType::kFloat32);
     const auto selected =
-        artifacts::SelectSpeMvNs(arch, id, EPILOGUE_TYPE_NONE, packed ? nb : 1, packed ? kb : 1, perm_inner).arch;
+        artifacts::SelectSpeMvNs(arch, id, id, id, EPILOGUE_TYPE_NONE, packed ? nb : 1, packed ? kb : 1, perm_inner)
+            .arch;
     if (r_dtype == dtype::kFloat32) {
         return packed ? SelectPermutedMv<float>(selected) : SelectRowOrImeMv<float, 1, 1>(selected);
     }

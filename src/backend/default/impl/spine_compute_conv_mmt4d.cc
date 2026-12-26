@@ -226,9 +226,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         if (quantized_ && config_.perm_inner) {
             SPINE_THROW_INVALID_ARGUMENT("native dense algorithm dtype/packing mismatch");
         }
-        const bool dequant = quantized_ &&
-                             (output.dtype == core::dtype::kFloat32 || output.dtype == core::dtype::kFloat16) &&
-                             (item.GetIntAttribute("epilogue") & (1u << sk::spe_epilogue_type::DEQUANT));
+        const bool dequant = quantized_ && detail::IsDenseDequant(item.GetIntAttribute("epilogue"));
         epilogue_.Initialize(item, inputs, output.shape.back(), config_.groups, config_.nb, dequant);
         if (!detail::ValidDenseConvPad(inputs[0], inputs[5], epilogue_.flags, Multiply(packed_.kc, config_.kb))) {
             SPINE_THROW_INVALID_ARGUMENT("Conv MMT4D pad requires an aligned K row or an INT8 DEQUANT scalar");
@@ -555,12 +553,6 @@ std::unique_ptr<ComputeDispatch> CreateConvMmt4dDispatch(const OperatorItem &   
                                                          const std::vector<SpineTensorInfo> & inputs,
                                                          const SpineTensorInfo &              output,
                                                          const NativeKernelOptions &          options) {
-    if (item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary") {
-        SPINE_EXPECT(inputs.size() == 14 && inputs[9].dtype == inputs[0].dtype && inputs[9].dtype == output.dtype &&
-                         (output.dtype == core::dtype::kInt8 || output.dtype == core::dtype::kFloat16 ||
-                          output.dtype == core::dtype::kFloat32),
-                     "Conv Add requires matching INT8/FP16/FP32 data and output dtypes");
-    }
     if (item.GetIntAttribute("nb") == 1) {
         SPINE_EXPECT(inputs.size() == 9 && inputs[0].dtype == core::dtype::kFloat32 &&
                          inputs[1].dtype == core::dtype::kFloat32 && output.dtype == core::dtype::kFloat32,

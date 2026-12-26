@@ -16,6 +16,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/static_tensor_utils.h"
+#include "spe_kernel_data_types.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/ir_context.h"
 #include "paddle/pir/include/core/operation.h"
@@ -121,7 +122,19 @@ class FoldEpilogue {
         if (!slots || !(relu ? slots->relu : slots->clip) || !Private(producer->result(0), outputs_)) return false;
         auto * terminal = match.q ? match.q : activation;
         if (terminal->result(0).type() != producer->result(0).type()) return false;
-        const bool quantized = IsInt8(producer);
+        const auto epilogue = ::pir::IntAttr(producer, "epilogue");
+        const bool dequant = (producer->isa<::paddle::dialect::Conv2dIm2colMmt4dOp>() ||
+                              producer->isa<::paddle::dialect::MatmulMmt4dConstantOp>()) &&
+                             (epilogue & (SpineEpilogue::kDequant | SpineEpilogue::kHpDequant));
+        // DEQUANT has real bounds, with HP narrowing before clipping. A
+        // runtime bound or inexact HP endpoint stays on the standalone op.
+        if (dequant && match.runtime) return false;
+        if (dequant && (epilogue & SpineEpilogue::kHpDequant)) {
+            for (float bound : {match.bounds.minimum, match.bounds.maximum}) {
+                if (static_cast<float>(static_cast<_spe_fp16_>(bound)) != bound) return false;
+            }
+        }
+        const bool quantized = IsInt8(producer) && !dequant;
         if (quantized) {
             // ReLU cannot cross output rounding. Clip needs equal, proven
             // input and output encodings and constant code-domain bounds.
@@ -161,7 +174,7 @@ class FoldEpilogue {
         }
         auto attrs = producer->attributes();
         attrs["epilogue"] = ::pir::Int64Attribute::get(producer->ir_context(),
-            ::pir::IntAttr(producer, "epilogue") | SpineEpilogue::kRelu);
+            epilogue | SpineEpilogue::kRelu);
         argument.AddAttributes(attrs);
         argument.AddOutput(producer->result(0).type());
         const auto result = rewriter.Build(std::move(argument))->result(0);

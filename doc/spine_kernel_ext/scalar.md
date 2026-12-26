@@ -154,3 +154,18 @@ LayerNorm 保留 FMA 平方累加、double 方差运算及 C=1 的 FP32 特例�
 内核不分配内存，不执行 Q/DQ。Instance 保留中心化方差，Group 保留原点矩、除法及各版本的窄化行为。已有 NC ABI 不变，共用内部仿射和输出策略。
 标量遍历定义区域归属、紧凑仿射索引、字节视图检查及中间值精确窄化的参考语义。独立的朴素参考测试覆盖两种矩阵方向及填充保护。
 参见[空间 API 约定](../okf-helper/references/normalization.md#compact-affine-spatial-entries)。
+
+## INT8 MV
+
+`spe_mv<Lhs,Rhs,Out,NB,KB,Epilogue,perm_inner>` 的三个数据类型分别指定输入向量、权重和输出。
+本组实例使用 INT8 向量和 INT8 权重，`perm_inner=false`。向量和输出长度分别为 K、M。
+行主序权重为 `[M,K]`（1×1）。分块权重为 `[ceil(M/NB),ceil(K/KB),NB,KB]`，
+支持 16×8、32×16 和历史 32×8 布局。后端不可用时使用相同布局的 Scalar 实现。
+
+每次调用使用一组连续的 FP32 通道参数，调用方将通道指针移至第一个输出。
+点积按 K 分段累加到 INT64，再加可选的 `MMT4D.rows_sum[0]` 和 `MMT4D.cols_sum[j]`。
+之后乘 `ReQuantAndDeQuant.scale[j]` 并加可选 FP32 偏置。非空的显式偏置优先于 `AddBias.bias`。
+- REQUANT（140）先舍入到最近偶数，再加输出零点，按整数裁剪边界饱和后写入 INT8。
+- DEQUANT（138）按实数边界裁剪，最后写入 FP16 或 FP32。该路径不加输出零点。
+
+MV 不接受 HP 后处理。现有浮点 MV 保持相同的输入、权重、偏置和输出类型以及原有布局。
