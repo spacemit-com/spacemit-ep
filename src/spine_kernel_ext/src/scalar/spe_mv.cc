@@ -22,7 +22,7 @@
 #include <type_traits>
 
 #include "spe_kernel_ext.h"
-#include "spe_mv_quantized.h"
+#include "spe_kernel_ext_common_inner.h"
 
 namespace mlir::speir::spekernel_ext {
 namespace scalar {
@@ -34,17 +34,23 @@ void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64
     if constexpr (std::is_same_v<T, int8_t>) {
         static_assert(!perm_inner &&
                       ((nb == 1 && kb == 1) || (nb == 16 && kb == 8) || (nb == 32 && (kb == 8 || kb == 16))));
-        detail::QuantizedMv<Out, nb, kb, epilogue_type>(
-            vec, weight, bias, out, k, m, epilogue,
-            [](const int8_t * x, const int8_t * w, int64_t length, int64_t count, int32_t * sums) {
-                for (int64_t j = 0; j < count; ++j) {
-                    int32_t acc = 0;
-                    for (int64_t i = 0; i < length; ++i) {
-                        acc += static_cast<int32_t>(x[i]) * w[(i / kb * nb + j) * kb + i % kb];
-                    }
-                    sums[j] = acc;
-                }
-            });
+        if (m <= 0) {
+            return;
+        }
+        const auto &  ep  = detail::MvQuantParams(epilogue);
+        const auto *  b   = bias ? static_cast<const float *>(bias) : ep.parameters.AddBias.bias;
+        const auto *  x   = static_cast<const int8_t *>(vec);
+        const auto *  w   = static_cast<const int8_t *>(weight);
+        auto *        dst = static_cast<Out *>(out);
+        const int64_t kc  = (k + kb - 1) / kb;
+        for (int64_t j = 0; j < m; ++j) {
+            int64_t dot = 0;
+            for (int64_t i = 0; i < k; ++i) {
+                const auto offset = ((j / nb * kc + i / kb) * nb + j % nb) * kb + i % kb;
+                dot += static_cast<int32_t>(x[i]) * w[offset];
+            }
+            dst[j] = detail::FinishMv<Out, epilogue_type>(dot, j, ep, b);
+        }
     } else if constexpr (perm_inner) {
         static_assert(std::is_same_v<T, Out>);
         static_assert(perm_inner && nb == (std::is_same_v<T, float> ? 16 : 32) && kb == 8);

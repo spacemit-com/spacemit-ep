@@ -16,7 +16,6 @@
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
 #include "spe_kernel_ext_utils.h"
-#include "spe_mv_quantized.h"
 #include "spert_arch_info.h"
 
 namespace cinn {

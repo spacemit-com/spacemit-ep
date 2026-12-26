@@ -441,6 +441,36 @@ inline ColsumColscaleHpGeometry ValidateColsumColscaleHp(const std::array<int64_
     return { channels, nc_per_group, reduction };
 }
 
+inline const auto & MvQuantParams(const void * epilogue) {
+    const auto * ep = static_cast<const spekernel::spe_epilogue_params_t<float> *>(epilogue);
+    assert(ep && ep->parameters.ReQuantAndDeQuant.scale);
+    return *ep;
+}
+
+// Bound a signed-byte dot chunk by 65536 * 128 * 128, then widen
+// before accumulating further chunks or applying zero-point corrections.
+inline constexpr int64_t kMvDotChunk = 65536;
+
+template <typename Out, size_t Epilogue>
+inline Out FinishMv(int64_t                                         dot,
+                    int64_t                                         channel,
+                    const spekernel::spe_epilogue_params_t<float> & ep,
+                    const float *                                   bias) {
+    const auto & p   = ep.parameters;
+    const auto   acc = dot + (p.MMT4D.rows_sum ? p.MMT4D.rows_sum[0] : 0);
+    if constexpr (Epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) {
+        static_assert(std::is_same_v<Out, int8_t>);
+        return RequantizeAccumulator(acc, channel, ep, bias);
+    } else {
+        static_assert(Epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT &&
+                      (std::is_same_v<Out, float> || std::is_same_v<Out, _spe_fp16_>) );
+        const auto  corrected = acc + (p.MMT4D.cols_sum ? p.MMT4D.cols_sum[channel] : 0);
+        const float value =
+            static_cast<float>(corrected) * p.ReQuantAndDeQuant.scale[channel] + (bias ? bias[channel] : 0.f);
+        return static_cast<Out>(std::clamp(value, p.MinMaxClip.f_min_value, p.MinMaxClip.f_max_value));
+    }
+}
+
 }  // namespace mlir::speir::spekernel_ext::detail
 
 namespace mlir::speir::spekernel_ext::norm_detail {
@@ -680,6 +710,15 @@ template <typename T> inline bool ValidateBatchNormSpatial(const BatchNormSpatia
 }
 
 }  // namespace mlir::speir::spekernel_ext::norm_detail
+
+#define SPE_MV_INT8_INSTANCES(OP, NS, NB, KB)                             \
+    OP(NS, NB, KB, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)     \
+    OP(NS, NB, KB, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT) \
+    OP(NS, NB, KB, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)
+
+#define SPE_MV_INSTANTIATE_INT8(NS, NB, KB, OUT, EPI)                                              \
+    template void mlir::speir::spekernel_ext::NS::spe_mv<int8_t, int8_t, OUT, NB, KB, EPI, false>( \
+        void *, void *, void *, void *, int64_t, int64_t, void *);
 
 // Reductions. N is always the reduced axis. C indexes the result vector.
 // NC reads input[ni][ci], CN reads input[ci][ni]. Kernels accept (c, n).

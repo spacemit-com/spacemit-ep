@@ -8,7 +8,7 @@
 #include <type_traits>
 
 #include "spe_kernel_ext.h"
-#include "spe_mv_quantized.h"
+#include "spe_kernel_ext_common_inner.h"
 
 namespace mlir::speir::spekernel_ext::rvv {
 namespace {
@@ -948,19 +948,43 @@ void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64
     static_assert(std::is_same_v<T, Rhs>);
     if constexpr (std::is_same_v<T, int8_t>) {
         static_assert(nb == 1 && kb == 1 && !perm_inner);
-        detail::QuantizedMv<Out, nb, kb, epilogue_type>(
-            vec, weight, bias, out, k, m, epilogue,
-            [](const int8_t * x, const int8_t * w, int64_t length, int64_t, int32_t * sums) {
-                auto sum = __riscv_vmv_v_x_i32m1(0, 1);
-                for (int64_t i = 0; i < length;) {
-                    const auto vl = __riscv_vsetvl_e8m1(length - i);
-                    const auto product =
-                        __riscv_vwmul_vv_i16m2(__riscv_vle8_v_i8m1(x + i, vl), __riscv_vle8_v_i8m1(w + i, vl), vl);
-                    sum = __riscv_vwredsum_vs_i16m2_i32m1(product, sum, vl);
-                    i += vl;
+        if (m <= 0) {
+            return;
+        }
+        const auto & ep  = detail::MvQuantParams(epilogue);
+        const auto * b   = bias ? static_cast<const float *>(bias) : ep.parameters.AddBias.bias;
+        const auto * x   = static_cast<const int8_t *>(vec);
+        const auto * w   = static_cast<const int8_t *>(weight);
+        auto *       dst = static_cast<Out *>(out);
+        // Keep short rows in one register. Wider loads amortize the reduction
+        // for rows that would otherwise need multiple iterations.
+        if (k > 0 && static_cast<size_t>(k) <= __riscv_vlenb()) {
+            const auto vl    = __riscv_vsetvl_e8m1(k);
+            const auto input = __riscv_vle8_v_i8m1(x, vl);
+            const auto zero  = __riscv_vmv_v_x_i32m1(0, 1);
+            for (int64_t j = 0; j < m; ++j) {
+                const auto product = __riscv_vwmul_vv_i16m2(input, __riscv_vle8_v_i8m1(w + j * k, vl), vl);
+                const auto sum     = __riscv_vwredsum_vs_i16m2_i32m1(product, zero, vl);
+                dst[j]             = detail::FinishMv<Out, epilogue_type>(__riscv_vmv_x_s_i32m1_i32(sum), j, ep, b);
+            }
+            return;
+        }
+        for (int64_t j = 0; j < m; ++j) {
+            int64_t dot = 0;
+            for (int64_t begin = 0; begin < k;) {
+                const int64_t end = begin + std::min(k - begin, detail::kMvDotChunk);
+                auto          sum = __riscv_vmv_v_x_i32m1(0, 1);
+                while (begin < end) {
+                    const auto vl      = __riscv_vsetvl_e8m2(end - begin);
+                    const auto product = __riscv_vwmul_vv_i16m4(__riscv_vle8_v_i8m2(x + begin, vl),
+                                                                __riscv_vle8_v_i8m2(w + j * k + begin, vl), vl);
+                    sum                = __riscv_vwredsum_vs_i16m4_i32m1(product, sum, vl);
+                    begin += vl;
                 }
-                *sums = __riscv_vmv_x_s_i32m1_i32(sum);
-            });
+                dot += __riscv_vmv_x_s_i32m1_i32(sum);
+            }
+            dst[j] = detail::FinishMv<Out, epilogue_type>(dot, j, ep, b);
+        }
     } else {
         static_assert(std::is_same_v<T, Out>);
         static_assert(perm_inner && nb == (std::is_same_v<T, float> ? 16 : 32) && kb == 8);

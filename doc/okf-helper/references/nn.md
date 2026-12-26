@@ -1057,7 +1057,7 @@ artifact 选择测试保留旧布局的反例。SE 集成测试检查初始化�
 
 **量化 MV**　`Lhs=Rhs=int8_t`、`perm_inner=false` 时，140 输出 INT8，138 输出 FP16 或 FP32。无 HP 变体。Scalar 支持行主序及 16×8、32×8、32×16，RVV 使用行主序，IME1 和 IME2 分别使用 16×8 和 32×16。打包权重按 [NC,KC,NB,KB] 为尾块留足空间。输入向量只读取 K 个元素。
 
-以 INT64 汇总分块点积，加可选的逐列修正和单行修正。缩放和偏置为连续的 FP32 向量，显式偏置优先。138 先在实数域裁剪再转换，140 采用现有再量化舍入和饱和规则。覆盖见 `test/spine_kernel_ext/spe_kernel_ext_quantized_mv_test.cc`。SE 和 LSTM 继续采用浮点 MV，M=1 的 MatMul 保留已有矩阵派发。
+Scalar 直接以 INT64 累加。RVV 和 IME 每段最多计算 65536 个 K 元素，再以 INT64 汇总。IME 在寄存器中拼接各累加器的首行并完成后处理。所有路径都支持可选的逐列修正和单行修正。缩放和偏置为连续的 FP32 向量，显式偏置优先。138 先在实数域裁剪再转换，140 采用现有再量化舍入和饱和规则。覆盖见 `test/spine_kernel_ext/spe_kernel_ext_quantized_mv_test.cc`。SE 和 LSTM 继续采用浮点 MV，M=1 的 MatMul 保留已有矩阵派发。
 
 ### `spe_tile_cpy_nc`
 

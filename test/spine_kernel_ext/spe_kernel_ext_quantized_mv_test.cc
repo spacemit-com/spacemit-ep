@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -21,9 +22,53 @@ namespace ext = mlir::speir::spekernel_ext;
 using Params  = mlir::speir::spekernel::spe_epilogue_params_t<float>;
 using Kernel  = void (*)(void *, void *, void *, void *, int64_t, int64_t, void *);
 
+// Isolate the epilogue from the dot. The first correction needs 33 bits,
+// the other channels cancel exactly before applying bias and rounding.
+template <typename T> void VerifyMvEpilogue(Kernel kernel) {
+    constexpr auto max     = std::numeric_limits<int32_t>::max();
+    constexpr auto inf     = std::numeric_limits<float>::infinity();
+    int32_t        row     = max;
+    int32_t        cols[]  = { max, -max, -max, -max, -max, -max, -max, -max };
+    float          scale[] = { 0x1p-30f, 1, 1, 1, 1, 1, 1, 1 };
+    float          bias[]  = { 0, .5f, 1.5f, -.5f, -1.5f, inf, -inf, std::numeric_limits<float>::quiet_NaN() };
+    Params         ep{};
+    auto &         p               = ep.parameters;
+    p.ReQuantAndDeQuant.scale      = scale;
+    p.ReQuantAndDeQuant.zero_point = -7;
+    p.MMT4D.rows_sum               = &row;
+    p.MMT4D.cols_sum               = cols;
+    p.MinMaxClip.f_min_value       = -12.5f;
+    p.MinMaxClip.f_max_value       = 11.25f;
+    p.MinMaxClip.min_value         = -35;
+    p.MinMaxClip.max_value         = 27;
+    T y[8];
+    kernel(nullptr, nullptr, bias, y, 0, 8, &ep);
+    if constexpr (std::is_same_v<T, int8_t>) {
+        const int8_t expected[] = { -3, -7, -5, -7, -9, 27, -35, -7 };
+        for (int i = 0; i < 8; ++i) {
+            EXPECT_EQ(y[i], expected[i]) << i;
+        }
+    } else {
+        const float expected[] = { 4, .5f, 1.5f, -.5f, -1.5f, 11.25f, -12.5f };
+        for (int i = 0; i < 7; ++i) {
+            EXPECT_EQ(float(y[i]), expected[i]) << i;
+        }
+        EXPECT_TRUE(std::isnan(float(y[7])));
+    }
+    // 5 * (1 + 2^-23) rounds to 5 + 2^-21. A fused multiply-add
+    // would retain another 2^-23 and move the result above the tie.
+    row      = 0;
+    cols[0]  = 5;
+    scale[0] = 0x1.000002p0f;
+    bias[0]  = -4.5f - 0x1p-21f;
+    kernel(nullptr, nullptr, bias, y, 0, 1, &ep);
+    EXPECT_EQ(float(y[0]), (std::is_same_v<T, int8_t> ? -7.f : .5f));
+}
+
 template <typename T, int64_t NB, int64_t KB> void VerifyMv(Kernel kernel) {
     kernel(nullptr, nullptr, nullptr, nullptr, 3, 0, nullptr);
-    for (const int64_t k : { 0, 1, 7, 8, 9, 15, 16, 17, 259, 131073 }) {
+    VerifyMvEpilogue<T>(kernel);
+    for (const int64_t k : { 0, 1, 7, 8, 9, 15, 16, 17, 32, 33, 128, 129, 259, 131073 }) {
         // With -128 on both sides, the final case overflows a single int32 accumulator.
         const bool           large = k == 131073;
         const int64_t        m     = large ? 1 : NB + 5;

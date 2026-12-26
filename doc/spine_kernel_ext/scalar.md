@@ -163,7 +163,7 @@ LayerNorm 保留 FMA 平方累加、double 方差运算及 C=1 的 FP32 特例�
 支持 16×8、32×16 和历史 32×8 布局。后端不可用时使用相同布局的 Scalar 实现。
 
 每次调用使用一组连续的 FP32 通道参数，调用方将通道指针移至第一个输出。
-点积按 K 分段累加到 INT64，再加可选的 `MMT4D.rows_sum[0]` 和 `MMT4D.cols_sum[j]`。
+Scalar 对每个输出通道直接用 INT64 累加点积，随即加上可选的 `MMT4D.rows_sum[0]` 和 `MMT4D.cols_sum[j]`。
 之后乘 `ReQuantAndDeQuant.scale[j]` 并加可选 FP32 偏置。非空的显式偏置优先于 `AddBias.bias`。
 - REQUANT（140）先舍入到最近偶数，再加输出零点，按整数裁剪边界饱和后写入 INT8。
 - DEQUANT（138）按实数边界裁剪，最后写入 FP16 或 FP32。该路径不加输出零点。
