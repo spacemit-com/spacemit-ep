@@ -27,16 +27,11 @@
 namespace mlir::speir::spekernel_ext {
 namespace scalar {
 
-template <class W, class Out, size_t epilogue_type>
-void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
-               W                                                    weight_view,
-               const MvBias<W> *                                    bias,
-               Out *                                                out,
-               int64_t                                              k,
-               int64_t                                              m,
-               void *                                               epilogue) {
-    using Lhs           = typename W::raw_elem_t;
-    using Rhs           = Lhs;
+template <class V, class W, class Out, size_t epilogue_type>
+typename MvSignature<V, W>::type
+spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue) {
+    using Lhs           = typename V::raw_elem_t;
+    using Rhs           = typename W::raw_elem_t;
     constexpr size_t nb = W::logical_tile_r, kb = W::logical_tile_c;
     constexpr bool   perm_inner = !spekernel::is_row_major_tile<W>;
     const auto *     vec        = vec_view.data();
@@ -144,11 +139,7 @@ void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
 }  // namespace scalar
 }  // namespace mlir::speir::spekernel_ext
 
-#define INSTANTIATE_SCALAR_MV(type, nbv, kbv, epi, perm)                                                             \
-    template decltype(mlir::speir::spekernel_ext::scalar::spe_mv_v2<                                                 \
-                      mlir::speir::spekernel_ext::Panel<const type, nbv, kbv, perm>, type, epi>)                     \
-        mlir::speir::spekernel_ext::scalar::spe_mv_v2<mlir::speir::spekernel_ext::Panel<const type, nbv, kbv, perm>, \
-                                                      type, epi>;
+#define INSTANTIATE_SCALAR_MV(T, NB, KB, EPI, PERM) SPE_INSTANTIATE_MV(scalar, T, T, NB, KB, EPI, PERM)
 
 INSTANTIATE_SCALAR_MV(float, 1, 1, EPILOGUE_TYPE_NONE, false)
 INSTANTIATE_SCALAR_MV(float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false)

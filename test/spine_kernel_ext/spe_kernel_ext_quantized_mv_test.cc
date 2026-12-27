@@ -128,13 +128,13 @@ template <typename T, int64_t NB, int64_t KB, typename Kernel> void VerifyMv(Ker
     }
 }
 
-#define VERIFY_MV(NS, NB, KB)                                                                                \
-    VerifyMv<int8_t, NB, KB>(                                                                                \
-        ext::NS::spe_mv_v2<Panel<const int8_t, NB, KB>, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>); \
-    VerifyMv<float, NB, KB>(                                                                                 \
-        ext::NS::spe_mv_v2<Panel<const int8_t, NB, KB>, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>);  \
-    VerifyMv<_spe_fp16_, NB, KB>(                                                                            \
-        ext::NS::spe_mv_v2<Panel<const int8_t, NB, KB>, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>)
+#define VERIFY_MV(NS, NB, KB)                                                                                   \
+    VerifyMv<int8_t, NB, KB>(ext::NS::spe_mv_v2<Panel<const int8_t, 1, 1>, Panel<const int8_t, NB, KB>, int8_t, \
+                                                EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);                    \
+    VerifyMv<float, NB, KB>(ext::NS::spe_mv_v2<Panel<const int8_t, 1, 1>, Panel<const int8_t, NB, KB>, float,   \
+                                               EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>);                     \
+    VerifyMv<_spe_fp16_, NB, KB>(ext::NS::spe_mv_v2<Panel<const int8_t, 1, 1>, Panel<const int8_t, NB, KB>,     \
+                                                    _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>)
 
 TEST(QuantizedMV, ScalarLayouts) {
     VERIFY_MV(scalar, 1, 1);

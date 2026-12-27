@@ -714,10 +714,12 @@ template <typename T> inline bool ValidateBatchNormSpatial(const BatchNormSpatia
     OP(NS, NB, KB, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT) \
     OP(NS, NB, KB, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)
 
-#define SPE_MV_INSTANTIATE_INT8(NS, NB, KB, OUT, EPI)                                     \
-    template decltype(mlir::speir::spekernel_ext::NS::spe_mv_v2<                          \
-                      mlir::speir::spekernel_ext::Panel<const int8_t, NB, KB>, OUT, EPI>) \
-        mlir::speir::spekernel_ext::NS::spe_mv_v2<mlir::speir::spekernel_ext::Panel<const int8_t, NB, KB>, OUT, EPI>;
+#define SPE_MV_INSTANCE(NS, T, OUT, NB, KB, EPI, PERM)                                          \
+    mlir::speir::spekernel_ext::NS::spe_mv_v2<mlir::speir::spekernel_ext::Panel<const T, 1, 1>, \
+                                              mlir::speir::spekernel_ext::Panel<const T, NB, KB, PERM>, OUT, EPI>
+#define SPE_INSTANTIATE_MV(NS, T, OUT, NB, KB, EPI, PERM) \
+    template decltype(SPE_MV_INSTANCE(NS, T, OUT, NB, KB, EPI, PERM)) SPE_MV_INSTANCE(NS, T, OUT, NB, KB, EPI, PERM);
+#define SPE_MV_INSTANTIATE_INT8(NS, NB, KB, OUT, EPI) SPE_INSTANTIATE_MV(NS, int8_t, OUT, NB, KB, EPI, false)
 
 // Reductions. N is always the reduced axis. C indexes the result vector.
 // NC reads input[ni][ci], CN reads input[ci][ni]. Kernels accept (c, n).

@@ -1,4 +1,4 @@
-> 下列跑分保留当时的接口拼写。当前 MV 使用 `spe_mv_v2<W, Out, Epilogue>`，向量和权重都用只读 PackedPtr。
+> 下列跑分保留当时的接口拼写。当前 MV 使用 `spe_mv_v2<V, W, Out, Epilogue>`，向量和权重都用只读 PackedPtr。
 
 # Spine Kernel 扩展库 RVV 基准测试
 

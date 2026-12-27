@@ -208,8 +208,7 @@ template <auto Fn> void RetainKernel() {
     RetainKernel<&mlir::speir::spekernel_ext::NS::spe_reduce_quantize_nc<int8_t, O, OP>>(); \
     RetainKernel<&mlir::speir::spekernel_ext::NS::spe_reduce_quantize_cn<int8_t, O, OP>>();
 
-#define RETAIN_INT8_MV(NS, NB, KB, OUT, EPI) \
-    RetainKernel<&mlir::speir::spekernel_ext::NS::spe_mv_v2<Panel<const int8_t, NB, KB>, OUT, EPI>>();
+#define RETAIN_INT8_MV(NS, NB, KB, OUT, EPI) RetainKernel<&SPE_MV_INSTANCE(NS, int8_t, OUT, NB, KB, EPI, false)>();
 
 void RetainScalarKernels() {
     SPE_MV_INT8_INSTANCES(RETAIN_INT8_MV, scalar, 1, 1)
@@ -767,21 +766,14 @@ void RetainRvvExtensionKernels() {
                                                                               EPILOGUE_TYPE_NONE>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 2, 2,
                                                                               EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 1, 1>, float, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 16, 8, true>, float, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 16, 8, true>, float,
-                                                             EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const _spe_fp16_, 32, 8, true>, _spe_fp16_,
-                                                             EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const _spe_fp16_, 32, 8, true>, _spe_fp16_,
-                                                             EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 1, 1>, float, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_,
-                                                             EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&SPE_MV_INSTANCE(rvv, float, float, 1, 1, EPILOGUE_TYPE_NONE, false)>();
+    RetainKernel<&SPE_MV_INSTANCE(rvv, float, float, 16, 8, EPILOGUE_TYPE_NONE, true)>();
+    RetainKernel<&SPE_MV_INSTANCE(rvv, float, float, 16, 8, EPILOGUE_TYPE_MINMAXCLIP, true)>();
+    RetainKernel<&SPE_MV_INSTANCE(rvv, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, true)>();
+    RetainKernel<&SPE_MV_INSTANCE(rvv, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, true)>();
+    RetainKernel<&SPE_MV_INSTANCE(rvv, float, float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false)>();
+    RetainKernel<&SPE_MV_INSTANCE(rvv, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false)>();
+    RetainKernel<&SPE_MV_INSTANCE(rvv, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false)>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<float, 2>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<_spe_fp16_, 2>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 1, 1, 2, 2>>();
@@ -1076,14 +1068,10 @@ void RetainIme2Kernels() {
     RETAIN_PACK(ime2, 2, 32, 8, false, false);
     RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>>();
     RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_,
-                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const _spe_fp16_, 32, 8>, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const _spe_fp16_, 32, 8>, _spe_fp16_,
-                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
+    RetainKernel<&SPE_MV_INSTANCE(ime2, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false)>();
+    RetainKernel<&SPE_MV_INSTANCE(ime2, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false)>();
+    RetainKernel<&SPE_MV_INSTANCE(ime2, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, false)>();
+    RetainKernel<&SPE_MV_INSTANCE(ime2, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_MINMAXCLIP, false)>();
 
     RETAIN_MMT4D_QUANTIZE(ime2, int8_t, int8_t, int32_t, 16, 32, 16, EPILOGUE_TYPE_NONE);
     RETAIN_MMT4D_QUANTIZE(ime2, int8_t, int8_t, _spe_fp16_, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);

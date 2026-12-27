@@ -462,9 +462,10 @@ TEST(SpeKernelExtQuantizationTest, MatrixVectorPackedTailUsesF32BiasAndSeparateO
     epi.parameters.ReQuantAndDeQuant.zero_point = 3;
     epi.parameters.MinMaxClip.min_value         = -128;
     epi.parameters.MinMaxClip.max_value         = 127;
-    scalar::spe_mv_v2<Panel<const int8_t, 32, 16>, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
-        Panel<const int8_t, 1, 1>(vec.data()), Panel<const int8_t, 32, 16>(packed.data()), bias.data(), output.data(),
-        k, m, &epi);
+    scalar::spe_mv_v2<Panel<const int8_t, 1, 1>, Panel<const int8_t, 32, 16>, int8_t,
+                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(Panel<const int8_t, 1, 1>(vec.data()),
+                                                                 Panel<const int8_t, 32, 16>(packed.data()),
+                                                                 bias.data(), output.data(), k, m, &epi);
     for (int j = 0; j < m; ++j) {
         int sum = 0;
         for (int i = 0; i < k; ++i) {

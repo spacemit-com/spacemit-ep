@@ -130,7 +130,7 @@ EmitC 在渲染前检查记录的输出、来源标识和顺序。
 `perm_inner=false` 对应 FP16 `[1,ceil(m/32),ceil(k/8),32,8]`，`true` 对应 `[1,ceil(m/nb),ceil(k/8),8,nb]`。
 两个全连接层必须共用分块和布局。
 
-所有布局和架构都使用 `spe_mv_v2<Panel<const Rhs, nb, kb, perm_inner>, Out, epilogue>`。
+所有布局和架构都使用 `spe_mv_v2<Panel<const Lhs, 1, 1>, Panel<const Rhs, nb, kb, perm_inner>, Out, epilogue>`。
 首参是只读 1×1 向量视图，第二个参数是只读权重视图。EmitC 将块大小和转置方向编码到权重视图类型，运行时第七个参数仍为 epilogue。
 旧签名的客户端和生成模块须重新构建。量化 MV 采用有符号 INT8 输入，输出为 INT8（140）或 FP16/FP32（138），不选择 HP。内层为 N 时选择 `perm_inner=true` 的 RVV 或标量产物。
 FP16 特化在 IME2/VLEN1024 目标上选择 false 布局，其他目标上选择 true 布局，与已编译的内核清单无关。

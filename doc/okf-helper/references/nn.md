@@ -1016,13 +1016,13 @@ ref::spe_reduce_cn<float, float, spe_reduce_op::ReduceSum>(x, 0, {12, 4}, rows, 
 作用域为 `spekernel_ext`。FP32/FP16 都以 FP32 累加。偏置可为空，使用计算类型 `T`，与 MMT4D 后处理使用 FP32 偏置的约定不同。
 
 ```cpp
-template<class W, class Out, size_t Epilogue>
-void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1,1>> vec,
+template<class V, class W, class Out, size_t Epilogue>
+typename MvSignature<V, W>::type spe_mv_v2(V vec,
                W weight, const MvBias<W>* bias, Out* out,
                int64_t k, int64_t m, void* epilogue);
 ```
 
-`Panel<T,R,C,Perm>` 是扩展库的 `PackedPtr` 别名。Perm 默认为 false，使用 `Tile2D<R,C>`。true 表示 `Tile2D_T<R,C>`。W 是只读权重视图，向量是同元素类型的只读 1×1 视图。I8 的显式偏置为 FP32，优先于后处理参数中的偏置。
+`Panel<T,R,C,Perm>` 是扩展库的 `PackedPtr` 别名。Perm 默认为 false，使用 `Tile2D<R,C>`。true 表示 `Tile2D_T<R,C>`。V 和 W 分别指定向量与权重视图。两者都只读且元素类型必须相同，V 目前只支持 1×1。I8 的显式偏置为 FP32，优先于后处理参数中的偏置。
 
 `vec[k]`、可选的 `bias[m]` 和 `out[m]` 均按实际逻辑大小存储。
 打包权重分别有 `nc=ceil(m/nb)` 和 `kc=ceil(k/kb)` 个块。
@@ -1041,7 +1041,7 @@ void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1,1>> vec,
 FP32 使用 16x8 内层转置打包。此决定只依赖目标，后续 artifact 选择必须保持已准备的布局，包括回退到 scalar 时。
 原生和 TileCompiler 调用方均验证完整打包几何配置并显式传递布局。
 `perm_inner=false` 在 `nb=kb=1` 时表示行优先，对打包权重则表示最内层为 K。`true` 表示打包权重最内层为 N。
-IME2 仅提供 `false` 特化。调用方和已有的 AOT 模块需使用三个模板实参重新构建。
+IME2 仅提供 `false` 特化。调用方和已有的 AOT 模块需使用四个模板实参重新构建。
 
 对逻辑权重 `[n,i]`，perm_inner 为 true 时的寻址公式是 `(((n/nb)*kc+i/8)*8+i%8)*nb+n%nb`。
 RVV 将一个输入标量广播到连续的输出通道向量元素上。FP16 使用扩宽 FMA，之后加偏置并按需限幅。
@@ -1051,7 +1051,7 @@ RVV 将一个输入标量广播到连续的输出通道向量元素上。FP16 �
 ```cpp
 using W = ConstPackedPtr<float, Tile2D_T<16,8>>;
 using V = ConstPackedPtr<float, Tile2D<1,1>>;
-rvv::spe_mv_v2<W, float, EPILOGUE_TYPE_NONE>(
+rvv::spe_mv_v2<V, W, float, EPILOGUE_TYPE_NONE>(
     V(vec), W(packed_weight), bias, out, k, m, nullptr);
 ```
 
@@ -1457,7 +1457,7 @@ N 不满时，使用跨步字节向量加载，只读取有效行列，再通过
   通道循环跨多个向量拆分工作时，仍保留打包权重的 NB 步长。对于接近 i32 极值的任意列和，回退到 scalar i64，保持已有的累加器范围。
   再量化后处理与 RISC-V scalar 构建一样使用 f32 FMA，先舍入到最近整数且等距取偶数，再加输出零点并在整数编码域限幅。
   浮点 DW 沿用现有内部、混合和边界实现。调用方无需临时缓冲区，ABI 不变。
-- 扩展 scalar `spe_mv_v2<Panel<const int8_t, NB, KB, false>, int8_t, REQUANT>` 支持 `(NB,KB)=(1,1)`、`(16,8)`、`(32,8)`、`(32,16)`。
+- 扩展 scalar `spe_mv_v2<Panel<const int8_t, 1, 1>, Panel<const int8_t, NB, KB, false>, int8_t, REQUANT>` 支持 `(NB,KB)=(1,1)`、`(16,8)`、`(32,8)`、`(32,16)`。
   `(1,1)` 读取行优先的 `[M,K]`，打包变体读取 `[ceil(M/NB),ceil(K/KB),NB,KB]`。向量仅含 K 个逻辑元素，不读取填充位置。
   只写回 M 个输出。
 - 普通再量化后处理使用 `spe_epilogue_params_t<float>`。

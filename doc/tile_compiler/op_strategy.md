@@ -964,7 +964,7 @@ for each inner tile / batch / output pixel:
     quantized Multiply(gate row, feature, GateS/GateZ, Fs/Fz, Os/Oz) -> i8
 ```
 
-fp16 `spe_mv_v2<Panel<const T, nb, kb, perm_inner>, T, epilogue_type>` ABI 以 `T` 类型读取偏置。
+fp16 `spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, nb, kb, perm_inner>, T, epilogue_type>` ABI 以 `T` 类型读取偏置。
 特化阶段为 QDQ SE 的两份偏置插入 fp16 `pd_op.cast` 操作数，常量准备将它们与打包权重一起提升至 `module_init`。
 前向执行直接使用已准备的操作数，无须偏置暂存区或运行时类型转换。MV 以 f32 累加、fp16 存储，两个选定激活也存储 fp16。
 匹配到的 SE 内部 QDQ 有意不回放。

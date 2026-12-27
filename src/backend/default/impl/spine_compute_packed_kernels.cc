@@ -157,7 +157,7 @@ namespace {
 namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
 
-template <class W, auto Kernel>
+template <class V, class W, auto Kernel>
 void FloatMvEntry(const void * vec,
                   const void * weight,
                   const void * bias,
@@ -165,9 +165,8 @@ void FloatMvEntry(const void * vec,
                   int64_t      k,
                   int64_t      m,
                   void *       epilogue) {
-    using T = typename W::raw_elem_t;
-    Kernel(ext::Panel<const T, 1, 1>::from_raw(vec), W::from_raw(weight), static_cast<const T *>(bias),
-           static_cast<T *>(out), k, m, epilogue);
+    using T = typename V::raw_elem_t;
+    Kernel(V::from_raw(vec), W::from_raw(weight), static_cast<const T *>(bias), static_cast<T *>(out), k, m, epilogue);
 }
 
 template <int MB, int NB, int KB> std::type_index DirectInt8Operands(DLDataType output) {
@@ -187,22 +186,23 @@ template <int MB, int NB, int KB> std::type_index DirectInt8Operands(DLDataType 
 
 template <class W> Mv BindFloatMv(artifacts::SpeKernelArch selected) {
     using T = typename W::raw_elem_t;
+    using V = ext::Panel<const T, 1, 1>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_IME2
     if constexpr (std::is_same_v<T, _spe_fp16_> && sk::is_row_major_tile<W>) {
         if (selected == artifacts::SpeKernelArch::kIme2) {
-            return FloatMvEntry<W, ext::ime2::spe_mv_v2<W, T, EPILOGUE_TYPE_NONE>>;
+            return FloatMvEntry<V, W, ext::ime2::spe_mv_v2<V, W, T, EPILOGUE_TYPE_NONE>>;
         }
     }
 #endif
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if constexpr (sk::is_dense_tile<W> || sk::is_col_major_tile<W>) {
         if (selected == artifacts::SpeKernelArch::kRvv) {
-            return FloatMvEntry<W, ext::rvv::spe_mv_v2<W, T, EPILOGUE_TYPE_NONE>>;
+            return FloatMvEntry<V, W, ext::rvv::spe_mv_v2<V, W, T, EPILOGUE_TYPE_NONE>>;
         }
     }
 #endif
     SPINE_EXPECT(selected == artifacts::SpeKernelArch::kScalar, "Default MV artifact unavailable");
-    return FloatMvEntry<W, ext::scalar::spe_mv_v2<W, T, EPILOGUE_TYPE_NONE>>;
+    return FloatMvEntry<V, W, ext::scalar::spe_mv_v2<V, W, T, EPILOGUE_TYPE_NONE>>;
 }
 
 }  // namespace

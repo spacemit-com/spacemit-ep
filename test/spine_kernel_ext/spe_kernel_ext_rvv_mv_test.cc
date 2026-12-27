@@ -59,12 +59,13 @@ template <typename T> void RunMvCase(int64_t k, int64_t m, bool with_bias) {
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_NONE>(
+        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 1, 1>, T,
+                                                      EPILOGUE_TYPE_NONE>(
             Panel<const T, 1, 1>(vec.data()), Panel<const T, 1, 1>(weight.data()), with_bias ? bias.data() : nullptr,
             expected.data(), k, m, nullptr);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_NONE>(
+        mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 1, 1>, T, EPILOGUE_TYPE_NONE>(
             Panel<const T, 1, 1>(vec.data()), Panel<const T, 1, 1>(weight.data()), with_bias ? bias.data() : nullptr,
             actual.data(), k, m, nullptr);
     });
@@ -75,7 +76,8 @@ template <typename T> void RunMvCase(int64_t k, int64_t m, bool with_bias) {
         // the widening-FMA fallback elsewhere; both must match the scalar
         // reference so the dispatch stays correctness-preserving.
         LaunchAndSync(stream, [&](spert::Context *) {
-            mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_NONE>(
+            mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 1, 1>, T,
+                                                        EPILOGUE_TYPE_NONE>(
                 Panel<const T, 1, 1>(vec.data()), Panel<const T, 1, 1>(weight.data()),
                 with_bias ? bias.data() : nullptr, actual.data(), k, m, nullptr);
         });
@@ -106,20 +108,23 @@ template <typename T> void RunMvClipCase(int64_t k, int64_t m) {
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_MINMAXCLIP>(
+        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 1, 1>, T,
+                                                      EPILOGUE_TYPE_MINMAXCLIP>(
             Panel<const T, 1, 1>(vec.data()), Panel<const T, 1, 1>(weight.data()), bias.data(), expected.data(), k, m,
             &params);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_MINMAXCLIP>(
-            Panel<const T, 1, 1>(vec.data()), Panel<const T, 1, 1>(weight.data()), bias.data(), actual.data(), k, m,
-            &params);
+        mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 1, 1>, T,
+                                                   EPILOGUE_TYPE_MINMAXCLIP>(Panel<const T, 1, 1>(vec.data()),
+                                                                             Panel<const T, 1, 1>(weight.data()),
+                                                                             bias.data(), actual.data(), k, m, &params);
     });
     ExpectNear(expected, actual);
 #if defined(SPACEMIT_SPEKERNEL_TEST_IME2)
     if constexpr (std::is_same_v<T, _spe_fp16_>) {
         LaunchAndSync(stream, [&](spert::Context *) {
-            mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_MINMAXCLIP>(
+            mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 1, 1>, T,
+                                                        EPILOGUE_TYPE_MINMAXCLIP>(
                 Panel<const T, 1, 1>(vec.data()), Panel<const T, 1, 1>(weight.data()), bias.data(), actual.data(), k, m,
                 &params);
         });
@@ -141,14 +146,16 @@ TEST(SpeMvRvvTest, MinMaxClipNullUsesOutputTypeRange) {
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const float, 1, 1>, float, EPILOGUE_TYPE_MINMAXCLIP>(
+        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const float, 1, 1>, Panel<const float, 1, 1>, float,
+                                                      EPILOGUE_TYPE_MINMAXCLIP>(
             Panel<const float, 1, 1>(vec.data()), Panel<const float, 1, 1>(weight.data()), bias.data(), expected.data(),
             1, 1, nullptr);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 1, 1>, float, EPILOGUE_TYPE_MINMAXCLIP>(
-            Panel<const float, 1, 1>(vec.data()), Panel<const float, 1, 1>(weight.data()), bias.data(), actual.data(),
-            1, 1, nullptr);
+        mlir::speir::spekernel_ext::rvv::spe_mv_v2<Panel<const float, 1, 1>, Panel<const float, 1, 1>, float,
+                                                   EPILOGUE_TYPE_MINMAXCLIP>(Panel<const float, 1, 1>(vec.data()),
+                                                                             Panel<const float, 1, 1>(weight.data()),
+                                                                             bias.data(), actual.data(), 1, 1, nullptr);
     });
 
     EXPECT_FLOAT_EQ(expected[0], 90000.0f);
@@ -227,12 +234,13 @@ template <typename T> void RunMvPackedCase(int64_t k, int64_t m, bool with_bias)
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_NONE>(
+        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 1, 1>, T,
+                                                      EPILOGUE_TYPE_NONE>(
             Panel<const T, 1, 1>(vec.data()), Panel<const T, 1, 1>(weight.data()), with_bias ? bias.data() : nullptr,
             expected.data(), k, m, nullptr);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 32, 8>, T, EPILOGUE_TYPE_NONE>(
+        mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 32, 8>, T, EPILOGUE_TYPE_NONE>(
             Panel<const T, 1, 1>(vec.data()), Panel<const T, 32, 8>(packed.data()), with_bias ? bias.data() : nullptr,
             actual.data(), k, m, nullptr);
     });
@@ -277,12 +285,14 @@ template <typename T> void RunMvPackedClipCase(int64_t k, int64_t m) {
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const T, 1, 1>, T, EPILOGUE_TYPE_MINMAXCLIP>(
+        mlir::speir::spekernel_ext::scalar::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 1, 1>, T,
+                                                      EPILOGUE_TYPE_MINMAXCLIP>(
             Panel<const T, 1, 1>(vec.data()), Panel<const T, 1, 1>(weight.data()), bias.data(), expected.data(), k, m,
             &params);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 32, 8>, T, EPILOGUE_TYPE_MINMAXCLIP>(
+        mlir::speir::spekernel_ext::ime2::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, 32, 8>, T,
+                                                    EPILOGUE_TYPE_MINMAXCLIP>(
             Panel<const T, 1, 1>(vec.data()), Panel<const T, 32, 8>(packed.data()), bias.data(), actual.data(), k, m,
             &params);
     });

@@ -119,8 +119,10 @@ std::vector<EntryCase> AllRegisteredCases() {
     };
 
     const std::string kMvDef =
+        "mlir::speir::ConstPackedPtr<float, mlir::speir::Tile2D<1, 1>>, "
         "mlir::speir::ConstPackedPtr<float, mlir::speir::Tile2D<1, 1>>, float, EPILOGUE_TYPE_NONE";
     const std::string kMvExp =
+        "mlir::speir::ConstPackedPtr<int8_t, mlir::speir::Tile2D<1, 1>>, "
         "mlir::speir::ConstPackedPtr<uint8_t, mlir::speir::Tile2D_T<17, 19>>, int64_t, "
         "EPILOGUE_TYPE_MINMAXCLIP_REQUANT";
     const std::string kWinDef = "float, 1, 1, 1, 1, 1, 1, 1, EPILOGUE_TYPE_NONE";

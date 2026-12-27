@@ -586,18 +586,19 @@ inline vint32m2_t DotInt8Panel(const int8_t * x, const int8_t * w, int64_t k) {
 }  // namespace
 
 template <>
-void spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_NONE>(Panel<const _spe_fp16_, 1, 1> vec,
-                                                                              Panel<const _spe_fp16_, 1, 1> weight,
-                                                                              const _spe_fp16_ *            bias,
-                                                                              _spe_fp16_ *                  out,
-                                                                              int64_t                       k,
-                                                                              int64_t                       m,
-                                                                              void *                        epilogue) {
+void spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_NONE>(
+    Panel<const _spe_fp16_, 1, 1> vec,
+    Panel<const _spe_fp16_, 1, 1> weight,
+    const _spe_fp16_ *            bias,
+    _spe_fp16_ *                  out,
+    int64_t                       k,
+    int64_t                       m,
+    void *                        epilogue) {
     SpeMvF16<EPILOGUE_TYPE_NONE>(vec.data(), weight.data(), bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>(
+void spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>(
     Panel<const _spe_fp16_, 1, 1> vec,
     Panel<const _spe_fp16_, 1, 1> weight,
     const _spe_fp16_ *            bias,
@@ -609,18 +610,19 @@ void spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, _spe_fp16_, EPILOGUE_TYPE_MINMAXCL
 }
 
 template <>
-void spe_mv_v2<Panel<const _spe_fp16_, 32, 8>, _spe_fp16_, EPILOGUE_TYPE_NONE>(Panel<const _spe_fp16_, 1, 1>  vec,
-                                                                               Panel<const _spe_fp16_, 32, 8> weight,
-                                                                               const _spe_fp16_ *             bias,
-                                                                               _spe_fp16_ *                   out,
-                                                                               int64_t                        k,
-                                                                               int64_t                        m,
-                                                                               void * epilogue) {
+void spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, Panel<const _spe_fp16_, 32, 8>, _spe_fp16_, EPILOGUE_TYPE_NONE>(
+    Panel<const _spe_fp16_, 1, 1>  vec,
+    Panel<const _spe_fp16_, 32, 8> weight,
+    const _spe_fp16_ *             bias,
+    _spe_fp16_ *                   out,
+    int64_t                        k,
+    int64_t                        m,
+    void *                         epilogue) {
     SpeMvF16Packed<EPILOGUE_TYPE_NONE>(vec.data(), weight.data(), bias, out, k, m, epilogue);
 }
 
 template <>
-void spe_mv_v2<Panel<const _spe_fp16_, 32, 8>, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>(
+void spe_mv_v2<Panel<const _spe_fp16_, 1, 1>, Panel<const _spe_fp16_, 32, 8>, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>(
     Panel<const _spe_fp16_, 1, 1>  vec,
     Panel<const _spe_fp16_, 32, 8> weight,
     const _spe_fp16_ *             bias,
@@ -631,16 +633,11 @@ void spe_mv_v2<Panel<const _spe_fp16_, 32, 8>, _spe_fp16_, EPILOGUE_TYPE_MINMAXC
     SpeMvF16Packed<EPILOGUE_TYPE_MINMAXCLIP>(vec.data(), weight.data(), bias, out, k, m, epilogue);
 }
 
-template <class W, class Out, size_t epilogue_type>
-void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
-               W                                                    weight_view,
-               const MvBias<W> *                                    bias,
-               Out *                                                out,
-               int64_t                                              k,
-               int64_t                                              m,
-               void *                                               epilogue) {
-    using Lhs           = typename W::raw_elem_t;
-    using Rhs           = Lhs;
+template <class V, class W, class Out, size_t epilogue_type>
+typename MvSignature<V, W>::type
+spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue) {
+    using Lhs           = typename V::raw_elem_t;
+    using Rhs           = typename W::raw_elem_t;
     constexpr size_t nb = W::logical_tile_r, kb = W::logical_tile_c;
     constexpr bool   perm_inner = !spekernel::is_row_major_tile<W>;
     const auto *     vec        = vec_view.data();

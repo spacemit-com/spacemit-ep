@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 #include "spe_kernel_data_types.h"
 #include "spe_kernel_func_types.h"
@@ -22,6 +23,12 @@ namespace mlir::speir::spekernel_ext {
 // A writable pack destination and its read-only consumer share the same inner order.
 template <class T, size_t Rows, size_t Cols, bool Transposed = false>
 using Panel = PackedPtr<T, std::conditional_t<Transposed, Tile2D_T<Rows, Cols>, Tile2D<Rows, Cols>>>;
+
+// MV currently consumes a dense read-only vector with the same scalar type as W.
+// Name the constraint so that GCC and Clang emit the same specialization symbols.
+template <class V, class W>
+struct MvSignature : std::enable_if<std::is_same_v<V, ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>>> &&
+                                    std::is_const_v<typename W::elem_t>> {};
 
 template <class W> struct MvBiasTrait {
     using type = std::conditional_t<std::is_same_v<typename W::raw_elem_t, int8_t>, float, typename W::raw_elem_t>;
@@ -748,14 +755,9 @@ void spe_im2col_2d_nc_common(void *                 data_im,
 // REQUANT writes INT8. DEQUANT writes FP16 or FP32 after real-domain clipping.
 // Tile2D is row-major for nb=kb=1, otherwise [nc,kc,nb,kb].
 // Tile2D_T is packed [nc,kc,kb,nb]: FP32 16x8 / FP16 32x8.
-template <class W, class Out, size_t epilogue_type>
-void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
-               W                                                    weight_view,
-               const MvBias<W> *                                    bias,
-               Out *                                                out,
-               int64_t                                              k,
-               int64_t                                              m,
-               void *                                               epilogue);
+template <class V, class W, class Out, size_t epilogue_type>
+typename MvSignature<V, W>::type
+spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue);
 
 template <typename T, size_t rank>
 void spe_tile_cpy_nc(void *                    in,
@@ -1710,14 +1712,9 @@ void spe_im2col_2d_nc_common(void *                 data_im,
 
 // RVV supports row-major nb=kb=1 with perm_inner=false and packed inner-N
 // with perm_inner=true: FP32 16x8 / FP16 32x8. INT8 uses row-major weights only.
-template <class W, class Out, size_t epilogue_type>
-void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
-               W                                                    weight_view,
-               const MvBias<W> *                                    bias,
-               Out *                                                out,
-               int64_t                                              k,
-               int64_t                                              m,
-               void *                                               epilogue);
+template <class V, class W, class Out, size_t epilogue_type>
+typename MvSignature<V, W>::type
+spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue);
 
 template <typename T, size_t rank>
 void spe_tile_cpy_nc(void *                    in,
@@ -1946,14 +1943,9 @@ namespace mlir::speir::spekernel_ext {
 
 namespace ime1 {
 // INT8 weights use [nc, kc, 16, 8]. Vector, bias and output are unpadded.
-template <class W, class Out, size_t epilogue_type>
-void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
-               W                                                    weight_view,
-               const MvBias<W> *                                    bias,
-               Out *                                                out,
-               int64_t                                              k,
-               int64_t                                              m,
-               void *                                               epilogue);
+template <class V, class W, class Out, size_t epilogue_type>
+typename MvSignature<V, W>::type
+spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue);
 }  // namespace ime1
 
 namespace ime2 {
@@ -1977,14 +1969,9 @@ void spe_direct_conv2d_pack(const typename Dst::raw_elem_t * data_im,
 //                nc = ceil(m/nb) and kc = ceil(k/kb); the packer zero-pads
 //                the k tail of every row block and the m tail rows of the
 //                last row block. Only the leading m outputs are written.
-template <class W, class Out, size_t epilogue_type>
-void spe_mv_v2(ConstPackedPtr<typename W::raw_elem_t, Tile2D<1, 1>> vec_view,
-               W                                                    weight_view,
-               const MvBias<W> *                                    bias,
-               Out *                                                out,
-               int64_t                                              k,
-               int64_t                                              m,
-               void *                                               epilogue);
+template <class V, class W, class Out, size_t epilogue_type>
+typename MvSignature<V, W>::type
+spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue);
 
 }  // namespace ime2
 }  // namespace mlir::speir::spekernel_ext

@@ -13,6 +13,21 @@ namespace {
 namespace ext = mlir::speir::spekernel_ext;
 using Params  = mlir::speir::spekernel::spe_epilogue_params_t<float>;
 
+// These checks exercise the public declarations without relying on link failures.
+template <class V, class W, class = void> struct CanBindMv : std::false_type {};
+
+template <class V, class W>
+struct CanBindMv<V, W, std::void_t<decltype(&ext::scalar::spe_mv_v2<V, W, float, EPILOGUE_TYPE_NONE>)>>
+    : std::true_type {};
+
+using DenseVector  = Panel<const float, 1, 1>;
+using PackedWeight = Panel<const float, 16, 8, true>;
+static_assert(CanBindMv<DenseVector, PackedWeight>::value);
+static_assert(!CanBindMv<Panel<const float, 1, 8>, PackedWeight>::value);
+static_assert(!CanBindMv<Panel<const _spe_fp16_, 1, 1>, PackedWeight>::value);
+static_assert(!CanBindMv<Panel<float, 1, 1>, PackedWeight>::value);
+static_assert(!CanBindMv<DenseVector, Panel<float, 16, 8, true>>::value);
+
 template <typename T, size_t epilogue> void CheckPackedMV(bool rvv) {
     constexpr int64_t nb = std::is_same_v<T, float> ? 16 : 32, kb = 8;
     for (int64_t k : { 1, 8, 35, 259 }) {
@@ -37,10 +52,10 @@ template <typename T, size_t epilogue> void CheckPackedMV(bool rvv) {
                 Params params{};
                 params.parameters.MinMaxClip.f_min_value = -.25f;
                 params.parameters.MinMaxClip.f_max_value = .5f;
-                auto kernel = ext::scalar::spe_mv_v2<Panel<const T, nb, kb, true>, T, epilogue>;
+                auto kernel = ext::scalar::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, nb, kb, true>, T, epilogue>;
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
                 if (rvv) {
-                    kernel = ext::rvv::spe_mv_v2<Panel<const T, nb, kb, true>, T, epilogue>;
+                    kernel = ext::rvv::spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, nb, kb, true>, T, epilogue>;
                 }
 #else
                 (void) rvv;

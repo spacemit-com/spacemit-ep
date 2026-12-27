@@ -636,8 +636,11 @@ std::string ReduceNoneTemplate(const ir::Call * op) {
 }
 
 std::string MvTemplate(const ir::Call * op) {
-    const auto ctx=ReadTemplateContext(op);
-    return PanelType(ctx.rhs_dtype,IntAttr(op,"spe.nb",1),IntAttr(op,"spe.kb",1),IntAttr(op,"spe.perm_inner",0),true)+", "+ctx.out_dtype+", "+EpilogueToken(op);
+    const auto ctx = ReadTemplateContext(op);
+    return PanelType(ctx.lhs_dtype, 1, 1, false, true) + ", " +
+           PanelType(ctx.rhs_dtype, IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.kb", 1),
+                     IntAttr(op, "spe.perm_inner", 0), true) +
+           ", " + ctx.out_dtype + ", " + EpilogueToken(op);
 }
 
 std::string MatrixOperands(const ir::Call* op,bool transposed) {

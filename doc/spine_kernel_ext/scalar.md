@@ -157,7 +157,7 @@ LayerNorm 保留 FMA 平方累加、double 方差运算及 C=1 的 FP32 特例�
 
 ## INT8 MV
 
-`spe_mv_v2<Panel<const Rhs, NB, KB, perm_inner>, Out, Epilogue>` 由权重视图确定向量元素类型，Out 指定输出类型。
+`spe_mv_v2<Panel<const Lhs, 1, 1>, Panel<const Rhs, NB, KB, perm_inner>, Out, Epilogue>` 分别用前两个模板实参指定向量和权重视图。两者元素类型必须相同，向量只支持只读 1×1 布局。Out 指定输出类型。
 本组实例使用 INT8 向量和 INT8 权重，`perm_inner=false`。向量和输出长度分别为 K、M。
 行主序权重为 `[M,K]`（1×1）。分块权重为 `[ceil(M/NB),ceil(K/KB),NB,KB]`，
 支持 16×8、32×16 和历史 32×8 布局。后端不可用时使用相同布局的 Scalar 实现。

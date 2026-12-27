@@ -225,14 +225,9 @@ constexpr KernelDecl kKernelDecls[] = {
       "                          int64_t cin, int64_t oh, int64_t ow, int64_t oh_stride,\n"
       "                          int64_t ow_stride);" },
     { "spe_mv_v2",
-      "template <class W, class Out, size_t epilogue_type>\n"
-      "void spe_mv_v2(mlir::speir::ConstPackedPtr<typename W::raw_elem_t, mlir::speir::Tile2D<1, 1>> vec_view,\n"
-      " W weight_view,\n"
-      " const typename MvBiasTrait<W>::type * bias,\n"
-      " Out * out,\n"
-      " int64_t k,\n"
-      " int64_t m,\n"
-      " void * epilogue);" },
+      "template <class V, class W, class Out, size_t epilogue_type>\n"
+      "typename MvSignature<V, W>::type spe_mv_v2(V vec_view, W weight_view,\n"
+      "    const typename MvBiasTrait<W>::type * bias, Out * out, int64_t k, int64_t m, void * epilogue);" },
     { "spe_resize2d_linear_nc",
       "template <typename T, size_t nb,\n"
       "          mlir::speir::spekernel::spe_resize_op_coordinate_mode coordinate_mode>\n"
@@ -364,6 +359,9 @@ std::string SpeKernelEmitCDecls(const std::vector<SpeKernelEmitCUse> & uses) {
     // Resize nearest-mode and logical/bitwise op tokens named by ext kernel templates.
     out +=
         "namespace mlir::speir::spekernel_ext {\n"
+        "template <class V, class W> struct MvSignature : std::enable_if<\n"
+        "    std::is_same_v<V, mlir::speir::ConstPackedPtr<typename W::raw_elem_t, mlir::speir::Tile2D<1, 1>>> &&\n"
+        "    std::is_const_v<typename W::elem_t>> {};\n"
         "template<class W> struct MvBiasTrait { using type=std::conditional_t<std::is_same_v<typename W::raw_elem_t,int8_t>,float,typename W::raw_elem_t>; };\n"
         "enum class spe_resize2d_nearest_mode : size_t {\n"
         "    NEAREST_MODE_FLOOR              = 0,\n"
