@@ -1594,6 +1594,14 @@ class OpSpecializationPass : public ::pir::Pass {
         conv->Erase();
     }
 
+    // Apply only to supported Direct2D geometries. Both channel counts are
+    // per group, before blocking, for REQUANT and DEQUANT alike.
+    bool PreferDirectConv2d(int64_t kernel, int64_t ic, int64_t oc) const {
+        if (kernel == 5) return ic >= 4 && (oc < 128 || ic >= 32);
+        if (kernel == 7) return caps_.VlenBits() == 256 ? ic > 32 : ic >= 4;
+        return true;
+    }
+
     void RewriteConv2d(::pir::Builder & builder, ::pir::Operation * conv, std::vector<::pir::Value> * outputs) {
         // ONNX Conv carries [x, w, b] with an optional bias operand.
         if (conv->num_operands() < 2) return;
@@ -1720,7 +1728,8 @@ class OpSpecializationPass : public ::pir::Pass {
         // can stay in DDR; the full schedule validates remaining storage.
         const int64_t group_input_channels = filter_shape[1];
         const bool direct_fits =
-            direct && paddings[1] <= direct->tile.mb &&
+            direct && PreferDirectConv2d(kernel_size[0], group_input_channels, filter_shape[0] / group) &&
+            paddings[1] <= direct->tile.mb &&
             input_shape.size() > channel_axis && shape.size() > channel_axis &&
             hlir::spe::DirectConvMinimumFeatureResidencyBytes(
                 direct->tile.mb, direct->tile.kb, kernel_size[0], kernel_size[1], strides[1],

@@ -83,7 +83,7 @@ pir::Value OutputByName(const cinn::tile_compiler::SpineGraphImportResult & g, c
 }  // namespace
 
 TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
-    // 1. Direct conv capability policy: K5S1 stays on mmt4d on IME2; K3S1/K7S2 and 1D K5S1 on IME1 stay eligible.
+    // 1. Kernel availability is independent of the graph channel policy.
     {
         cinn::hlir::framework::TargetCapabilities caps;
         caps.arch_info.fields.core_ext_info.fields.ime = 2;
@@ -92,13 +92,13 @@ TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
         const auto i8                                  = pir::Int8Type::get(pir::IrContext::Instance());
         const auto f32                                 = pir::Float32Type::get(pir::IrContext::Instance());
         const auto f16                                 = pir::Float16Type::get(pir::IrContext::Instance());
-        EXPECT_FALSE(
-            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 5, 5 }, { 1, 1 }, { 1, 1 }, 1, 48));
-        EXPECT_FALSE(
-            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, f32, { 5, 5 }, { 1, 1 }, { 1, 1 }, 1, 48));
-        EXPECT_FALSE(
-            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, f16, { 5, 5 }, { 1, 1 }, { 1, 1 }, 1, 48));
         for (pir::Type out_ty : { pir::Type(i8), pir::Type(f32), pir::Type(f16) }) {
+            EXPECT_TRUE(
+                cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 5, 5 }, { 1, 1 }, { 1, 1 }, 2, 4));
+            EXPECT_FALSE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 5, 5 }, { 2, 2 },
+                                                                          { 1, 1 }, 1, 48));
+            EXPECT_FALSE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 5, 5 }, { 1, 1 },
+                                                                          { 2, 2 }, 1, 48));
             EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 3, 3 }, { 1, 1 }, { 1, 1 },
                                                                          1, 48));
             EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 3, 3 }, { 2, 2 }, { 1, 1 },
@@ -132,9 +132,11 @@ TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
         caps.arch_info.fields.core_ext_info.fields.ime = 1;
         caps.arch_info.fields.vector_info              = 32;
         caps.kernel_capabilities                       = cinn::backends::kSpeKernelIme1;
-        EXPECT_FALSE(
-            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 7, 7 }, { 2, 2 }, { 1, 1 }, 1, 3));
         for (pir::Type out_ty : { pir::Type(i8), pir::Type(f32), pir::Type(f16) }) {
+            EXPECT_TRUE(
+                cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 5, 5 }, { 1, 1 }, { 1, 1 }, 1, 4));
+            EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 7, 7 }, { 2, 2 }, { 1, 1 },
+                                                                         1, 33));
             EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 5 }, { 1 }, { 1 }, 1, 48));
             EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, out_ty, { 3, 3 }, { 1, 1 }, { 1, 1 },
                                                                          1, 48));
@@ -144,28 +146,57 @@ TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
         EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 5 }, { 1 }, { 1 }, 64, 1));
     }
 
-    // 2. INT8 2D K5S1 uses im2col_mmt4d + prepacked weight; dynamic grouped INT8 Conv1D uses target-adaptive direct/mmt4d.
-    {
-        SpineGraphTestBuilder b("k5s1_mmt4d");
+    // 2. Use grouped weights to distinguish per-group channels from tensor dimensions.
+    struct DirectCase {
+        int64_t kernel, stride, ic, oc, groups;
+        bool    ime1, ime2;
+    };
+
+    const DirectCase cases[] = {
+        { 5, 1, 3,  32,  2, false, false },
+        { 5, 1, 4,  127, 2, true,  true  },
+        { 5, 1, 4,  128, 1, false, false },
+        { 5, 1, 31, 128, 2, false, false },
+        { 5, 1, 32, 128, 1, true,  true  },
+        { 7, 2, 3,  33,  2, false, false },
+        { 7, 2, 4,  33,  1, false, true  },
+        { 7, 2, 32, 33,  2, false, true  },
+        { 7, 2, 33, 33,  2, true,  true  },
+        { 7, 2, 96, 128, 1, true,  true  },
+    };
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(::testing::Message() << "K" << tc.kernel << " ICg=" << tc.ic << " OCg=" << tc.oc);
+        SpineGraphTestBuilder b("direct_channel_policy");
         InitializerData       data;
-        b.AddInput("x", { 1, 7, 7, 48 }, core::dtype::kInt8);
-        b.AddInitializer("w", { 64, 48, 5, 5 }, core::dtype::kInt8);
-        data["w"] = Bytes(std::vector<int8_t>(64 * 48 * 25, 1));
+        const int64_t         ow = (7 + tc.stride - 1) / tc.stride;
+        const SpineDims       x{ 1, 7, 7, tc.ic * tc.groups }, w{ tc.oc * tc.groups, tc.ic, tc.kernel, tc.kernel },
+            y{ 1, ow, ow, tc.oc * tc.groups };
+        b.AddInput("x", x, core::dtype::kInt8);
+        b.AddInitializer("w", w, core::dtype::kInt8);
+        data["w"] = Bytes(std::vector<int8_t>(w[0] * w[1] * w[2] * w[3], 1));
         for (const auto * p : { "x", "w", "y" }) {
             AddEncoding(b, data, p, .25f, 0);
         }
-        b.AddTensor("xf", { 1, 7, 7, 48 }, core::dtype::kFloat32);
-        b.AddTensor("wf", { 64, 48, 5, 5 }, core::dtype::kFloat32);
-        b.AddTensor("yf", { 1, 7, 7, 64 }, core::dtype::kFloat32);
-        b.AddOutput("y", { 1, 7, 7, 64 }, core::dtype::kInt8);
+        b.AddTensor("xf", x, core::dtype::kFloat32);
+        b.AddTensor("wf", w, core::dtype::kFloat32);
+        b.AddTensor("yf", y, core::dtype::kFloat32);
+        b.AddOutput("y", y, core::dtype::kInt8);
         b.AddNode("xdq", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xf" });
         b.AddNode("wdq", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wf" });
-        b.AddNode("conv", "Conv", { "xf", "wf" }, { "yf" }).AddAttribute("pads", SpineDims{ 2, 2, 2, 2 });
+        auto & conv     = b.AddNode("conv", "Conv", { "xf", "wf" }, { "yf" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("group", static_cast<int>(tc.groups));
+        conv.AddAttribute("strides", SpineDims(2, tc.stride));
+        conv.AddAttribute("pads", SpineDims(4, tc.kernel / 2));
         b.AddNode("q", "QuantizeLinear", { "yf", "y_scale", "y_zero" }, { "y" });
         OptimizedGraph opt(b.Build(), data);
-        EXPECT_EQ(opt.Forward("pd_op.conv2d_im2col_mmt4d").size(), 1u);
-        EXPECT_TRUE(opt.Forward("pd_op.conv2d_direct").empty());
-        EXPECT_EQ(opt.Prepared("pd_op.conv2d_mmt4d_pack_weight").size(), 1u);
+        const auto     caps   = DefaultTestCapabilities();
+        const bool     direct = (caps.HasIme2() && caps.VlenBits() == 1024 && tc.ime2) ||
+                            (caps.HasIme1() && caps.VlenBits() == 256 && tc.ime1);
+        EXPECT_EQ(opt.Forward("pd_op.conv2d_im2col_mmt4d").size(), direct ? 0u : 1u);
+        EXPECT_EQ(opt.Forward("pd_op.conv2d_direct").size(), direct ? 1u : 0u);
+        EXPECT_EQ(opt.Prepared("pd_op.conv2d_mmt4d_pack_weight").size(), direct ? 0u : 1u);
+        EXPECT_EQ(opt.Prepared("pd_op.conv2d_direct_pack_weight").size(), direct ? 1u : 0u);
     }
     for (int64_t kw : { 3, 13 }) {
         constexpr auto        dyn = core::kSpineDynamicDim;

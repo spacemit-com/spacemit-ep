@@ -54,15 +54,14 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
                          dequant_output) :
                         inputs[0].dtype == core::dtype::kFloat16 && flags == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
         const bool geometry_supported =
-            narrow ? quantized && k3 && (s1 || s2) :
-                     wide && ((k3 && (s1 || s2)) ||
-                              (quantized && c.kernel == core::SpineDims{ 5, 5 } && s1 && c.groups == 1 && k > 1) ||
-                              (quantized && c.kernel == core::SpineDims{ 7, 7 } && s2));
+            ((narrow && quantized) || wide) &&
+            ((k3 && (s1 || s2)) || (quantized && c.kernel == core::SpineDims{ 5, 5 } && s1) ||
+             (quantized && c.kernel == core::SpineDims{ 7, 7 } && s2));
         const std::array<int, 3> expected_block = narrow    ? std::array<int, 3>{ 8, 16, 8 } :
                                                   quantized ? std::array<int, 3>{ 16, 32, 16 } :
                                                               std::array<int, 3>{ 16, 32, 8 };
         SPINE_EXPECT(output_supported && geometry_supported && block == expected_block,
-                     "Stage2 Conv2D Direct tuple is outside the legacy kernel contract");
+                     "Unsupported Stage2 Conv2D Direct kernel configuration");
         selected.compact_rows = (narrow && quantized && k3 && s2) || (wide && !quantized && k3 && (s1 || s2));
         if (quantized) {
             SPINE_EXPECT(item.HasInput(6) && item.HasInput(7), "Conv2D Direct requires prepared scale and correction");
