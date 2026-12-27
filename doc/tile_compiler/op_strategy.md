@@ -374,12 +374,17 @@ for each nonnegative output ordinal selected by the frozen loop schedule:
 
 ## pd_op.conv2d_direct
 
-`QueryDirectConvCapability` 在准备权重前按旧版完整的目标、几何和 dtype 契约进行选择。
-K1 INT8 对 3x3 S1/S2 使用 m8n16k8，输出为 REQUANT INT8 或 DEQUANT FP32/FP16。
-K3 对 FP16 3x3 S1/S2 使用 m16n32k8，对 INT8 3x3 S1/S2 或 7x7 S2 使用 m16n32k16，输出为 REQUANT INT8 或 DEQUANT FP32/FP16。
-所有 Direct2D 情形的膨胀率均为 1。
-对于任意通道数的二维 5x5 S1，Default 和 TileCompiler 均暂时排除 Direct，改用普通 MMT4D 及其权重准备。
-Direct 导出的内核仍可用，一维 K1 KW5 S1 不受影响。该优化还检查现有逐组特征驻留下限。
+在权重准备前，`QueryDirectConvCapability` 核对目标、几何、数据类型和打包能力，`PreferDirectConv2d` 选择普通卷积算法。Expand、DW 和 GDW 仍优先。Direct2D 要求膨胀率为 1，K3 的 FP16 输入仍只支持 3x3 S1/S2、m16n32k8。
+
+INT8 输入使用下表。IC、OC 是每组的逻辑通道数，即 OIHW 权重的 I 和 O / group。REQUANT INT8 和 DEQUANT FP16/FP32 共用条件。
+
+| 几何 | K1 / IME1（m8n16k8） | K3 / IME2（m16n32k16） |
+|---|---|---|
+| 3x3 S1/S2 | 沿用原策略 | 沿用原策略 |
+| 5x5 S1 | IC ≥ 4 且（OC < 128 或 IC ≥ 32） | IC ≥ 4 且（OC < 128 或 IC ≥ 32） |
+| 7x7 S2 | IC > 32 | IC ≥ 4，无额外上限 |
+
+不按输出面积或线程数筛选。常规的左填充约束和单核 TCM 逐组特征驻留下限仍然生效。通道条件不满足时，计算与权重准备都使用普通 Im2col MMT4D 路径。
 显式选择普通后处理，输出偏移和行距按输出存储宽度计算，与 INT8 输入无关。量化产物查找会校验分块、几何、输出和后处理的完整组合。
 只有权重和特征打包均可用时才选择 Direct。Direct 候选不可用时，普通 MMT4D 路径仍可参与选择。
 

@@ -128,7 +128,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_colsum_colscale_hp<int8_t,_spe_fp16_>` | `spekernel_ext` | `stable`，声明、实现和注册一致，运行时验证另计 | scalar/RVV 分组准备 HP 偏置和缩放系数 | [nn](nn.md#spe_colsum_colscale_hp) |
 | `spe_colsum<int8_t,int32_t>` | `spekernel_ext` | `stable` scalar/RVV | 五维打包权重修正，NC 步长独立 | [nn](nn.md#packed-weight-column-correction) |
 | 量化 MV | `spekernel_ext` | `stable` scalar | f32 再量化后处理 | [nn](nn.md#qdq-extension-kernels) |
-| 量化 MMT4D / 直接卷积 | `spekernel` | 已声明且已注册的组合为 `stable` | IME1 m8n16k8（FP32/HP）及 IME2 m16n32k16（FP32）或 m32n32k16（HP）支持 INT8 原地 Add，可回退到 scalar。直接卷积支持 3x3 s1/s2 | [nn](nn.md#qdq-extension-kernels) |
+| 量化 MMT4D / 直接卷积 | `spekernel` | 已声明且已注册的组合为 `stable` | IME1 m8n16k8（FP32/HP）及 IME2 m16n32k16（FP32）或 m32n32k16（HP）支持 INT8 原地 Add，可回退到 scalar。INT8 Direct2D 支持 3x3 S1/S2、5x5 S1 和 7x7 S2，图选择还受每组通道数限制 | [nn](nn.md#qdq-extension-kernels) |
 | `spe_conv2d_expand_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>` | `spekernel_ext` | `experimental`，scalar i8 NB16/KB8 和 NB32/KB16 | 沿输入通道和卷积核宽度对 OIHW 补零，再按 `[nc,kc,nb,kb]` 打包 | [nn](nn.md#spe_conv2d_expand_mmt4d_pack_weight) |
 | `spe_direct_conv2d_pack_weight<Panel<T, nb, kb>>` | `spekernel_ext` | 显式 scalar 实例，目标机验证另计 | FP16 NB32/KB8，INT8 在 K1 上使用 NB16/KB8、在 K3 上使用 NB32/KB16。按组打包并保留各采样点 | [nn](nn.md#spe_direct_conv2d_pack_weight) |
 | `spe_conv2d_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>` | `spekernel_ext` | 显式 scalar 实例，目标机执行验证另计 | 将分组 OIHW 转换为 im2col 右操作数顺序，使用 K1 NB16/KB8 和 K3 NB32 参数组合 | [nn](nn.md#spe_conv2d_mmt4d_pack_weight) |

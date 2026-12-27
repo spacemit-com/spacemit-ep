@@ -395,9 +395,7 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
         if ((!narrow && !wide) || strides[0] != 1) return std::nullopt;
     } else {
         if (!(k1 && (requant || dequant)) && !(k3 && (requant || dequant || half))) return std::nullopt;
-        // Keep the existing 2-D graph policy independent of the wider kernel inventory.
-        if (k1 && kernel_size[0] != 3) return std::nullopt;
-        if (kernel_size[0] != kernel_size[1] || strides[0] != strides[1] || kernel_size[0] == 5 ||
+        if (kernel_size[0] != kernel_size[1] || strides[0] != strides[1] ||
             dilations[0] != 1 || dilations[1] != 1) return std::nullopt;
     }
     InnerTile tile;

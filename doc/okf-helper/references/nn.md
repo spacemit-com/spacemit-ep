@@ -1762,8 +1762,8 @@ scalar 和 RVV VLENB32 的 `spe_direct_conv2d_pack<Panel<int8_t, 8, 8>>` 提供 
 其签名和以元素计的几何步长与 16x16 INT8、16x8 FP16 实例一致。未注册的 dtype 和分块组合会被拒绝。
 量化 Direct2D 的 artifact 选择同时检查输入输出 dtype、MB/NB/KB、KH/KW、SH/SW 以及后处理。
 K1 m8n16k8 和 K3 m16n32k16 的固定几何均支持 REQUANT INT8 与 DEQUANT FP32/FP16。
-5x5 K3 实现没有 scalar 回退路径。其 IC1 实现要求完整的 M16 tile，且输出通道步长等于本次调用的 N。
-调用方若无法证明这些条件成立，须在固定派发前选择其他算法。
+K3 的 5x5 S1 在每个 KC 内复用五行固定 1x5 点积，支持 M/N/K 尾块。每行至少准备 ceil((M+4)/16) 个物理宽度块，尾块有效输出不超过 12 列时复用当前块做预读。
+EP 按[每组通道策略](../../tile_compiler/op_strategy.md#pd_opconv2d_direct)选择 5x5 S1 和 7x7 S2，INT8、FP16 和 FP32 输出使用相同阈值。
 
 默认物理分块约定如下。对 Direct2D D1，令 MR=MB/SW、MC_window=ceil((MR*SW+KW-1)/MB)。
 每个打包输入行需要 `ceil(W/MR)-1+MC_window` 个分块，须填满全部容量。

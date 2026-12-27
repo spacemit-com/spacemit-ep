@@ -24,7 +24,7 @@ constexpr int    kInputZeroPoint = 3, kOutputZeroPoint = -9;
 bool SupportsDirectConv2dInt8() {
     const auto backend = spert::backend_info(spert::default_backend());
     const auto arch    = SpineCoreArchID(backend.core_arch_id);
-    return (arch == SpineCoreArchID::CoreArchA60 && backend.vlen == 32) ||
+    return ((arch == SpineCoreArchID::CoreArchA60 || arch == SpineCoreArchID::CoreArchX100) && backend.vlen == 32) ||
            (arch == SpineCoreArchID::CoreArchA100 && backend.vlen == 128);
 }
 
@@ -337,15 +337,25 @@ TEST(OperatorDynamicConv, Direct2dHandlesFp32AndFp16DequantAcrossGeometries) {
         int64_t    ih, iw, ic, oc, k, s, p;
         DLDataType out_dtype;
         bool       relu;
+        bool       direct_ime1{ true };
+        bool       direct_ime2{ true };
     };
 
     const std::vector<Case> cases = {
-        { 7,  9,  19, 35, 3, 1, 1, kFloat32, false },
-        { 7,  9,  19, 35, 3, 1, 1, kFloat16, true  },
-        { 11, 15, 17, 33, 3, 2, 1, kFloat32, true  },
+        { 7, 9, 19, 35, 3, 1, 1, kFloat32, false },
+        { 7, 9, 19, 35, 3, 1, 1, kFloat16, true },
+        { 11, 15, 17, 33, 3, 2, 1, kFloat32, true },
         { 11, 15, 17, 33, 3, 2, 1, kFloat16, false },
-        { 15, 19, 3,  35, 7, 2, 3, kFloat32, false },
-        { 15, 19, 3,  35, 7, 2, 3, kFloat16, true  },
+        { 9, 12, 17, 33, 5, 1, 2, kFloat32, false },
+        { 9, 13, 33, 35, 5, 1, 2, kFloat16, true },
+        { 5, 7, 3, 33, 5, 1, 2, kFloat32, false, false, false },
+        { 5, 7, 31, 128, 5, 1, 2, kFloat16, true, false, false },
+        { 15, 19, 3, 35, 7, 2, 3, kFloat32, false, false, false },
+        { 15, 19, 3, 35, 7, 2, 3, kFloat16, true, false, false },
+        { 9, 11, 4, 33, 7, 2, 3, kFloat32, false, false, true },
+        { 9, 11, 32, 33, 7, 2, 3, kFloat16, true, false, true },
+        { 9, 11, 33, 33, 7, 2, 3, kFloat32, false },
+        { 9, 11, 33, 33, 7, 2, 3, kFloat16, true },
     };
     for (const auto & tc : cases) {
         const bool half = tc.out_dtype == kFloat16;
@@ -441,7 +451,7 @@ TEST(OperatorDynamicConv, Direct2dHandlesFp32AndFp16DequantAcrossGeometries) {
             }
         }
 
-        const bool expect_direct = k3 || (k1 && tc.k == 3);
+        const bool expect_direct = (k3 && tc.direct_ime2) || (k1 && tc.direct_ime1);
         const auto result        = RunGraph(builder.Build(),
                                             {
                                          { "x", MakeTensor(kInt8, x_shape, x_vals) }
@@ -900,6 +910,10 @@ std::vector<ConvCase> FastConvCases() {
 
     // 4. Direct Conv, width tails, idle workers, and successive-input cache safety (compact sizes).
     cases.push_back({
+        2, Precision::StaticInt8, 5, 1, 2, { 2, 8, 130, 2, { 1, 9, 13 } },
+             1, core::dtype::kFloat32, 3, true
+    });
+    cases.push_back({
         1, Precision::DynamicInt8, 7, 1, 9, { 2, 38, 66, 2, { 1, 1, 15 } },
              3, core::dtype::kFloat32
     });
@@ -907,7 +921,8 @@ std::vector<ConvCase> FastConvCases() {
         1, Precision::StaticInt8, 5, 1, 2, { 2, 38, 66, 2, { 1, 1, 17 } }
     });
     cases.push_back({
-        2, Precision::StaticInt8, 7, 2, 3, { 2, 38, 66, 2, { 1, 9, 13 } }
+        2, Precision::StaticInt8, 7, 2, 3, { 2, 66, 66, 2, { 1, 9, 13 } },
+             1, core::dtype::kFloat32, 3, true
     });
     cases.push_back({
         2, Precision::StaticInt8, 3, 2, 1, { 1, 64, 64, 1, { 1, 7, 7 } },
