@@ -267,11 +267,12 @@ void spe_unary_2d<float, float, spe_unary_op::GeluErf>(void *  in,
     if (spekernel_ext::pointwise_detail::Empty(x0, x1)) {
         return;
     }
-    int64_t precision_mode = config ? reinterpret_cast<spe_unary_config *>(config)->precision_mode : 1;
+    const auto * unary_cfg = static_cast<const spe_unary_config *>(config);
+    const bool   quick     = unary_cfg && unary_cfg->precision_mode == 1;
     for (int64_t row = 0; row < x0; ++row) {
         auto * in_ptr  = reinterpret_cast<float *>(static_cast<int8_t *>(in) + in_offset + row * in_stride);
         auto * out_ptr = reinterpret_cast<float *>(static_cast<int8_t *>(out) + out_offset + row * out_stride);
-        if (precision_mode == 1) {
+        if (quick) {
             _spe_unary_f32f32_quickgelu(in_ptr, out_ptr, x1);
         } else {
             _spe_unary_f32f32_geluerf(in_ptr, out_ptr, x1);
@@ -743,11 +744,12 @@ void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluErf>(void *  in,
     if (spekernel_ext::pointwise_detail::Empty(x0, x1)) {
         return;
     }
-    int64_t precision_mode = config ? reinterpret_cast<spe_unary_config *>(config)->precision_mode : 1;
+    const auto * unary_cfg = static_cast<const spe_unary_config *>(config);
+    const bool   quick     = unary_cfg && unary_cfg->precision_mode == 1;
     for (int64_t row = 0; row < x0; ++row) {
         auto * in_ptr  = reinterpret_cast<_spe_fp16_ *>(static_cast<int8_t *>(in) + in_offset + row * in_stride);
         auto * out_ptr = reinterpret_cast<_spe_fp16_ *>(static_cast<int8_t *>(out) + out_offset + row * out_stride);
-        if (precision_mode == 1) {
+        if (quick) {
             _spe_unary_f16f16_quickgelu(in_ptr, out_ptr, x1);
         } else {
             _spe_unary_f16f16_geluerf(in_ptr, out_ptr, x1);

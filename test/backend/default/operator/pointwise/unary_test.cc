@@ -84,8 +84,7 @@ std::vector<double> UnaryInputs(const std::string & op) {
 }
 
 // Mathematical references deliberately do not share kernel configuration or
-// dispatch code. Floating Gelu(approximate="none") defaults to QuickGelu
-// (precision_mode = 1); quantized Gelu keeps exact Erf.
+// dispatch code.
 double UnaryReference(const UnaryCase & test, double x) {
     const auto & op = test.op;
     if (op == "Relu") {
@@ -110,9 +109,6 @@ double UnaryReference(const UnaryCase & test, double x) {
         if (test.approximate == "tanh") {
             const double sqrt_two_over_pi = std::sqrt(2 / std::acos(-1.0));
             return .5 * x * (1 + std::tanh(sqrt_two_over_pi * (x + .044715 * x * x * x)));
-        }
-        if (test.precision != Precision::StaticInt8) {
-            return x / (1 + std::exp(-1.702 * x));
         }
         return .5 * x * (1 + std::erf(x / std::sqrt(2.0)));
     }
@@ -348,142 +344,25 @@ TEST_P(OperatorUnary, ExecutesSourceGraphAgainstIndependentReference) {
     ExpectTensorNear(output.at("y"), dtype, shape, expected, atol, rtol);
 }
 
-TEST(OperatorGeluPrecisionMode, FloatingGeluDefaultsToQuickGeluAndHonorsDisableOption) {
-    const Dims                shape{ 2, 7 };
-    const std::vector<double> pattern{ -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, -1.0, 1.0, 2.0, -2.0, 0.25 };
-    const auto                quick_gelu = [](double x) {
-        return x / (1.0 + std::exp(-1.702 * x));
-    };
-    const auto exact_gelu = [](double x) {
-        return 0.5 * x * (1.0 + std::erf(x / std::sqrt(2.0)));
-    };
-    const auto tanh_gelu = [](double x) {
-        const double sqrt_two_over_pi = std::sqrt(2.0 / std::acos(-1.0));
-        return 0.5 * x * (1.0 + std::tanh(sqrt_two_over_pi * (x + 0.044715 * x * x * x)));
-    };
-
-    for (const auto precision : { Precision::F32, Precision::F16 }) {
-        const auto   dtype = StorageType(precision);
-        const double tol   = precision == Precision::F16 ? 2e-3 : 2e-5;
-        const auto   input = MakeTensor(dtype, shape, pattern);
-        const auto   xs    = Values(input);
-
-        std::vector<double> expected_quick, expected_exact, expected_tanh;
-        for (double x : xs) {
-            expected_quick.push_back(quick_gelu(x));
-            expected_exact.push_back(exact_gelu(x));
-            expected_tanh.push_back(tanh_gelu(x));
-        }
-        expected_quick = Values(MakeTensor(dtype, shape, expected_quick));
-        expected_exact = Values(MakeTensor(dtype, shape, expected_exact));
-        expected_tanh  = Values(MakeTensor(dtype, shape, expected_tanh));
-
-        for (const char * domain : { "", "com.microsoft" }) {
-            SCOPED_TRACE(std::string(PrecisionName(precision)) + "_" + domain);
-            auto build_gelu = [&](const std::string & approximate) {
-                GraphBuilder builder("gelu_precision_mode");
-                builder.AddInput("x", shape, dtype);
-                builder.AddOutput("y", shape, dtype);
-                auto & node     = builder.AddNode("gelu", "Gelu", { "x" }, { "y" });
-                node.OpDomain() = domain;
-                if (std::string_view(domain) != "com.microsoft") {
-                    node.AddAttribute("approximate", approximate);
-                }
-                return builder.Build();
-            };
-
-            const auto out_default = RunGraph(build_gelu("none"),
-                                              {
-                                                  { "x", input }
-            },
-                                              {}, 2, "unary", 1,
-                                              /*disable_quick_gelu=*/false);
-            const auto out_exact   = RunGraph(build_gelu("none"),
-                                              {
-                                                { "x", input }
-            },
-                                              {}, 2, "unary", 1,
-                                              /*disable_quick_gelu=*/true);
-            ExpectTensorNear(out_default.at("y"), dtype, shape, expected_quick, tol, tol);
-            ExpectTensorNear(out_exact.at("y"), dtype, shape, expected_exact, tol, tol);
-
-            // Discriminating check at x = -1.0 (index 2), x = 1.0 (index 6), x = 2.0 (index 8):
-            // QuickGelu and exact GeluErf diverge by > 4e-3 at +/-1.0 and > 1.8e-2 at +/-2.0.
-            const auto v_default = Values(out_default.at("y"));
-            const auto v_exact   = Values(out_exact.at("y"));
-            EXPECT_GT(std::abs(v_default[2] - expected_exact[2]), 3e-3);
-            EXPECT_GT(std::abs(v_default[6] - expected_exact[6]), 3e-3);
-            EXPECT_GT(std::abs(v_default[8] - expected_exact[8]), 1e-2);
-            EXPECT_GT(std::abs(v_exact[2] - expected_quick[2]), 3e-3);
-            EXPECT_GT(std::abs(v_exact[6] - expected_quick[6]), 3e-3);
-            EXPECT_GT(std::abs(v_exact[8] - expected_quick[8]), 1e-2);
-
-            if (std::string_view(domain) != "com.microsoft") {
-                const auto out_tanh_default  = RunGraph(build_gelu("tanh"),
-                                                        {
-                                                           { "x", input }
-                },
-                                                        {}, 2, "unary", 1,
-                                                        /*disable_quick_gelu=*/false);
-                const auto out_tanh_disabled = RunGraph(build_gelu("tanh"),
-                                                        {
-                                                            { "x", input }
-                },
-                                                        {}, 2, "unary", 1,
-                                                        /*disable_quick_gelu=*/true);
-                ExpectTensorNear(out_tanh_default.at("y"), dtype, shape, expected_tanh, tol, tol);
-                ExpectTensorNear(out_tanh_disabled.at("y"), dtype, shape, expected_tanh, tol, tol);
-                EXPECT_EQ(out_tanh_default.at("y").bytes, out_tanh_disabled.at("y").bytes);
-            }
-        }
-    }
-}
-
-TEST(OperatorGeluPrecisionMode, QuantizedGeluUnaffectedByDisableQuickGelu) {
-    const Dims                shape{ 2, 7 };
-    const std::vector<double> pattern{ -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, -1.0, 1.0, 2.0, -2.0, 0.25 };
-    for (bool half_qdq : { false, true }) {
-        SCOPED_TRACE(half_qdq ? "f16_qdq" : "f32_qdq");
-        const auto   real_dtype  = half_qdq ? core::dtype::kFloat16 : core::dtype::kFloat32;
-        const double input_scale = half_qdq ? Values(MakeTensor(core::dtype::kFloat16, {}, { .1 }))[0] : kInputScale;
-        auto         stored      = pattern;
-        for (auto & v : stored) {
-            v = std::nearbyint(v / input_scale) + kInputZero;
-        }
-        const auto input = MakeTensor(core::dtype::kInt8, shape, stored);
-        auto       build = [&]() {
-            GraphBuilder builder("quantized_gelu_precision");
-            TensorMap    initializers;
-            builder.AddInput("x", shape, core::dtype::kInt8);
-            builder.AddOutput("y", shape, core::dtype::kInt8);
-            AddInitializer(builder, initializers, "xs", real_dtype, {}, { input_scale });
-            AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { kInputZero });
-            AddInitializer(builder, initializers, "ys", real_dtype, {}, { kOutputScale });
-            AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { 17 });
-            builder.AddTensor("x_real", shape, real_dtype);
-            builder.AddTensor("y_real", shape, real_dtype);
-            builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "x_real" });
-            builder.AddNode("gelu", "Gelu", { "x_real" }, { "y_real" })
-                .AddAttribute("approximate", std::string("none"));
-            auto & q = builder.AddNode("q", "QuantizeLinear", { "y_real", "ys", "yz" }, { "y" });
-            if (half_qdq) {
-                q.SetSinceVersion(23);
-            }
-            return std::make_pair(builder.Build(), std::move(initializers));
+TEST(OperatorGeluPrecisionMode, MissingApproximateUsesErf) {
+    // The parameterized tests cover explicit none, tanh, com.microsoft and QDQ.
+    // At +/-2, the sigmoid approximation differs by more than 0.018.
+    const Dims                shape{ 1, 4 };
+    const std::vector<double> values{ -2, -1, 1, 2 };
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        GraphBuilder builder("gelu_default");
+        builder.AddInput("x", shape, dtype);
+        builder.AddOutput("y", shape, dtype);
+        builder.AddNode("gelu", "Gelu", { "x" }, { "y" });
+        const TensorMap inputs{
+            { "x", MakeTensor(dtype, shape, values) }
         };
-        auto [g0, init0] = build();
-        auto [g1, init1] = build();
-        const auto out0  = RunGraph(std::move(g0),
-                                    {
-                                       { "x", input }
-        },
-                                    init0, 2, "unary_int8", 1, false);
-        const auto out1  = RunGraph(std::move(g1),
-                                    {
-                                       { "x", input }
-        },
-                                    init1, 2, "unary_int8", 1, true);
-        EXPECT_EQ(out0.at("y").bytes, out1.at("y").bytes);
+        const auto          result = RunGraph(builder.Build(), inputs, {}, 2, "unary");
+        std::vector<double> expected;
+        for (double x : values) {
+            expected.push_back(0.5 * x * std::erfc(-x / std::sqrt(2.0)));
+        }
+        ExpectTensorNear(result.at("y"), dtype, shape, expected, dtype.bits == 16 ? 1e-3 : 1e-6, 0);
     }
 }
 

@@ -1288,7 +1288,7 @@ for i in [0, size):
 - 代码生成渲染 `reads`，将参数化一元运算的配置渲染为 `mlir::speir::SpineTemp(mlir::speir::MakeSpineUnaryConfig(op, minimum, maximum, alpha, beta, precision_mode))`。
   按值构造的临时量经转发引用物化并取指针，纯右值的生命周期覆盖包含内核调用的完整表达式。
   `spe_unary` 的配置参数是 `void*`，需要非 const 指针。最后一个实参指定该调用点请求的实现。
-  **量化（i8→i8）调用点传 1，浮点 `GeluErf` 缺省传 1（QuickGelu，设 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 时传 0），其余浮点调用点传 0**，原因见下文。
+  量化（i8→i8）调用点传 1，浮点调用点传 0。
   ```cpp
   spe_unary<T, T, spe_unary_op::Sigmoid>(in, in_offset, sizeof(T), out, out_offset, sizeof(T), size, nullptr)
   // clip:
@@ -1309,12 +1309,8 @@ for i in [0, size):
 - **量化整数算子**（sigmoid / swish / gelu）先在库中对每个 int8 编码值按算子自身的逐元素多项式求值一次，构造 256 项表，再按编码值聚集查表。
   因此 i8→i8 调用点使用 `1` 和 `0` 的结果**逐位相同**，内层循环每个 VLEN 的向量指令从约 45 条降至约 7 条。
   TileCompiler 对这些量化调用点传入 `1`，避免回到逐元素路径。实测占比见该次评估的运行记录。
-- **f16/f32 算子**通过 `precision_mode` 在两种**不同的近似**间选择（如 QuickGelu 与精确 `GeluErf`）。
-  除浮点 `GeluErf`（`approximate="none"`）缺省选择模式 `1`（QuickGelu）且可通过 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 切回模式 `0`（精确 `GeluErf`）外，其余非量化调用点保持 `0`。代码生成只渲染 lowering 提供的值，不按算子名单判断。
-  哪些调用点传 1 由 `LowerElementwise` 决定（见 `tile_op_strategy.h` 中的 `kSpeUnaryTableMode` 与 `kSpeUnaryQuickGeluMode`）。
-
-浮点 `GeluErf` 总是显式传入配置：缺省模式为 `1`（QuickGelu，`x * sigmoid(1.702 * x)`），设置 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 时显式传入模式 `0`（精确 `GeluErf`）。
-`approximate="tanh"` 仍选择 GeluTanh，该内核忽略配置。CodeGen 只生成请求的模式，不决定数值策略。
+- **f16/f32 算子**使用 `0`。浮点 GELU 的配置由 `LowerElementwise` 显式传入。缺省或 `approximate="none"` 使用 `GeluErf`，`approximate="tanh"` 使用 `GeluTanh`。
+  代码生成只渲染 lowering 提供的值。量化表模式常量见 `tile_op_strategy.h` 中的 `kSpeUnaryTableMode`。
 
 HardSigmoid/HardSwish 的 f16/f32 产物已列入标准 `spekernel` 产物表，两者都使用 `parameters.HardSigmoid.alpha/beta`。
 HardSwish lowering 总是显式传入 `1/6, 0.5`，不依赖内核对空配置的隐式默认行为。
@@ -1357,8 +1353,7 @@ Sigmoid 浮点实现忽略配置，lowering 传 nullptr 占位。
    第三方 vfmin/vfmax 会把 NaN 截断为数值。f16 swish 尾部饱和到 ±65504 与第三方一致。
    扩展**标量**实现不饱和，double→f16 存储直接得到 ±Inf，与第三方标量一致。这是同一算子在标量和 RVV 实现间已知的尾部差异。
 
-**QuickGelu 说明**。
-α≠1 时（QuickGelu α=1.702），RVV 内核复用 swish 实现（`spe_unary_inner_kernel.h` 中的 `_spe_unary_f32f32_quickgelu` / `_spe_unary_f16f16_quickgelu`），浮点 `GeluErf` 经 `precision_mode = 1` 缺省启用（设 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 回退至精确 `GeluErf`）。
+**兼容性**。旧 EPC 若显式传入 `precision_mode = 1`，浮点 `GeluErf` 仍调用 QuickGELU，复用 α 为 1.702 的 Swish 内核。重新编译后使用标准 GELU。
 
 ---
 

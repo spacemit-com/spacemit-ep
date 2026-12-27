@@ -457,7 +457,6 @@ BucketLoweredFuncsWrapper SpineOpLowererImpl::BucketLower(const OpLoweringGroupP
         spe::TileLoweringContext tile_ctx;
         tile_ctx.target             = target_;
         tile_ctx.schedule_budget    = schedule_budget_;
-        tile_ctx.disable_quick_gelu = disable_quick_gelu_;
         if (!operation_schedule_budgets_.empty()) {
             const auto budget = operation_schedule_budgets_.find(lowered_op.source_op);
             PADDLE_ENFORCE_NE(budget, operation_schedule_budgets_.end(),
@@ -808,7 +807,6 @@ ir::LoweredFunc SpineOpLowererImpl::LowerInit(
         }
         spe::TileLoweringContext tile_ctx;
         tile_ctx.target             = target_;
-        tile_ctx.disable_quick_gelu = disable_quick_gelu_;
         std::vector<spe::TileOutput> outputs;
         for (uint32_t i = 0; i < sub.num_results(); ++i) {
             const auto result = sub.result(i);

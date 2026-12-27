@@ -163,7 +163,6 @@ void SpineTileCompilerRuntime::Initialize() {
     option.dump_ir_prefix             = dump_stem;
     option.num_threads                = grid_size;
     option.disable_float16_epilogue   = executor.GetCompileOptions()->disable_float16_epilogue;
-    option.disable_quick_gelu         = executor.GetCompileOptions()->disable_quick_gelu;
     option.compile_threads            = executor.GetCompileOptions()->tile_compiler_compile_threads;
     option.enable_group_profiling     = executor.GetCompileOptions()->enable_group_profiling;
     option.enable_group_dump          = executor.GetCompileOptions()->enable_group_dump;

@@ -127,7 +127,6 @@ TileCompilerLowerResult TileCompilerLowerWithMetadata(tile_compiler::SpineGraphI
     // both forward and init functions.
     SpineGroupLoweringDriver driver(target, option.num_threads, &pool);
     driver.SetAxisRoleMap(std::move(axis_role_map));
-    driver.SetDisableQuickGelu(option.disable_quick_gelu);
     auto                     lowered_groups = driver.Run(program, bufferized, names);
     RegionLoweredFuncComposer composer;
     const auto execution_plan = BuildSpineGroupExecutionPlan(lowered_groups, bufferized, option.enable_group_dump);

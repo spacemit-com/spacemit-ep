@@ -145,6 +145,42 @@ spe::TileLoweringContext MakeLoweringContext() {
 
 }  // namespace
 
+TEST(TileOpStrategyDispatch, FloatingGeluRequestsStandardPrecision) {
+    auto *       ctx  = EnsureOperatorDialect();
+    const auto   type = MakeDenseType(ctx, pir::Float32Type::get(ctx), { 2, 4 });
+    pir::Program program(ctx);
+    const auto   input = program.block()->AddArg(type);
+    const auto   dtype = cinn::common::Float(32);
+    for (const std::string mode : { "", "none", "tanh" }) {
+        SCOPED_TRACE(mode);
+        pir::AttributeMap attrs;
+        if (!mode.empty()) {
+            attrs.emplace("approximate", pir::StrAttribute::get(ctx, mode));
+        }
+        auto                    op = CreateRegisteredOp(ctx, "pd_op.gelu", { input }, attrs, { type });
+        framework::OpTileAccess access;
+        access.tensor_reads.push_back(MakeIdentityAccess(0, 2));
+        auto inv =
+            spe::MakeOpTileInvocation(op.op, { std::optional<size_t>{ 0 } }, { MakeStorageView("in", { 2, 4 }, dtype) },
+                                      { MakeTileOutput("out", { 2, 4 }, dtype) }, access);
+        spe::VerifyInvocationCoverage(&inv, {}, {});
+        const auto body  = spe::LowerOp(inv, MakeLoweringContext());
+        const auto calls = ir::ir_utils::CollectIRNodes(body, [](const ir::Expr * expr) {
+            const auto * call = expr->As<ir::Call>();
+            return call && call->name == "spe_unary_2d";
+        });
+        ASSERT_EQ(calls.size(), 1U);
+        const auto * call = calls.begin()->As<ir::Call>();
+        EXPECT_EQ(std::get<std::string>(call->attrs.at("spe.semantic")),
+                  mode == "tanh" ? "pd_op.gelu_tanh" : "pd_op.gelu");
+        ASSERT_FALSE(call->read_args.empty());
+        const auto * config = call->read_args.back().As<ir::Call>();
+        ASSERT_NE(config, nullptr);
+        EXPECT_EQ(config->name, "spe_unary_config");
+        EXPECT_EQ(std::get<int>(config->attrs.at("spe.precision_mode")), 0);
+    }
+}
+
 TEST(TileOpStrategyDispatch, LowerOpDispatchesRepresentativeFamiliesToDistinctKernels) {
     auto *       ctx       = EnsureOperatorDialect();
     const auto   f32_ir    = pir::Float32Type::get(ctx);

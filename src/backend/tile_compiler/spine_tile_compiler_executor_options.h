@@ -10,7 +10,6 @@ class SpineEpcSink;
 namespace spacemit::backend {
 struct SpineTileCompilerExecutorOptions {
     bool                disable_float16_epilogue{ false };
-    bool                disable_quick_gelu{ false };
     int64_t             dense_accuracy_level{ 1 };
     bool                enable_group_profiling{ false };
     bool                enable_group_dump{ false };

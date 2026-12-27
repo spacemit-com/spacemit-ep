@@ -18,7 +18,7 @@ class SpineUnaryDispatch final : public ComputeDispatch {
     SpineUnaryDispatch(const OperatorItem & item, DLDataType dtype, const NativeKernelOptions & options) :
         dtype_(dtype),
         bytes_(core::DTypeBytes(dtype)),
-        config_(detail::UnaryConfig(item, false, options.disable_quick_gelu)),
+        config_(detail::UnaryConfig(item, false)),
         function_(detail::SelectUnary2D(options.arch, dtype_, config_.op)),
         staging_(dtype_, options) {
         if (!function_) {

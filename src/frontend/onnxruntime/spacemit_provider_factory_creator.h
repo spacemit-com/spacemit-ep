@@ -29,7 +29,6 @@ class SpaceMITExecutionProviderInfo {
     std::vector<std::string> disable_op_names{};
 
     bool    disable_float16_epilogue{ false };
-    bool    disable_quick_gelu{ false };
     bool    disable_tls_release{ false };
     bool    dump_subgraphs{ false };
     bool    use_global_thread_pool{ false };

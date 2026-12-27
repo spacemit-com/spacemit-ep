@@ -42,10 +42,6 @@ struct TileCompilerOption {
     // Shared Stage-2 policy; selects ordinary epilogues and matching tiles.
     bool disable_float16_epilogue{ false };
 
-    // Floating GeluErf precision policy: false (default) selects QuickGelu
-    // (precision_mode = 1); true selects exact GeluErf (precision_mode = 0).
-    bool disable_quick_gelu{ false };
-
     // Host-side compile fan-out for the tile compiler's OWN stages, served by
     // ONE temporary pool per region compile. NOT the runtime SPMD grid above.
     //   0 (default) = auto = max(1, hardware_concurrency() / 4)

@@ -120,13 +120,6 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
         disable_float16_epilogue = std::stoi(it->second) > 0;
     }
 
-    // disable_quick_gelu
-    disable_quick_gelu = ::spacemit::utils::ParseEnvironmentVariableWithDefault<int64_t>(
-                             ::spacemit::core::SPACEMIT_EP_DISABLE_QUICK_GELU, 0) > 0;
-    if (auto it = po.find(::spacemit::core::SPACEMIT_EP_DISABLE_QUICK_GELU); it != po.end()) {
-        disable_quick_gelu = std::stoi(it->second) > 0;
-    }
-
     // disable_tls_release
     int64_t default_tls_release_int = 0;
     if (core_arch_info.fields.core_arch_id == SpineCoreArchID::CoreArchA100) {
@@ -330,7 +323,6 @@ ProviderOptions SpaceMITExecutionProviderInfo::ToProviderOptions(const SpaceMITE
         { ::spacemit::core::SPACEMIT_EP_INTRA_THREAD_AFFINITY,          spacemit::VecIntToStr(info.intra_thread_affinity)        },
         { ::spacemit::core::SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD,        info.use_global_thread_pool ? "true" : "false"           },
         { ::spacemit::core::SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE,       info.disable_float16_epilogue ? "true" : "false"         },
-        { ::spacemit::core::SPACEMIT_EP_DISABLE_QUICK_GELU,             info.disable_quick_gelu ? "true" : "false"               },
         { ::spacemit::core::SPERT_BACKEND,                              info.spert_backend                                       },
         { ::spacemit::core::SPACEMIT_EP_EPC_DIR,                        info.epc_dir                                             },
         { ::spacemit::core::SPACEMIT_EP_DISABLE_TLS_RELEASE,            info.disable_tls_release ? "true" : "false"              },

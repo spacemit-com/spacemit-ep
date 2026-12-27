@@ -386,12 +386,7 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
         } else if (op->name() == "pd_op.swish") {
             reads.push_back(MakeSpeUnaryConfig("swish", {}, unary_precision_mode));
         } else if (op->name() == "pd_op.gelu") {
-            const auto approximate = op->attribute("approximate");
-            const auto approx_str  = approximate ? approximate.dyn_cast<::pir::StrAttribute>() : nullptr;
-            const bool is_tanh     = approx_str && approx_str.AsString() == "tanh";
-            const int64_t gelu_precision_mode =
-                quantized ? kSpeUnaryTableMode : (!is_tanh && !ctx.disable_quick_gelu ? kSpeUnaryQuickGeluMode : 0);
-            reads.push_back(MakeSpeUnaryConfig("gelu", {}, gelu_precision_mode));
+            reads.push_back(MakeSpeUnaryConfig("gelu", {}, unary_precision_mode));
         } else if (op->name() == "pd_op.hard_sigmoid") {
             const auto read_float = [op](const char * name, float fallback) {
                 const auto attribute = op->attribute(name);

@@ -107,6 +107,39 @@ template <typename T, bool RVV> void RsqrtDomainBoundaries() {
     }
 }
 
+template <typename T, bool RVV> void GeluErfDefaultConfig() {
+    auto kernel = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::GeluErf>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (RVV) {
+        kernel = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::GeluErf>;
+    }
+#endif
+    std::array<T, 4> input{ T(-2), T(-1), T(1), T(2) }, output;
+    spe_unary_config config{};
+    for (int mode : { 0, 1 }) {
+        config.precision_mode = mode;
+        // Previously compiled EPCs can request mode 1 explicitly.
+        kernel(input.data(), 0, sizeof(input), output.data(), 0, sizeof(output), 1, input.size(),
+               mode ? &config : nullptr);
+        for (size_t i = 0; i < input.size(); ++i) {
+            const double x   = input[i];
+            const double ref = mode ? x / (1 + std::exp(-1.702 * x)) : 0.5 * x * std::erfc(-x / std::sqrt(2.0));
+            EXPECT_NEAR(ref, double(output[i]), sizeof(T) == 2 ? 1e-3 : 1e-6) << "mode = " << mode << ", x = " << x;
+        }
+    }
+}
+
+TEST(Pointwise2DScalar, GeluErfDefaultConfig) {
+    GeluErfDefaultConfig<float, false>();
+    GeluErfDefaultConfig<_spe_fp16_, false>();
+}
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+TEST(Pointwise2DRvv, GeluErfDefaultConfig) {
+    GeluErfDefaultConfig<float, true>();
+    GeluErfDefaultConfig<_spe_fp16_, true>();
+}
+#endif
+
 TEST(Pointwise2DScalar, RsqrtPreservesIeeeDomainBoundaries) {
     RsqrtDomainBoundaries<float, false>();
     RsqrtDomainBoundaries<_spe_fp16_, false>();
@@ -115,6 +148,48 @@ TEST(Pointwise2DScalar, RsqrtPreservesIeeeDomainBoundaries) {
 TEST(Pointwise2DRvv, RsqrtPreservesIeeeDomainBoundaries) {
     RsqrtDomainBoundaries<float, true>();
     RsqrtDomainBoundaries<_spe_fp16_, true>();
+}
+
+template <typename T> void GeluErfInPlace() {
+    // Nonzero byte offset, row padding, a partial vector and exact aliasing.
+    constexpr int64_t rows = 3, cols = 257, pitch = cols + 5;
+    const float       infinity = std::numeric_limits<float>::infinity();
+    const float       limit    = sizeof(T) == 2 ? 65504.f : std::numeric_limits<float>::max();
+    const float       probes[] = { 0.f,     -0.f,   -1.f,  -5.f,     -6.f,      -10.f,
+                                   -13.25f, -limit, limit, infinity, -infinity, std::numeric_limits<float>::quiet_NaN() };
+    std::vector<T>    data(rows * pitch + 1, T(17));
+    for (int64_t i = 0; i < rows * cols; ++i) {
+        data[1 + i / cols * pitch + i % cols] = T(-7.f + i * (14.f / (rows * cols - 1)));
+    }
+    std::copy(std::begin(probes), std::end(probes), data.begin() + 1);
+    const auto       input = data;
+    spe_unary_config config{};
+    config.precision_mode = 0;
+    ext::rvv::spe_unary_2d<T, T, spe_unary_op::GeluErf>(data.data(), sizeof(T), pitch * sizeof(T), data.data(),
+                                                        sizeof(T), pitch * sizeof(T), rows, cols, &config);
+
+    for (size_t i = 0; i < data.size(); ++i) {
+        if (i == 0 || (i - 1) % pitch >= cols) {
+            Same(input[i], data[i]);
+            continue;
+        }
+        const double x = input[i], actual = data[i];
+        const double ref = x * 0.5 * std::erfc(-x / std::sqrt(2.0));
+        if (!std::isfinite(ref) || x == 0) {
+            Same(T(ref), data[i]);
+            if (x == 0) {
+                EXPECT_EQ(std::signbit(x), std::signbit(actual));
+            }
+        } else {
+            const double tolerance = sizeof(T) == 2 ? 5e-4 * std::abs(ref) + 3e-8 : 8e-6 * std::abs(ref) + 1e-37;
+            EXPECT_NEAR(ref, actual, tolerance) << "x = " << x;
+        }
+    }
+}
+
+TEST(Pointwise2DRvv, GeluErfPreservesNegativeTailsInPlace) {
+    GeluErfInPlace<float>();
+    GeluErfInPlace<_spe_fp16_>();
 }
 #endif
 

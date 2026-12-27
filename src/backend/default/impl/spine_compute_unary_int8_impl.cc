@@ -148,7 +148,7 @@ class SpineUnaryInt8Dispatch final : public ComputeDispatch {
         if (!result.native) {
             // Keep quantized QDQ Gelu fallback exact (precision_mode = 0) to
             // match the native INT8 lookup table semantics.
-            result.config = detail::UnaryConfig(item, false, /*disable_quick_gelu=*/true);
+            result.config = detail::UnaryConfig(item, false);
             if (item.OpType() == "pd_op.clip") {
                 detail::NormalizeClipBounds(result.config);
                 result.clip = detail::SelectClip2D(arch, compute_dtype_);

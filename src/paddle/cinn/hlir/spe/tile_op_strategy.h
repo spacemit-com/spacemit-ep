@@ -229,9 +229,6 @@ struct TileLoweringContext {
     // entry. An op appends computed preparation here and returns its tile body.
     std::vector<ir::stmt::StmtRef> *           worker_prepare{ nullptr };
     std::optional<framework::WorkerBatchRange> worker_batches;
-    // Floating GeluErf precision policy: false (default) selects QuickGelu
-    // (precision_mode = 1); true selects exact GeluErf (precision_mode = 0).
-    bool                                       disable_quick_gelu{ false };
 
     /// Per-worker TCM (shared buffer) capacity in bytes, read directly off the
     /// target's backend handle (`spert::backend_info(...).shared_mem_size`) — the
@@ -405,28 +402,12 @@ ir::Expr MakeSpeEpilogue(std::string kind = "bias_minmax", std::string dtype = "
 /// mutated; the update carries it as its first operand.
 ir::Expr MakeSpeEpilogueUpdate(const ir::Expr & previous, std::string field_path, ir::Expr value);
 
-/// Build the nested `spe_unary_config` ir::Call for a parameterized unary.
-/// Clip carries explicit scalar min/max expressions, swish carries a fixed alpha = 1.0,
-/// HardSigmoid carries slope/offset, and HardSwish carries canonical 1/6, 0.5.
-/// GELU carries an explicit precision mode: floating GeluErf defaults to
-/// QuickGELU (mode 1) unless `disable_quick_gelu` requests exact erf (mode 0).
-/// The tanh variant ignores this config.
-/// Plain elementwise unaries have no config and pass a placeholder expr instead
-/// — codegen renders it as nullptr.
-///
-/// The `precision_mode` value that selects the library's table form for
-/// quantized integer unary kernels, and QuickGELU for floating GeluErf.
-constexpr int64_t kSpeUnaryTableMode     = 1;
-constexpr int64_t kSpeUnaryQuickGeluMode = 1;
+/// Quantized unary sites may use an equivalent table over integer codes.
+constexpr int64_t kSpeUnaryTableMode = 1;
 
-/// `precision_mode` is the site's request for one of the two implementations the
-/// library offers for the same op. A QUANTIZED (int8 -> int8) site asks for mode 1,
-/// which the library realizes as a 256-entry table over the int8 codes: the table
-/// is built from the very polynomial mode 0 evaluates per element, so the two are
-/// bit-identical and the table is pure savings. Floating `GeluErf` asks for mode 1
-/// (QuickGELU) by default and falls back to mode 0 (exact erf) when
-/// `SPACEMIT_EP_DISABLE_QUICK_GELU=1`. Every other floating site keeps mode 0.
-/// See MakeSpineUnaryConfig in spacemit_epc_core.h for the ABI-level contract.
+/// Build the nested spe_unary_config for a parameterized unary. Floating
+/// sites use mode 0, including GeluErf. The GELU opcode selects erf or tanh.
+/// See MakeSpineUnaryConfig in spacemit_epc_core.h for the ABI contract.
 ir::Expr MakeSpeUnaryConfig(const std::string & kind, const std::vector<ir::Expr> & operands,
                             int64_t precision_mode = 0);
 
