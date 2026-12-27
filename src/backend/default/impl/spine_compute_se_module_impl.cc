@@ -2,21 +2,16 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/impl/spine_compute_packed_kernels.h"
 #include "backend/default/impl/spine_physical_row_reduction.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
 #include "backend/default/impl/spine_reduce_kernels.h"
 #include "backend/default/operator_item.h"
-#include "spe_kernel_artifacts.h"
 
 namespace spacemit::operator_impl {
-namespace ext       = mlir::speir::spekernel_ext;
-namespace sk        = mlir::speir::spekernel;
-namespace artifacts = cinn::backends;
+namespace sk = mlir::speir::spekernel;
 
 namespace {
-using Arch       = artifacts::SpeKernelArch;
-using MVFunction = decltype(&ext::scalar::spe_mv<float, float, float, 1, 1, EPILOGUE_TYPE_NONE, false>);
-
 sk::spe_unary_config ActivationConfig(const std::string & kind) {
     sk::spe_unary_config config{};
     if (kind == "relu") {
@@ -30,38 +25,6 @@ sk::spe_unary_config ActivationConfig(const std::string & kind) {
         SPINE_THROW_INVALID_ARGUMENT("unsupported Default SE activation: {}", kind);
     }
     return config;
-}
-
-// Packing belongs to the shared prerun sequence. Kernel selection consumes
-// that layout as-is; the transposed inner pack has a separate RVV contract.
-template <typename T, int NB, int KB> MVFunction SelectMV(Arch arch) {
-#ifdef SPINE_OPERATOR_IMPL_HAS_IME2
-    if constexpr (std::is_same_v<T, _spe_fp16_>) {
-        if (arch == Arch::kIme2) {
-            return ext::ime2::spe_mv<T, T, T, NB, KB, EPILOGUE_TYPE_NONE, false>;
-        }
-    }
-#endif
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-    if constexpr (NB == 1 && KB == 1) {
-        if (arch == Arch::kRvv) {
-            return ext::rvv::spe_mv<T, T, T, NB, KB, EPILOGUE_TYPE_NONE, false>;
-        }
-    }
-#endif
-    SPINE_EXPECT(arch == Arch::kScalar, "Default SE matrix-vector artifact unavailable");
-    return ext::scalar::spe_mv<T, T, T, NB, KB, EPILOGUE_TYPE_NONE, false>;
-}
-
-template <typename T> MVFunction SelectPermutedMV(Arch arch) {
-    constexpr int NB = std::is_same_v<T, float> ? 16 : 32;
-#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-    if (arch == Arch::kRvv) {
-        return ext::rvv::spe_mv<T, T, T, NB, 8, EPILOGUE_TYPE_NONE, true>;
-    }
-#endif
-    SPINE_EXPECT(arch == Arch::kScalar, "Default SE permuted MV artifact unavailable");
-    return ext::scalar::spe_mv<T, T, T, NB, 8, EPILOGUE_TYPE_NONE, true>;
 }
 
 class SpineSEModuleDispatch final : public ComputeDispatch {
@@ -98,18 +61,7 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
         SPINE_EXPECT(hidden_ > 0 && channels_ > 0, "Default SE requires positive FC dimensions");
         SPINE_EXPECT(!packed_ || perm_inner_ || compute_dtype == core::dtype::kFloat16,
                      "Default SE packed FP32 weights require the permuted layout");
-        const int  id = static_cast<int>(compute_dtype == core::dtype::kFloat32 ? artifacts::SpeKernelDType::kFloat32 :
-                                                                                  artifacts::SpeKernelDType::kFloat16);
-        const auto mv = artifacts::SelectSpeMvNs(options.arch, id, id, id, EPILOGUE_TYPE_NONE, packed_ ? nb_ : 1,
-                                                 packed_ ? 8 : 1, perm_inner_)
-                            .arch;
-        if (compute_dtype == core::dtype::kFloat32) {
-            mv_ = packed_ ? SelectPermutedMV<float>(mv) : SelectMV<float, 1, 1>(mv);
-        } else {
-            mv_ = perm_inner_ ? SelectPermutedMV<_spe_fp16_>(mv) :
-                  packed_     ? SelectMV<_spe_fp16_, 32, 8>(mv) :
-                                SelectMV<_spe_fp16_, 1, 1>(mv);
-        }
+        mv_      = detail::SelectFloatMv(options.arch, compute_dtype, packed_, nb_, 8, perm_inner_);
         config0_ = ActivationConfig(activation0_);
         config1_ = ActivationConfig(activation1_);
         unary0_  = detail::SelectUnary2D(options.arch, compute_dtype, config0_.op);
@@ -240,7 +192,7 @@ class SpineSEModuleDispatch final : public ComputeDispatch {
     const std::string               activation0_, activation1_;
     const bool                      packed_, perm_inner_;
     const int64_t                   bytes_;
-    MVFunction                      mv_{ nullptr };
+    detail::Mv                      mv_{ nullptr };
     detail::ReduceFunction          reduce_{ nullptr };
     detail::QuantizedReduceFunction quantized_reduce_{ nullptr };
     detail::Quantize2DFunction      quantize_{ nullptr };

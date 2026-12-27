@@ -744,7 +744,7 @@ INT8 HP 准入检查必须证明每个通道的缩放因子以及完整折叠后
 它沿用已有的 MMT4D DEQUANT 路径，保留可观察的 DQ 和实数输出。
 存在输出 Q 时，Conv1D 和 Conv3D 复用经过验证的同一个 Conv 绑定器及常量偏置折叠逻辑。若编码、累加范围或激活边界不受支持，则保留显式 Q/DQ。
 Conv2D 沿用原有的整数输出和 HP 准入规则。
-Direct1D 统一复用 `1xKW` `spe_direct_conv2d_quantize_channel` 内核，为 K1（KW3/5/7/11、D1）与 K3（`kw >= 2`, `dilation ∈ [1, 16]`）的 INT8/FP32/FP16 输出做特化，符合 DW/GDW 条件的卷积仍优先使用专用内核。其三维算子定义和准备好的六维权重仍显式保留。Direct2D（K1 3x3 s1/s2、K3 3x3 s1/s2 与 7x7 s2）同样支持 INT8 REQUANT 及 FP32/FP16 DEQUANT。
+Direct1D 统一复用 `1xKW` `spe_direct_conv2d_quantize_v2` 内核，为 K1（KW3/5/7/11、D1）与 K3（`KW ∈ {3, 5, 7, 11}`, `dilation ∈ [1, 16]`）的 INT8/FP32/FP16 输出做特化，符合 DW/GDW 条件的卷积仍优先使用专用内核。其三维算子定义和准备好的六维权重仍显式保留。Direct2D（K1 3x3 s1/s2、K3 3x3 s1/s2 与 7x7 s2）同样支持 INT8 REQUANT 及 FP32/FP16 DEQUANT。
 下游 TileCompiler 一维 lowering 的支持边界不变。
 
 ### 规范化的原生注册表与池化执行

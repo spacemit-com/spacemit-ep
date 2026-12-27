@@ -295,12 +295,18 @@ TEST(SpeKernelArtifactsTest, ConvPackAndDirectConvDispatch) {
     EXPECT_THROW(SelectSpeDirectConv2dQuantizeNs(scalar, i8, f32, 16, 32, 16, 3, 3, 1, 1, EPILOGUE_TYPE_NONE),
                  std::invalid_argument);
 
-    // Generalized K3 1xKW (kw >= 2) DirectConv supports DEQUANT (FP32/FP16) and REQUANT via 2D interface,
+    // Fixed K3 1xKW DirectConv supports DEQUANT (FP32/FP16) and REQUANT via 2D interface,
     // and pack-slide inventory checks v2 layouts without a separate shuffle artifact.
     EXPECT_TRUE(SupportsSpePackSlide(1, 8, 8));
     EXPECT_TRUE(SupportsSpePackSlide(1, 16, 16));
     EXPECT_FALSE(SupportsSpePackSlide(1, 16, 32));
-    for (int kw : { 2, 3, 5, 7, 11, 19 }) {
+    for (int kw : { 2, 4, 13, 19 }) {
+        for (auto target : { ime2, scalar }) {
+            EXPECT_FALSE(SupportsSpeDirectConv2d(target, i8, f32, 16, 32, 16, 1, kw, 1, 1,
+                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT));
+        }
+    }
+    for (int kw : { 3, 5, 7, 11 }) {
         for (int out_dt : { f32, f16 }) {
             ExpectNs(SelectSpeDirectConv2dQuantizeNs(ime2, i8, out_dt, 16, 32, 16, 1, kw, 1, 1,
                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT),

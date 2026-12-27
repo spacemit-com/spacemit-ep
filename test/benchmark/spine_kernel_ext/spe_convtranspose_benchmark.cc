@@ -11,6 +11,8 @@
 #include <type_traits>
 #include <vector>
 
+using mlir::speir::spekernel_ext::Panel;
+
 namespace ext    = mlir::speir::spekernel_ext;
 namespace kernel = mlir::speir::spekernel;
 
@@ -69,14 +71,15 @@ template <typename T, bool RVV> void PackWeight(benchmark::State & state, int64_
     constexpr int64_t IC = 67, NB = 32, KB = 8;
     const int64_t     count = kh * kw * ((c + NB - 1) / NB) * ((IC + KB - 1) / KB) * NB * KB;
     std::vector<T>    weight(IC * c * kh * kw, static_cast<T>(0.125f)), packed(count), ref(count);
-    ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<T, NB, KB, true>(weight.data(), ref.data(), IC, c, kh, kw, 1);
+    ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, NB, KB, true>>(
+        weight.data(), Panel<T, NB, KB, true>(ref.data()), IC, c, kh, kw, 1);
     auto run = [&]() {
         if constexpr (RVV) {
-            ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<T, NB, KB, true>(weight.data(), packed.data(), IC, c, kh,
-                                                                              kw, 1);
+            ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, NB, KB, true>>(
+                weight.data(), Panel<T, NB, KB, true>(packed.data()), IC, c, kh, kw, 1);
         } else {
-            ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<T, NB, KB, true>(weight.data(), packed.data(), IC, c,
-                                                                                 kh, kw, 1);
+            ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, NB, KB, true>>(
+                weight.data(), Panel<T, NB, KB, true>(packed.data()), IC, c, kh, kw, 1);
         }
     };
     run();

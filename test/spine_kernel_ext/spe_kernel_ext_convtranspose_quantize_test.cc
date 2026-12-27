@@ -12,6 +12,8 @@
 
 #include "spe_kernel_ext.h"
 
+using mlir::speir::spekernel_ext::Panel;
+
 namespace {
 namespace ext = mlir::speir::spekernel_ext;
 using Pair    = std::array<int64_t, 2>;
@@ -145,10 +147,10 @@ TEST(ConvTransposeQuantizedPack, GroupsAndBothChannelTailsRemainIndependent) {
         constexpr bool    UseRvv = decltype(rvv_tag)::value;
         constexpr int64_t G = 2, IC = 34, OC = 70, KH = 2, KW = 3, NB = 32, KB = 16;
         constexpr int64_t ICG = IC / G, OCG = OC / G, NC = 2, KC = 2;
-        auto              pack_fn = &ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<int8_t, NB, KB, false>;
+        auto              pack_fn = &ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, NB, KB>>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            pack_fn = &ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<int8_t, NB, KB, false>;
+            pack_fn = &ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, NB, KB>>;
         }
 #endif
         std::vector<int8_t> weight(IC * OCG * KH * KW);
@@ -168,7 +170,7 @@ TEST(ConvTransposeQuantizedPack, GroupsAndBothChannelTailsRemainIndependent) {
                 }
             }
         }
-        pack_fn(weight.data(), actual.data(), IC, OC, KH, KW, G);
+        pack_fn(weight.data(), Panel<int8_t, NB, KB>(actual.data()), IC, OC, KH, KW, G);
         EXPECT_EQ(actual, expected);
         EXPECT_EQ(weight, before);
     });

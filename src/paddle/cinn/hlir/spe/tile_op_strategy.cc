@@ -335,6 +335,11 @@ std::string SpePackOutViewType(int64_t elem_bytes, int64_t mb, int64_t kb, bool 
            ">, mlir::speir::" + std::string(perm_outer ? "ColMajor" : "RowMajor") + ">";
 }
 
+std::string SpePanelViewType(const std::string & dtype,int64_t rows,int64_t cols,bool transposed) {
+    return "mlir::speir::PackedPtr<"+dtype+", mlir::speir::"+(transposed?"Tile2D_T<":"Tile2D<")+
+      std::to_string(rows)+", "+std::to_string(cols)+">>";
+}
+
 std::string SpeMmt4dLhsViewType(const std::string & dtype, int64_t mb, int64_t kb) {
     return "mlir::speir::ConstPackedPtr<" + dtype + ", mlir::speir::Tile2D<" + std::to_string(mb) + ", " +
            std::to_string(kb) + ">>";

@@ -62,8 +62,15 @@ inline vint32m2_t DotInt8Panel(const int8_t * x, const int8_t * w, int64_t k) {
 
 }  // namespace
 
-template <typename Lhs, typename Rhs, typename Out, size_t nb, size_t kb, size_t epilogue_type, bool perm_inner>
-void spe_mv(void * vec, void * weight, void * bias, void * out, int64_t k, int64_t m, void * epilogue) {
+template <class V, class W, class Out, size_t epilogue_type>
+typename MvSignature<V, W>::type
+spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue) {
+    using Lhs           = typename V::raw_elem_t;
+    using Rhs           = typename W::raw_elem_t;
+    constexpr size_t nb = W::logical_tile_r, kb = W::logical_tile_c;
+    constexpr bool   perm_inner = !spekernel::is_row_major_tile<W>;
+    const auto *     vec        = vec_view.data();
+    const auto *     weight     = weight_view.data();
     static_assert(std::is_same_v<Lhs, int8_t> && std::is_same_v<Rhs, int8_t>);
     static_assert(nb == kInt8NB && kb == kInt8KB && !perm_inner);
     if (m <= 0) {

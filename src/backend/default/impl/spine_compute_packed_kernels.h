@@ -7,6 +7,16 @@
 
 namespace spacemit::operator_impl::detail {
 
+using Mv = void (*)(const void *, const void *, const void *, void *, int64_t, int64_t, void *);
+Mv SelectFloatMv(uint64_t arch, DLDataType dtype, bool packed, int64_t nb, int64_t kb, bool perm_inner);
+mlir::speir::spekernel::spe_direct_conv2d_function_def SelectDirectKernel(uint64_t                   arch,
+                                                                          DLDataType                 input,
+                                                                          DLDataType                 output,
+                                                                          const std::array<int, 3> & block,
+                                                                          const std::array<int, 2> & kernel,
+                                                                          const std::array<int, 2> & strides,
+                                                                          size_t                     flags);
+
 mlir::speir::spekernel::spe_mmt4d_function_def SelectMmt4dKernel(uint64_t   arch,
                                                                  DLDataType input_type,
                                                                  DLDataType output_type,

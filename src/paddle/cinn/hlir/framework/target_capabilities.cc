@@ -391,11 +391,12 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
     if (rank == 1) {
         const bool narrow = k1 && (dequant || requant) && dilations[0] == 1;
         const bool wide =
-            k3 && (dequant || requant) && kernel_size[0] >= 2 && dilations[0] >= 1 && dilations[0] <= 16;
+            k3 && (dequant || requant) && dilations[0] >= 1 && dilations[0] <= 16;
         if ((!narrow && !wide) || strides[0] != 1) return std::nullopt;
     } else {
         if (!(k1 && (requant || dequant)) && !(k3 && (requant || dequant || half))) return std::nullopt;
-        // Keep K5S1 on ordinary MMT4D, even on kits exporting IME2 Direct.
+        // Keep the existing 2-D graph policy independent of the wider kernel inventory.
+        if (k1 && kernel_size[0] != 3) return std::nullopt;
         if (kernel_size[0] != kernel_size[1] || strides[0] != strides[1] || kernel_size[0] == 5 ||
             dilations[0] != 1 || dilations[1] != 1) return std::nullopt;
     }
@@ -409,7 +410,7 @@ std::optional<DirectConvCapability> QueryDirectConvCapability(const TargetCapabi
     const auto epilogue = requant ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT :
                           dequant ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
     // Both narrow (K1) and wide (K3) rank-one DirectConv use the unified
-    // [1, KW] spe_direct_conv2d_quantize_channel interface.
+    // [1, KW] spe_direct_conv2d_quantize_v2 interface.
     if (!backends::SupportsSpeDirectConv2d(caps.KernelTarget(), input, out, tile.mb, tile.nb, tile.kb,
                                            rank == 1 ? 1 : kernel_size[0], kernel_size.back(),
                                            rank == 1 ? 1 : strides[0], strides.back(), epilogue)) {

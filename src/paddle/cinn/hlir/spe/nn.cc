@@ -1542,11 +1542,11 @@ ir::stmt::BlockRef LowerConv2dExpandIm2colMmt4d(const OpTileInvocation & invocat
 
 // Direct conv2d (pd_op.conv2d_direct, fp16 / ime2 / vlen1024 / 3x3 / s1 / d1).
 // Four nested tile loops over the output (n → oh → wi → ocb); the innermost
-// body is the three-call sequence spe_direct_conv2d needs:
+// body is the three-call sequence spe_direct_conv2d_v2 needs:
 //
 //   spe_memcpy2d(packed_w @ ocb block -> weight_tcm)   // [kc,kh,kw,nb,kb]
-//   spe_conv2d_direct_pack(input -> pack_tcm)          // [kh,mc,kc,mb,kb]
-//   spe_direct_conv2d(pack_tcm, weight_tcm -> out)
+//   spe_direct_conv2d_pack(input -> pack_tcm)          // [kh,mc,kc,mb,kb]
+//   spe_direct_conv2d_v2(pack_tcm, weight_tcm -> out)
 //
 // Direct conv keeps kh/kw as independent sliding dims (reduction k = ic), so
 // the feature is packed (not im2col'd) into the A layout [kh,mc,kc,mb,kb] and
@@ -1605,7 +1605,7 @@ ir::stmt::BlockRef LowerConv2dDirect(const OpTileInvocation & invocation, const 
     // blocks (s1: mr=16, s2: mr=8) and, for EACH such block, reads `mc_window`
     // consecutive packed column-blocks starting at that block's own index:
     //
-    //     a_ptr = feature + (m_index / mr) * mc_stride      // spe_direct_conv2d
+    //     a_ptr = feature + (m_index / mr) * mc_stride      // spe_direct_conv2d_v2
     //
     // So the pack must cover the LAST output block's window too, not just the
     // first one's. With `m_blocks` output blocks the highest packed block touched
@@ -1862,14 +1862,14 @@ ir::stmt::BlockRef LowerConv2dDirect(const OpTileInvocation & invocation, const 
         // and rows are filled by the existing pack kernel instead of read from
         // another worker's unowned data. Starts are relative to first valid input.
         const ir::Expr direct_pack_call = MakeSpeCall(
-            "spe_conv2d_direct_pack", { window.base, ir::Expr(pack_tcm), MakeSpeArray({ WindowReadableH(window), WindowReadableW(window) }),
+            "spe_direct_conv2d_pack", { window.base, MakeSpePackedView(ir::Expr(pack_tcm),ir::Expr(int64_t(0)),SpePanelViewType(dtype,mb,kb,false)), MakeSpeArray({ WindowReadableH(window), WindowReadableW(window) }),
                                         MakeSpeArray({ window.stride_h_elements, window.stride_w_elements }), MakeSpeArray({ window.start_h, window.start_w }),
                                         MakeSpeArray({ ir::Expr(pack_rows), ir::Expr(mc), ir::Expr(kc) }), ir::Expr(int64_t(0)), ir::Expr(int64_t(0)), ir::Expr(ic), PadFillArgument(padf) },
             { ir::Expr(pack_tcm) },
             { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype },
               { "spe.mb", static_cast<int>(mb) }, { "spe.kb", static_cast<int>(kb) } });
 
-        // --- compute: spe_direct_conv2d(pack_tcm, weight_tcm -> out) ---
+        // --- compute: spe_direct_conv2d_v2(pack_tcm, weight_tcm -> out) ---
         // The direct kernel's H loop slides over the packed input-row slab, so
         // one call may cover the H macro step selected by the access cost.
         const int epilogue = static_cast<int>(conv.epilogue());
@@ -1916,12 +1916,12 @@ ir::stmt::BlockRef LowerConv2dDirect(const OpTileInvocation & invocation, const 
                 ir::Mul::Make(ConvGroupWeightBlock(c_global, group_index, group_plan.geometry, nb),
                               ir::Expr(kc * kh * kw * nb * kb)));
         const ir::Expr direct_conv2d_call = MakeSpeCall(
-            quant.enabled ? "spe_direct_conv2d_quantize_channel" : "spe_direct_conv2d",
-            { ir::Expr(pack_tcm), ir::Expr(int64_t(0)),
+            quant.enabled ? "spe_direct_conv2d_quantize_v2" : "spe_direct_conv2d_v2",
+            { MakeSpePackedView(ir::Expr(pack_tcm),ir::Expr(int64_t(0)),SpeMmt4dLhsViewType(dtype,mb,kb)),
               MakeSpeArray({ ir::Expr(int64_t(0)), ir::Expr(mc * kc * mb * kb * elem_bytes), ir::Expr(kc * mb * kb * elem_bytes), ir::Expr(mb * kb * elem_bytes) }),
-              weight_base, weight_offset_bytes,
+              MakeSpePackedView(weight_base,weight_offset_bytes,SpeMmt4dRhsViewType(dtype,nb,kb,false)),
               MakeSpeArray({ ir::Expr(kc * kh * kw * nb * kb * elem_bytes), ir::Expr(kh * kw * nb * kb * elem_bytes), ir::Expr(kw * nb * kb * elem_bytes), ir::Expr(nb * kb * elem_bytes) }),
-              ir::Expr(out), out_offset_bytes,
+              MakeSpePackedView(ir::Expr(out),out_offset_bytes,SpeMmt4dOutViewType(out_dtype)),
               MakeSpeArray({ ir::Mul::Make(out_view.strides_elements[n_axis], ir::Expr(out_bytes)),
                              ir::Mul::Make(out_view.strides_elements[h_axis], ir::Expr(out_bytes)),
                              ir::Mul::Make(out_view.strides_elements[w_axis], ir::Expr(out_bytes)) }),
@@ -3524,15 +3524,15 @@ ir::stmt::BlockRef LowerSoftmax(const OpTileInvocation & invocation, const TileL
 }
 
 // Squeeze-and-excitation module: GAP over the full spatial plane once per batch,
-// then two 1x1 FCs (spe_mv) separated by a Swish, a Sigmoid, and a per-pixel
+// then two 1x1 FCs (spe_mv_v2) separated by a Swish, a Sigmoid, and a per-pixel
 // broadcast multiply. The scale vector is computed per batch into scratch; only
 // the final mul iterates the (tiled) spatial plane.
 //
 //   worker_prepare, for b in owned batches:
 //     spekernel_ext::spe_reduce_nc<..., ReduceMean>(x[b], -> scale[C]) # GAP
-//     spe_mv(scale, W0, B0, -> hidden[c0])          # FC1
+//     spe_mv_v2(scale, W0, B0, -> hidden[c0])          # FC1
 //     spe_unary(swish, hidden -> hidden)
-//     spe_mv(hidden, W1, B1, -> scale[c1])          # FC2
+//     spe_mv_v2(hidden, W1, B1, -> scale[c1])          # FC2
 //     spe_unary(sigmoid, scale -> scale)
 //     persist scale in attention[b - worker_batch_begin]
 //   tile_inner, for b, h, w in tile:
@@ -3685,8 +3685,9 @@ ir::stmt::BlockRef LowerSEModule(const OpTileInvocation & invocation, const Tile
     // FC1: scale[C] @ W0 -> hidden[c0]. The weight streams from its constant
     // buffer in either layout (nb/kb carry the blocking facts).
     const ir::Expr mv1 = MakeSpeCall(
-                       "spe_mv",
-                       { ir::Expr(temp_vec), ParameterPointer(invocation, 1), ParameterPointer(invocation, 2), ir::Expr(temp_h), ir::Expr(C), ir::Expr(c0),
+                       "spe_mv_v2",
+                       { MakeSpePackedView(ir::Expr(temp_vec), ir::Expr(int64_t(0)),SpeMmt4dLhsViewType(dtype,1,1)),
+                         MakeSpePackedView(ParameterPointer(invocation, 1),ir::Expr(int64_t(0)),SpeMmt4dRhsViewType(dtype,mv_nb,mv_kb,mv_perm_inner)), ParameterPointer(invocation, 2), ir::Expr(temp_h), ir::Expr(C), ir::Expr(c0),
                          ir::Expr(int64_t(0)) },
                        { ir::Expr(temp_h) },
                        { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.epilogue_type", static_cast<int>(EPILOGUE_TYPE_NONE) },
@@ -3709,8 +3710,9 @@ ir::stmt::BlockRef LowerSEModule(const OpTileInvocation & invocation, const Tile
     // Floating FC2 writes its persistent attention row directly. QDQ reuses
     // the fp16 vector before quantizing it into the persistent int8 row.
     const ir::Expr mv2 = MakeSpeCall(
-                       "spe_mv",
-                       { ir::Expr(temp_h), ParameterPointer(invocation, 3), ParameterPointer(invocation, 4), excite_vector, ir::Expr(c0), ir::Expr(c1),
+                       "spe_mv_v2",
+                       { MakeSpePackedView(ir::Expr(temp_h), ir::Expr(int64_t(0)),SpeMmt4dLhsViewType(dtype,1,1)),
+                         MakeSpePackedView(ParameterPointer(invocation, 3),ir::Expr(int64_t(0)),SpeMmt4dRhsViewType(dtype,mv_nb,mv_kb,mv_perm_inner)), ParameterPointer(invocation, 4), excite_vector, ir::Expr(c0), ir::Expr(c1),
                          ir::Expr(int64_t(0)) },
                        { excite_vector },
                        { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.epilogue_type", static_cast<int>(EPILOGUE_TYPE_NONE) },

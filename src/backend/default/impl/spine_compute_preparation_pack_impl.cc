@@ -9,8 +9,9 @@
 
 namespace spacemit::operator_impl {
 namespace {
-namespace ext = mlir::speir::spekernel_ext::scalar;
-namespace sk  = mlir::speir::spekernel;
+namespace kernels = mlir::speir::spekernel_ext;
+namespace ext     = mlir::speir::spekernel_ext::scalar;
+namespace sk      = mlir::speir::spekernel;
 using core::SpineDims;
 
 class SpinePreparationPackDispatch final : public ComputeDispatch {
@@ -161,33 +162,39 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
 
     template <typename T, size_t NB, size_t KB, bool Perm> void SelectTranspose(uint64_t arch) {
         using namespace cinn::backends;
-        const int  dtype  = static_cast<int>(std::is_same_v<T, float>  ? SpeKernelDType::kFloat32 :
-                                             std::is_same_v<T, int8_t> ? SpeKernelDType::kInt8 :
-                                                                         SpeKernelDType::kFloat16);
-        const auto ns     = SelectSpeConv2dTransposeMmt4dPackWeightNs(arch, dtype, NB, KB, Perm);
-        auto       kernel = mlir::speir::spekernel_ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<T, NB, KB, Perm>;
+        const int  dtype = static_cast<int>(std::is_same_v<T, float>  ? SpeKernelDType::kFloat32 :
+                                            std::is_same_v<T, int8_t> ? SpeKernelDType::kInt8 :
+                                                                        SpeKernelDType::kFloat16);
+        const auto ns    = SelectSpeConv2dTransposeMmt4dPackWeightNs(arch, dtype, NB, KB, Perm);
+        auto       kernel =
+            mlir::speir::spekernel_ext::scalar::spe_conv2d_transpose_mmt4d_pack_weight<kernels::Panel<T, NB, KB, Perm>>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if (ns.arch == SpeKernelArch::kRvv) {
-            kernel = mlir::speir::spekernel_ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<T, NB, KB, Perm>;
+            kernel = mlir::speir::spekernel_ext::rvv::spe_conv2d_transpose_mmt4d_pack_weight<
+                kernels::Panel<T, NB, KB, Perm>>;
         }
 #endif
         SPINE_EXPECT(ns.arch == SpeKernelArch::kScalar || ns.arch == SpeKernelArch::kRvv,
                      "ConvTranspose preparation artifact unavailable");
         function_ = [this, kernel](void * input, void * output) {
-            kernel(static_cast<const T *>(input), static_cast<T *>(output), ic_, oc_, kh_, kw_, groups_);
+            kernel(static_cast<const T *>(input), kernels::Panel<T, NB, KB, Perm>::from_raw(output), ic_, oc_, kh_, kw_,
+                   groups_);
         };
     }
 
     template <typename T, size_t NB, size_t KB, bool Perm> void SelectConv() {
         function_ = [this](void * input, void * output) {
-            ext::spe_conv2d_mmt4d_pack_weight<T, NB, KB, Perm>(input, output, ic_, kh_, kw_, oc_, groups_, 0, nc_,
-                                                               nullptr);
+            ext::spe_conv2d_mmt4d_pack_weight<kernels::Panel<T, NB, KB, Perm>>(
+                static_cast<const T *>(input), kernels::Panel<T, NB, KB, Perm>::from_raw(output), ic_, kh_, kw_, oc_,
+                groups_, 0, nc_, nullptr);
         };
     }
 
     template <typename T, size_t NB, size_t KB> void SelectDirect() {
         function_ = [this](void * input, void * output) {
-            ext::spe_conv2d_direct_pack_weight<T, NB, KB>(input, output, oc_, ic_, kh_, kw_, groups_, 0, nc_, nullptr);
+            ext::spe_direct_conv2d_pack_weight<kernels::Panel<T, NB, KB>>(static_cast<const T *>(input),
+                                                                          kernels::Panel<T, NB, KB>::from_raw(output),
+                                                                          oc_, ic_, kh_, kw_, groups_, 0, nc_, nullptr);
         };
     }
 
@@ -257,13 +264,15 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         } else if (ic_expand_) {
             if (dtype_ == core::dtype::kInt8 && nb_ == 16 && kb_ == 8 && !perm_) {
                 function_ = [this](void * input, void * output) {
-                    ext::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 16, 8, false>(
-                        input, output, ic_, ic_expand_, kh_, kw_, kw_expand_, oc_, 0, nc_, nullptr);
+                    ext::spe_conv2d_expand_mmt4d_pack_weight<kernels::Panel<int8_t, 16, 8>>(
+                        static_cast<const int8_t *>(input), kernels::Panel<int8_t, 16, 8>::from_raw(output), ic_,
+                        ic_expand_, kh_, kw_, kw_expand_, oc_, 0, nc_, nullptr);
                 };
             } else if (dtype_ == core::dtype::kInt8 && nb_ == 32 && kb_ == 16 && !perm_) {
                 function_ = [this](void * input, void * output) {
-                    ext::spe_conv2d_expand_mmt4d_pack_weight<int8_t, 32, 16, false>(
-                        input, output, ic_, ic_expand_, kh_, kw_, kw_expand_, oc_, 0, nc_, nullptr);
+                    ext::spe_conv2d_expand_mmt4d_pack_weight<kernels::Panel<int8_t, 32, 16>>(
+                        static_cast<const int8_t *>(input), kernels::Panel<int8_t, 32, 16>::from_raw(output), ic_,
+                        ic_expand_, kh_, kw_, kw_expand_, oc_, 0, nc_, nullptr);
                 };
             }
         } else if (nb_ == 1 && kb_ == 1 && dtype_ == core::dtype::kFloat32 && !perm_) {

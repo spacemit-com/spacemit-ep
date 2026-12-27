@@ -5,16 +5,21 @@
 #include "spe_kernel_ext_common_inner.h"
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 
 namespace mlir::speir::spekernel_ext::rvv {
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_transpose_mmt4d_pack_weight(const T * weight,
-                                            T *       packed,
-                                            int64_t   ic,
-                                            int64_t   oc,
-                                            int64_t   kh,
-                                            int64_t   kw,
-                                            int64_t   group) {
+template <class Dst>
+void spe_conv2d_transpose_mmt4d_pack_weight(const typename Dst::raw_elem_t * weight,
+                                            Dst                              dst,
+                                            int64_t                          ic,
+                                            int64_t                          oc,
+                                            int64_t                          kh,
+                                            int64_t                          kw,
+                                            int64_t                          group) {
+    using T             = typename Dst::raw_elem_t;
+    constexpr size_t nb = Dst::logical_tile_r, kb = Dst::logical_tile_c;
+    auto *           packed     = dst.data();
+    constexpr bool   perm_inner = !spekernel::is_row_major_tile<Dst>;
     if (ic <= 0 || oc <= 0 || kh <= 0 || kw <= 0) {
         return;
     }
@@ -37,6 +42,22 @@ void spe_conv2d_transpose_mmt4d_pack_weight(const T * weight,
                             } else {
                                 detail::Zero(out + ki * nb, nb);
                             }
+                        }
+                    } else if constexpr (std::is_same_v<T, int8_t>) {
+                        const int64_t valid = std::min<int64_t>(kb, icg - k * kb);
+                        const int64_t rows  = std::min<int64_t>(nb, ocg - n * nb);
+                        // Clear the entire K-tail tile once. With a complete K block
+                        // only the unused output-channel rows need initialization.
+                        if (valid < static_cast<int64_t>(kb)) {
+                            std::memset(out, 0, nb * kb);
+                        } else {
+                            for (int64_t ni = rows; ni < static_cast<int64_t>(nb); ++ni) {
+                                std::memset(out + ni * kb, 0, kb);
+                            }
+                        }
+                        for (int64_t ni = 0; ni < rows; ++ni) {
+                            detail::CopyStrided(weight + ((g * icg + k * kb) * ocg + n * nb + ni) * taps + t,
+                                                out + ni * kb, valid, ocg * taps);
                         }
                     } else {
                         const int64_t valid = std::min<int64_t>(kb, icg - k * kb);
@@ -85,20 +106,10 @@ void spe_conv2d_transpose_finalize(const float *          acc,
     }
 }
 
-template void spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 32, 16, false>(const int8_t *,
-                                                                            int8_t *,
-                                                                            int64_t,
-                                                                            int64_t,
-                                                                            int64_t,
-                                                                            int64_t,
-                                                                            int64_t);
-template void spe_conv2d_transpose_mmt4d_pack_weight<int8_t, 16, 8, false>(const int8_t *,
-                                                                           int8_t *,
-                                                                           int64_t,
-                                                                           int64_t,
-                                                                           int64_t,
-                                                                           int64_t,
-                                                                           int64_t);
+template decltype(spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>)
+    spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>;
+template decltype(spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 16, 8>>)
+    spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 16, 8>>;
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 32, false)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 32, true)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 16, true)

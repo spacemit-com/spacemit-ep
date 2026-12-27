@@ -34,7 +34,6 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
             SPINE_THROW_INVALID_ARGUMENT("Stage2 direct packed weight shape mismatch");
         }
         TensorBytes(inputs[1]);
-        const auto &             type = detail::PointwiseType(inputs[0].dtype);
         const std::array<int, 3> block{ int(c.mb), int(c.nb), int(c.kb) };
         const std::array<int, 2> kernel{ int(c.kernel[0]), int(c.kernel[1]) };
         const std::array<int, 2> strides{ int(c.strides[0]), int(c.strides[1]) };
@@ -67,13 +66,9 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
         selected.compact_rows = (narrow && quantized && k3 && s2) || (wide && !quantized && k3 && (s1 || s2));
         if (quantized) {
             SPINE_EXPECT(item.HasInput(6) && item.HasInput(7), "Conv2D Direct requires prepared scale and correction");
-            selected.kernel = sk::get_spe_direct_conv2d_quantize_channel_function(
-                options.arch, type, type, detail::PointwiseType(output.dtype), block, 1, kernel, strides, { 1, 1 },
-                flags);
-        } else {
-            selected.kernel = sk::get_spe_direct_conv2d_function(options.arch, type, type, type, block, 1, kernel,
-                                                                 strides, { 1, 1 }, flags);
         }
+        selected.kernel =
+            detail::SelectDirectKernel(options.arch, inputs[0].dtype, output.dtype, block, kernel, strides, flags);
         if (!selected.kernel || !detail::ResolveDirectPacking(inputs[0], options, selected)) {
             SPINE_THROW_INVALID_ARGUMENT("Stage2 direct artifact unavailable");
         }

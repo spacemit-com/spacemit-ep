@@ -26,6 +26,8 @@
 
 #include <gtest/gtest.h>
 
+using mlir::speir::spekernel_ext::Panel;
+
 namespace spacemit::test {
 namespace {
 
@@ -795,10 +797,14 @@ TEST(DefaultLstm, DirectPackedFp16LayoutsMatchUnpackedWithAndWithoutTcm) {
     auto                 r_t     = MakeTensor(kF16, { 4 * kH, kH }, r_vals);
     std::vector<uint8_t> r_ime2_bytes(static_cast<size_t>(4 * kNc * kKc * kNb * kKb * sizeof(_spe_fp16_)), 0);
     std::vector<uint8_t> r_rvv_bytes(r_ime2_bytes.size(), 0);
-    mlir::speir::spekernel_ext::scalar::spe_conv2d_mmt4d_pack_weight<_spe_fp16_, kNb, kKb, false>(
-        r_t.bytes.data(), r_ime2_bytes.data(), kH, 1, 1, 4 * kH, 4, 0, kNc, nullptr);
-    mlir::speir::spekernel_ext::scalar::spe_conv2d_mmt4d_pack_weight<_spe_fp16_, kNb, kKb, true>(
-        r_t.bytes.data(), r_rvv_bytes.data(), kH, 1, 1, 4 * kH, 4, 0, kNc, nullptr);
+    mlir::speir::spekernel_ext::scalar::spe_conv2d_mmt4d_pack_weight<Panel<_spe_fp16_, kNb, kKb>>(
+        reinterpret_cast<const _spe_fp16_ *>(r_t.bytes.data()),
+        Panel<_spe_fp16_, kNb, kKb>::from_raw(static_cast<void *>(r_ime2_bytes.data())), kH, 1, 1, 4 * kH, 4, 0, kNc,
+        nullptr);
+    mlir::speir::spekernel_ext::scalar::spe_conv2d_mmt4d_pack_weight<Panel<_spe_fp16_, kNb, kKb, true>>(
+        reinterpret_cast<const _spe_fp16_ *>(r_t.bytes.data()),
+        Panel<_spe_fp16_, kNb, kKb, true>::from_raw(static_cast<void *>(r_rvv_bytes.data())), kH, 1, 1, 4 * kH, 4, 0,
+        kNc, nullptr);
 
     auto * ctx = pir::IrContext::Instance();
     pd::RegisterOperatorDialect();

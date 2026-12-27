@@ -19,11 +19,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
 
 #include "spe_kernel_ext.h"
+
+using mlir::speir::spekernel_ext::Panel;
 
 namespace ext = mlir::speir::spekernel_ext;
 
@@ -153,8 +156,8 @@ void RunMmt4d(int64_t oc, int64_t icg, int64_t kh, int64_t kw, int64_t group) {
     const int64_t  ncg = CeilDiv(ocg, static_cast<int64_t>(nb));
     std::vector<T> packed(static_cast<size_t>(group * ncg * CeilDiv(kh * kw * icg, static_cast<int64_t>(kb)) * nb * kb),
                           Sentinel<T>());
-    ext::scalar::spe_conv2d_mmt4d_pack_weight<T, nb, kb, perm_inner>(w.data(), packed.data(), icg, kh, kw, oc, group, 0,
-                                                                     ncg, &pad);
+    ext::scalar::spe_conv2d_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>(
+        w.data(), Panel<T, nb, kb, perm_inner>(packed.data()), icg, kh, kw, oc, group, 0, ncg, &pad);
     ExpectEqual(RefMmt4d<T, nb, kb, perm_inner>(w, oc, icg, kh, kw, group, pad), packed,
                 "mmt4d pack oc=" + std::to_string(oc) + " icg=" + std::to_string(icg) +
                     " group=" + std::to_string(group) + " perm=" + std::to_string(perm_inner));
@@ -171,14 +174,42 @@ void RunDirect(int64_t oc, int64_t icg, int64_t kh, int64_t kw, int64_t group) {
     const int64_t  ncg = CeilDiv(ocg, static_cast<int64_t>(nb));
     const int64_t  kc  = CeilDiv(icg, static_cast<int64_t>(kb));
     std::vector<T> packed(static_cast<size_t>(group * ncg * kc * kh * kw * nb * kb), Sentinel<T>());
-    ext::scalar::spe_conv2d_direct_pack_weight<T, nb, kb>(w.data(), packed.data(), oc, icg, kh, kw, group, 0, ncg,
-                                                          &pad);
+    ext::scalar::spe_direct_conv2d_pack_weight<Panel<T, nb, kb>>(w.data(), Panel<T, nb, kb>(packed.data()), oc, icg, kh,
+                                                                 kw, group, 0, ncg, &pad);
     ExpectEqual(
         RefDirect<T, nb, kb>(w, oc, icg, kh, kw, group, pad), packed,
         "direct pack oc=" + std::to_string(oc) + " icg=" + std::to_string(icg) + " group=" + std::to_string(group));
 }
 
 }  // namespace
+
+TEST(SpeConv2dPackWeightGroupTest, DirectSliceUsesLocalDestinationAndFullGroupPitch) {
+    using T              = _spe_fp16_;
+    constexpr int64_t nb = 32, kb = 8, groups = 2, oc = groups * (nb + 1), ic = kb + 1, kw = 11;
+    constexpr int64_t block = 2 * kw * nb * kb;
+    std::vector<T>    w(oc * ic * kw);
+    for (size_t i = 0; i < w.size(); ++i) {
+        w[i] = TestValue<T>(i);
+    }
+    const T        pad  = PadValue<T>();
+    const auto     full = RefDirect<T, nb, kb>(w, oc, ic, 1, kw, groups, pad);
+    std::vector<T> expected(full.size(), Sentinel<T>()), actual = expected;
+    for (int g = 0; g < groups; ++g) {
+        std::copy_n(full.data() + (g * 2 + 1) * block, block, expected.data() + g * 2 * block);
+    }
+    ext::scalar::spe_direct_conv2d_pack_weight(w.data(), Panel<T, nb, kb>(actual.data()), oc, ic, 1, kw, groups, 1, 1,
+                                               &pad);
+    ExpectEqual(expected, actual, "Direct nc_start=1");
+}
+
+TEST(SpeConv2dPackWeightGroupTest, PointwiseAndTapMajorLayoutsWithTwoTails) {
+    RunMmt4d<float, 16, 8, true>(38, 11, 1, 1, 2);
+    RunMmt4d<_spe_fp16_, 32, 8, false>(70, 9, 1, 1, 2);
+    RunMmt4d<int8_t, 16, 8, false>(38, 11, 1, 1, 2);
+    RunMmt4d<int8_t, 16, 8, false>(38, 11, 1, 3, 2);
+    RunDirect<int8_t, 16, 8>(38, 11, 7, 7, 2);
+    RunDirect<int8_t, 32, 16>(70, 17, 1, 11, 2);
+}
 
 // group == 1 is the pre-existing layout: the group blocked form must reduce to
 // it exactly, so no ungrouped model changes meaning.

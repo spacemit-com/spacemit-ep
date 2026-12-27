@@ -7,24 +7,25 @@ namespace mlir::speir::speoperator::deform_conv2d {
 namespace {
 namespace artifacts = cinn::backends;
 
-template <typename T, auto Kernel>
+template <typename T, int MB, auto Kernel>
 void PackTile(const void *                        x,
               const void *                        offsets,
               const spekernel_ext::DeformPack2D & geometry,
               int64_t                             first,
               int64_t                             rows,
               void *                              a) {
-    Kernel(static_cast<const T *>(x), static_cast<const T *>(offsets), geometry, first, rows, static_cast<T *>(a));
+    Kernel(static_cast<const T *>(x), static_cast<const T *>(offsets), geometry, first, rows,
+           spekernel_ext::Panel<T, MB, 8>::from_raw(a));
 }
 
 template <typename T, int MB> Pack Select(artifacts::SpeKernelArch arch) {
 #if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
     if (arch == artifacts::SpeKernelArch::kRvv) {
-        return PackTile<T, spekernel_ext::rvv::spe_deform_im2col_pack_2d<T, MB, 8>>;
+        return PackTile<T, MB, spekernel_ext::rvv::spe_deform_im2col_pack_2d<spekernel_ext::Panel<T, MB, 8>>>;
     }
 #endif
     return arch == artifacts::SpeKernelArch::kScalar ?
-               PackTile<T, spekernel_ext::scalar::spe_deform_im2col_pack_2d<T, MB, 8>> :
+               PackTile<T, MB, spekernel_ext::scalar::spe_deform_im2col_pack_2d<spekernel_ext::Panel<T, MB, 8>>> :
                nullptr;
 }
 }  // namespace

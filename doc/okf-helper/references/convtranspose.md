@@ -89,8 +89,8 @@ scalar::spe_col2im_2d_nc<float, float, 2, 2, 2, 2>(
   有符号 INT8 使用 `nb=32`、`kb=16`、`perm_inner=false`。INT8 权重要求对称量化且零点为零，这样打包后尾部的零仍表示实数零。
 
 ```cpp
-template <typename T, size_t nb, size_t kb, bool perm_inner>
-void spe_conv2d_transpose_mmt4d_pack_weight(const T* weight, T* packed,
+template<class Dst>
+void spe_conv2d_transpose_mmt4d_pack_weight(const typename Dst::raw_elem_t* weight, Dst packed,
     int64_t ic, int64_t oc, int64_t kh, int64_t kw, int64_t group);
 ```
 

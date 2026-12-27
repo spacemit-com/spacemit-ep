@@ -306,7 +306,7 @@ struct Conv2dDirectDecl {
     // The 2D [n, ocb] materialized schedule: the whole local window packs ONCE
     // into the full direct-conv A slab [packed_h, mc, kc, mb, kb] (input-row
     // slabs, one pack call above every loop), and the N loop re-runs only the
-    // weight staging + spe_direct_conv2d against the shared pack. Same
+    // weight staging + spe_direct_conv2d_v2 against the shared pack. Same
     // sum-view capacity contract as the im2col declarer's a_materialized: the
     // gate and footprints price the full pack plus the selected local RHS
     // footprint (zero for DDR) and the prepared constant set together.

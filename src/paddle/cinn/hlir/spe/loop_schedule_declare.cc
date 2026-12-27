@@ -1134,8 +1134,8 @@ Conv2dDirectDecl DeclareConv2dDirectSchedule(const ::paddle::dialect::Conv2dDire
     // --- 2D [n, ocb] materialization gate ----------------------------------
     // The whole local window may pack ONCE into the full direct-conv A slab
     // [packed_h, mc, kc, mb, kb] — input-row slabs, one
-    // spe_conv2d_direct_pack call above every loop — and the N loop re-runs
-    // only weight staging + spe_direct_conv2d against the shared pack. The
+    // spe_direct_conv2d_pack call above every loop — and the N loop re-runs
+    // only weight staging + spe_direct_conv2d_v2 against the shared pack. The
     // compute kernel already walks h x m internally (its a_ptr advances by
     // a_row_stride per output row and (m_index / mr) blocks per W block), so
     // the materialized call is the four-axis call with h_tile / m_tile set to
