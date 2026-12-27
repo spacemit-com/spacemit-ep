@@ -14,7 +14,8 @@ sources:
     resource: "https://github.com/spacemit-com/spacemit-ep/pull/29"
     title: "PR #29 的 Inception 和 ResNet18 对照"
 generated: {by: "codex/gpt-6", at: "2026-12-27T21:57:51+08:00"}
-status: draft
+verified: {by: "codex/gpt-6", at: "2026-12-27T22:00:39+08:00"}
+status: stable
 ---
 
 # 核心判断

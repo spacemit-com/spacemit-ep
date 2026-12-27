@@ -11,7 +11,8 @@ sources:
     resource: "SpacemiT-EP Git 11694078cde12128379f032a75cbb1114710eb84:doc/configuration_reference.md"
     title: 按 ONNX 算子类型排除分区候选
 generated: {by: "codex/gpt-6", at: "2026-12-27T21:56:12+08:00"}
-status: draft
+verified: {by: "codex/gpt-6", at: "2026-12-27T22:00:39+08:00"}
+status: stable
 ---
 
 # 核心判断

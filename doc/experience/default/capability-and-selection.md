@@ -14,7 +14,8 @@ sources:
     resource: "SpacemiT-EP Git 11694078cde12128379f032a75cbb1114710eb84:test/optimizer/conv_matmul_specialization_test.cc#L85-L200"
     title: 能力与图选择的独立断言
 generated: {by: "codex/gpt-6", at: "2026-12-27T21:56:12+08:00"}
-status: draft
+verified: {by: "codex/gpt-6", at: "2026-12-27T22:00:39+08:00"}
+status: stable
 ---
 
 # 核心判断

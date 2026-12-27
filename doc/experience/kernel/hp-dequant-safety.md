@@ -14,7 +14,8 @@ sources:
     resource: "SpacemiT-EP Git 11694078cde12128379f032a75cbb1114710eb84:doc/tile_compiler/qdq_representation.md#L315-L320"
     title: 反量化顺序与支持的分块
 generated: {by: "codex/gpt-6", at: "2026-12-27T21:57:51+08:00"}
-status: draft
+verified: {by: "codex/gpt-6", at: "2026-12-27T22:00:39+08:00"}
+status: stable
 ---
 
 # 核心判断
