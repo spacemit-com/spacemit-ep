@@ -82,8 +82,6 @@ class SpineGroupLoweringDriver {
         axis_role_map_ = std::move(axis_role_map);
     }
 
-    void SetDisableQuickGelu(bool disable_quick_gelu) { disable_quick_gelu_ = disable_quick_gelu; }
-
     /// Lower a clustered program: walk the top-level `pd_op.parallel_dispatch`
     /// ops and lower each region. The program is the single source of truth — no
     /// de-sugared group struct crosses this boundary. Final graph outputs retain
@@ -114,7 +112,6 @@ class SpineGroupLoweringDriver {
     uint32_t                       num_threads_{ 1 };
     utils::TaskPool *              pool_{ nullptr };  // borrowed; owned by the caller
     cinn::dialect::ir::AxisRoleMap axis_role_map_;
-    bool                           disable_quick_gelu_{ false };
 };
 
 }  // namespace cinn::hlir::framework

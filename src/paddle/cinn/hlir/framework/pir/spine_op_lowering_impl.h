@@ -167,8 +167,6 @@ class SpineOpLowererImpl : public OpLowererImplBase<OpLoweringGroupPtr> {
     /// value keeps the same name in every group.
     void SetValueNames(const SpineValueNames * names) { names_ = names; }
 
-    void SetDisableQuickGelu(bool disable_quick_gelu) { disable_quick_gelu_ = disable_quick_gelu; }
-
     /// Per-op lowering metadata (kernel writes, scratch views) used by the
     /// validation passes.
     const std::vector<TileOpLoweringMetadata> & GetTileOpMetadata() const { return tile_op_metadata_; }
@@ -258,7 +256,6 @@ class SpineOpLowererImpl : public OpLowererImplBase<OpLoweringGroupPtr> {
     // Per-store-tensor tiling (which axis is tiled and its extent), recorded by
     // the SPMD schedule for the later temp-buffer shrink.
     std::vector<TileOpLoweringMetadata>                    tile_op_metadata_;
-    bool                                                   disable_quick_gelu_{ false };
 };
 
 }  // namespace cinn::hlir::framework::pir

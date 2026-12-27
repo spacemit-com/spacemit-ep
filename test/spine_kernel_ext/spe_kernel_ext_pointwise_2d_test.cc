@@ -107,6 +107,39 @@ template <typename T, bool RVV> void RsqrtDomainBoundaries() {
     }
 }
 
+template <typename T, bool RVV> void GeluErfDefaultConfig() {
+    auto kernel = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::GeluErf>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (RVV) {
+        kernel = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::GeluErf>;
+    }
+#endif
+    std::array<T, 4> input{ T(-2), T(-1), T(1), T(2) }, output;
+    spe_unary_config config{};
+    for (int mode : { 0, 1 }) {
+        config.precision_mode = mode;
+        // Previously compiled EPCs can request mode 1 explicitly.
+        kernel(input.data(), 0, sizeof(input), output.data(), 0, sizeof(output), 1, input.size(),
+               mode ? &config : nullptr);
+        for (size_t i = 0; i < input.size(); ++i) {
+            const double x   = input[i];
+            const double ref = mode ? x / (1 + std::exp(-1.702 * x)) : 0.5 * x * std::erfc(-x / std::sqrt(2.0));
+            EXPECT_NEAR(ref, double(output[i]), sizeof(T) == 2 ? 1e-3 : 1e-6) << "mode = " << mode << ", x = " << x;
+        }
+    }
+}
+
+TEST(Pointwise2DScalar, GeluErfDefaultConfig) {
+    GeluErfDefaultConfig<float, false>();
+    GeluErfDefaultConfig<_spe_fp16_, false>();
+}
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+TEST(Pointwise2DRvv, GeluErfDefaultConfig) {
+    GeluErfDefaultConfig<float, true>();
+    GeluErfDefaultConfig<_spe_fp16_, true>();
+}
+#endif
+
 TEST(Pointwise2DScalar, RsqrtPreservesIeeeDomainBoundaries) {
     RsqrtDomainBoundaries<float, false>();
     RsqrtDomainBoundaries<_spe_fp16_, false>();

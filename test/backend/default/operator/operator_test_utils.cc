@@ -245,10 +245,9 @@ TensorMap RunGraph(std::unique_ptr<framework::SpineGraph> graph,
                    const TensorMap &                      initializers,
                    int64_t                                workers,
                    std::string_view                       expected_dispatch,
-                   int64_t                                dense_accuracy_level,
-                   bool                                   disable_quick_gelu) {
-    auto frames = RunGraphSequence(std::move(graph), { inputs }, initializers, workers, expected_dispatch,
-                                   dense_accuracy_level, disable_quick_gelu);
+                   int64_t                                dense_accuracy_level) {
+    auto frames =
+        RunGraphSequence(std::move(graph), { inputs }, initializers, workers, expected_dispatch, dense_accuracy_level);
     return std::move(frames.front());
 }
 
@@ -257,14 +256,12 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
                                         const TensorMap &                      initializers,
                                         int64_t                                workers,
                                         std::string_view                       expected_dispatch,
-                                        int64_t                                dense_accuracy_level,
-                                        bool                                   disable_quick_gelu) {
+                                        int64_t                                dense_accuracy_level) {
     AttachInitializers(*graph, initializers);
     backend::SpineExecutorConfiguration configuration;
     configuration.kind                              = backend::SpineImplBackendKind::kDefaultImpl;
     configuration.runtime.num_threads               = workers;
     configuration.default_impl.dense_accuracy_level = dense_accuracy_level;
-    configuration.default_impl.disable_quick_gelu   = disable_quick_gelu;
     const auto arch = SpineCoreArchID(spert::backend_info(configuration.runtime.backend_handle).core_arch_id);
     SpineCoreInfo::GetSpineCoreArchInfo(configuration.runtime.core_arch_info, arch);
     auto executor_owner = backend::CreateSpineGraphExecutor(std::move(graph), configuration);

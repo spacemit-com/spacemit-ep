@@ -1034,7 +1034,7 @@ Clip 配置显式携带最小值、最大值的标量 IR 表达式。
 运行时张量边界在自身视图的元素偏移处用 `Load` 读取，PIR Full 字面量边界使用带类型的标量属性，缺省边界使用无穷值。
 代码生成直接使用这些值，不附加隐式 `[0]`。
 
-- 量化调用点的实现选择写入 `spe_unary_config.precision_mode`（见上文和 [SPE 内核说明](spe_kernel.md#spe_unary)）；浮点 `GeluErf`（`approximate="none"`）缺省传入 `1`（QuickGelu），设 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 时回退到 `0`（精确 `GeluErf`）；其余浮点调用点保持 `0`。
+- `LowerElementwise` 为量化一元算子传入 `precision_mode = 1`，浮点一元算子传入 `0`，详见 [SPE 内核说明](spe_kernel.md#spe_unary)。
 - `hard_sigmoid`：将 PIR `slope/offset` 写入 `parameters.HardSigmoid.alpha/beta`。
 - `hard_swish` 显式写入固定的 `parameters.HardSigmoid={1/6, 0.5}`。
   该内核与 HardSigmoid 复用参数槽位。
@@ -1096,7 +1096,7 @@ Swish/HardSwish 同样生成 `spe_unary_2d_quantize`，传入四个边界参数�
 Swish 使用 alpha=1，HardSwish 使用 alpha=1/6 和 beta=0.5。
 所有**量化**一元调用点还请求库中的查表形式（`precision_mode = 1`）。
 库对每个 int8 编码值按算子自身的逐元素多项式求值一次，构造 256 项表后聚集查表，使 i8 → i8 调用点用约七分之一的内层循环指令得到逐位一致的输出。
-浮点 `GeluErf`（`approximate="none"`）缺省传 `1` 选择 QuickGelu，并可通过 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 切回 `0`（精确 `GeluErf`）；其余浮点调用点保持 `0`，因为该标记在浮点时选择两种不同的近似算法，不能保证以更低开销得到相同值。
+浮点 GELU 显式传入 `precision_mode = 0`。缺省或 `approximate="none"` 选择 `GeluErf`，`approximate="tanh"` 选择 `GeluTanh`。
 各算子字段语义见 [SPE 内核说明](spe_kernel.md#spe_unary)。编码参数不参与向量折叠。
 数据广播、halo 读取、物理字节偏移及标量侧单元素处理复用浮点遍历。浮点分支使用 `spe_binary_2d`/`spe_unary_2d`。
 各架构保留原有算术和舍入路径，此次迁移不以独立的再量化公式替代量化二元算术。

@@ -159,8 +159,7 @@ void spe_unary_2d(void *  in,
                     (1 + std::tanh(SpeGeluTanhConstants.SQRT_2_OVER_PI * (in_val + 0.044715 * std::pow(in_val, 3))));
 
             } else if constexpr (op == spe_unary_op::GeluErf) {
-                const int64_t precision_mode = unary_cfg ? unary_cfg->precision_mode : 1;
-                if (precision_mode == 1) {
+                if (unary_cfg && unary_cfg->precision_mode == 1) {
                     out_val = in_val / (1.0 + std::exp(-1.702 * in_val));
                 } else {
                     out_val = 0.5f * in_val * (1.0f + std::erff(in_val / std::sqrt(2.0)));

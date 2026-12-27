@@ -180,7 +180,7 @@ RVV 二维浮点 `GeluErf` 在 `precision_mode = 0` 下按标准 GELU 计算。F
 令 `a = |x|`，`Q(a) = erfc(a / √2) / 2`，负半轴返回 `x Q(a)`，正半轴返回 `x (1 − Q(a))`，避免在负半轴用接近 1 的数相减。
 内核将 `a` 限制在 13.5 以内用于求尾概率，指数缩放因子下溢时置零，最终乘数仍使用原始输入。
 用 `t = (a − 2.5) / (a + 2.5)` 映射到 `[−1, 11/16]`，取 10 个第一类切比雪夫根，在这些点插值 `(a + 2.5) exp(a²/2) Q(a)` 并转换到幂基，得到内核中的 9 次多项式系数。
-`precision_mode = 1` 或空配置仍走 QuickGELU。独立的 `Erf`、`GeluTanh` 和量化路径不使用此多项式。
+空配置也按标准 GELU 计算。为兼容旧 EPC，显式 `precision_mode = 1` 仍走 QuickGELU。独立的 `Erf`、`GeluTanh` 和量化路径不使用此多项式。
 
 u8 到 f16 及 i32 到 f16 的 Cast 实例按输入类型加载，scalar 和 RVV 构建逐元素使用相同的 binary16 转换。
 binary16 能精确表示所有 u8 值。

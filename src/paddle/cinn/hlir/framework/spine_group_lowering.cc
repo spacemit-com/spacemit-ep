@@ -779,7 +779,6 @@ SpineGroupLoweringResult SpineGroupLoweringDriver::LowerOneGroup(std::size_t ind
     pir::SpineOpLowererImpl op_lowerer(target_, num_threads_, buffers);
     op_lowerer.SetAxisRoleMap(&axis_role_map_);
     op_lowerer.SetValueNames(&names);
-    op_lowerer.SetDisableQuickGelu(disable_quick_gelu_);
     auto * op = const_cast<::pir::Operation *>(interface.dispatch);
     auto pd = op->dyn_cast<paddle::dialect::ParallelDispatchOp>();
     const auto & compute_ops = interface.compute_ops;
@@ -966,7 +965,6 @@ SpineGroupLoweringResults SpineGroupLoweringDriver::Run(const ::pir::Program * p
     pir::SpineOpLowererImpl init_lowerer(target_, num_threads_, buffers);
     init_lowerer.SetAxisRoleMap(&axis_role_map_);
     init_lowerer.SetValueNames(&names);
-    init_lowerer.SetDisableQuickGelu(disable_quick_gelu_);
     for (auto it = program->block()->begin(); it != program->block()->end(); ++it) {
         auto * op = &(*it);
         if (!op->isa<paddle::dialect::ModuleInitOp>()) {
