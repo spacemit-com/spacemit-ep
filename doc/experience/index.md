@@ -4,9 +4,9 @@ okf_version: "0.2"
 
 # EP 工程经验
 
-* [Default](default/) - 高秩形状的判别用例与协作执行的同步边界。
-* [Kernel](kernel/) - RVV 浮点累加的指令选择与数值反例。
-* [Debugging](debugging/) - 识别 A/B 实验中的运行库身份错误。
+* [Default](default/) - 算子准入、CPU 回退、算法选择与协作执行的同步边界。
+* [Kernel](kernel/) - RVV 指令与归约、半精度反量化准入及量化 MV 后处理。
+* [Debugging](debugging/) - 核对运行库身份、执行路径、版本差异与独立参考。
 
 # 维护
 
