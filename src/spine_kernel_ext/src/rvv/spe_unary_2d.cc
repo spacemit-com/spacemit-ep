@@ -7,6 +7,7 @@
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
 #include "spe_pointwise_rvv_utils.h"
+#include <cmath>
 #include <cstdint>
 #include <riscv_vector.h>
 #include <type_traits>
@@ -1363,15 +1364,19 @@ inline vfloat32m2_t Pow2Normal(vint32m2_t n, size_t vl) {
     return __riscv_vreinterpret_v_i32m2_f32m2(__riscv_vsll_vx_i32m2(__riscv_vadd_vx_i32m2(n, 127, vl), 23, vl));
 }
 
+enum class ExpResult { Exp, Expm1, HalfExp };
+
 // Reduce by the nearest multiple of ln(2). Keep expm1(r) separate from
 // the 1 so the n == 0 case retains small inputs, including subnormals.
-template <bool MinusOne> inline vfloat32m2_t ExpReduced(vfloat32m2_t x, size_t vl) {
+template <ExpResult Result> inline vfloat32m2_t ExpReduced(vfloat32m2_t x, size_t vl) {
     const auto & c = SpeErfConstants_RVV;
-    // Saturate only beyond the points that round to -1 / infinity (expm1)
-    // or zero (the negative tail of Softplus).
-    x              = __riscv_vfmax_vf_f32m2(x, MinusOne ? -18.f : -104.f, vl);
-    if constexpr (MinusOne) {
-        x = __riscv_vfmin_vf_f32m2(x, 89.f, vl);
+    if constexpr (Result == ExpResult::HalfExp) {
+        // |x| for sinh/cosh. Saturate above the FP32 overflow boundary.
+        x = __riscv_vfmin_vf_f32m2(x, 89.5f, vl);
+    } else if constexpr (Result == ExpResult::Expm1) {
+        x = __riscv_vfmin_vf_f32m2(__riscv_vfmax_vf_f32m2(x, -18.f, vl), 89.f, vl);
+    } else {
+        x = __riscv_vfmax_vf_f32m2(x, -104.f, vl);
     }
     const auto n =
         __riscv_vfcvt_x_f_v_i32m2_rm(__riscv_vfmul_vf_f32m2(x, c.Exp_Log2Reciprocal, vl), __RISCV_FRM_RNE, vl);
@@ -1384,7 +1389,13 @@ template <bool MinusOne> inline vfloat32m2_t ExpReduced(vfloat32m2_t x, size_t v
         p = __riscv_vfmadd_vv_f32m2(p, r, __riscv_vfmv_v_f_f32m2(k, vl), vl);
     }
     p = __riscv_vfmacc_vv_f32m2(r, __riscv_vfmul_vv_f32m2(r, r, vl), p, vl);
-    if constexpr (MinusOne) {
+    if constexpr (Result == ExpResult::HalfExp) {
+        // exp(|x|)/2 can be finite even when exp(|x|) overflows.
+        // n <= 129, so form 2^(n-2) first and double the product.
+        const auto s = Pow2Normal(__riscv_vsub_vx_i32m2(n, 2, vl), vl);
+        const auto h = __riscv_vfmacc_vv_f32m2(s, s, p, vl);
+        return __riscv_vfadd_vv_f32m2(h, h, vl);
+    } else if constexpr (Result == ExpResult::Expm1) {
         // Split 2^128 to keep finite values just below the overflow threshold.
         const auto s    = Pow2Normal(__riscv_vmin_vx_i32m2(n, 127, vl), vl);
         // s - 1 is exact for n in [-24, 24]. Below that interval,
@@ -1428,10 +1439,10 @@ template <spe_unary_op Op> inline vfloat32m2_t EvalExpLog(vfloat32m2_t x, size_t
     vfloat32m2_t y;
     if constexpr (Op == spe_unary_op::Softplus) {
         const auto neg_abs = __riscv_vfneg_v_f32m2(__riscv_vfabs_v_f32m2(x, vl), vl);
-        y = __riscv_vfadd_vv_f32m2(__riscv_vfmax_vf_f32m2(x, 0.f, vl), Log1pReduced(ExpReduced<false>(neg_abs, vl), vl),
-                                   vl);
+        y                  = __riscv_vfadd_vv_f32m2(__riscv_vfmax_vf_f32m2(x, 0.f, vl),
+                                                    Log1pReduced(ExpReduced<ExpResult::Exp>(neg_abs, vl), vl), vl);
     } else if constexpr (Op == spe_unary_op::Expm1) {
-        y = ExpReduced<true>(x, vl);
+        y = ExpReduced<ExpResult::Expm1>(x, vl);
     } else {
         static_assert(Op == spe_unary_op::Log1p);
         const auto valid   = __riscv_vmand_mm_b16(__riscv_vmfgt_vf_f32m2_b16(x, -1.f, vl),
@@ -1448,24 +1459,111 @@ template <spe_unary_op Op> inline vfloat32m2_t EvalExpLog(vfloat32m2_t x, size_t
     return __riscv_vfmerge_vfm_f32m2(y, NAN, __riscv_vmfne_vv_f32m2_b16(x, x, vl), vl);
 }
 
-template <spe_unary_op Op, typename T> void ExpLogRow(const T * in, T * out, int64_t cols) {
+// At |x| <= 2^31 the quadrant index needs at most 31 bits. Subtract
+// pi/2 in two fused steps in FP64 to retain the distance to a pole.
+// Odd quadrants use -cot(r), even quadrants use tan(r).
+inline vfloat32m2_t TanReduced(vfloat32m2_t x, size_t vl) {
+    const auto a = __riscv_vfwcvt_f_f_v_f64m4(x, vl);
+    const auto n =
+        __riscv_vfcvt_x_f_v_i64m4_rm(__riscv_vfmul_vf_f64m4(a, 0x1.45f306dc9c883p-1, vl), __RISCV_FRM_RNE, vl);
+    const auto nf = __riscv_vfcvt_f_x_v_f64m4(n, vl);
+    auto       r  = __riscv_vfmacc_vf_f64m4(a, -0x1.921fb54442d18p+0, nf, vl);
+    r             = __riscv_vfmacc_vf_f64m4(r, -0x1.1a62633145c07p-54, nf, vl);
+    // Chebyshev interpolation of (tan(r) - r) / r^3 in z = r^2 on [0, 0.8^2].
+    const auto z  = __riscv_vfmul_vv_f64m4(r, r, vl);
+    auto       p  = __riscv_vfmv_v_f_f64m4(0.0004111230762, vl);
+    for (double c : { -0.0003011883132, 0.001046055253, 0.001233869818, 0.003657413897, 0.00885171198, 0.02187064559,
+                      0.05396819539, 0.1333333345, 0.3333333333 }) {
+        p = __riscv_vfmadd_vv_f64m4(p, z, __riscv_vfmv_v_f_f64m4(c, vl), vl);
+    }
+    const auto t   = __riscv_vfmacc_vv_f64m4(r, __riscv_vfmul_vv_f64m4(r, z, vl), p, vl);
+    const auto odd = __riscv_vmsne_vx_i64m4_b16(__riscv_vand_vx_i64m4(n, 1, vl), 0, vl);
+    const auto y   = __riscv_vfrdiv_vf_f64m4_mu(odd, t, t, -1., vl);
+    return __riscv_vmerge_vvm_f32m2(__riscv_vfncvt_f_f_w_f32m2(y, vl), x, __riscv_vmfeq_vf_f32m2_b16(x, 0.f, vl), vl);
+}
+
+template <spe_unary_op Op> inline vfloat32m2_t Hyperbolic(vfloat32m2_t x, size_t vl) {
+    const auto   a    = __riscv_vfabs_v_f32m2(x, vl);
+    const auto   h    = ExpReduced<ExpResult::HalfExp>(a, vl);
+    const auto   tail = __riscv_vfrdiv_vf_f32m2(h, .25f, vl);
+    vfloat32m2_t y;
+    if constexpr (Op == spe_unary_op::Cosh) {
+        y = __riscv_vfadd_vv_f32m2(h, tail, vl);
+    } else {
+        static_assert(Op == spe_unary_op::Sinh);
+        // h - 0.25/h loses small inputs. Interpolate (sinh(r)-r)/r^3
+        // in r^2 on [0, 1], keeping the linear term for subnormals.
+        const auto r = __riscv_vfmin_vf_f32m2(a, 1.f, vl);
+        const auto z = __riscv_vfmul_vv_f32m2(r, r, vl);
+        auto       p = __riscv_vfmv_v_f_f32m2(2.545670657e-08f, vl);
+        for (float c : { 2.755377026e-06f, 0.0001984128253f, 0.008333333317f, 0.1666666667f }) {
+            p = __riscv_vfmadd_vv_f32m2(p, z, __riscv_vfmv_v_f_f32m2(c, vl), vl);
+        }
+        const auto small = __riscv_vfmacc_vv_f32m2(r, __riscv_vfmul_vv_f32m2(r, z, vl), p, vl);
+        y                = __riscv_vfsub_vv_f32m2_mu(__riscv_vmfgt_vf_f32m2_b16(a, 1.f, vl), small, h, tail, vl);
+        y                = __riscv_vfsgnj_vv_f32m2(y, x, vl);
+    }
+    // Clamping for exponent construction must not turn infinity into
+    // a finite result under directed rounding, or suppress NaNs.
+    const auto finite = __riscv_vmflt_vf_f32m2_b16(a, INFINITY, vl);
+    return __riscv_vmerge_vvm_f32m2(Op == spe_unary_op::Sinh ? x : a, y, finite, vl);
+}
+
+template <spe_unary_op Op, typename T> void MathRow(const T * in, T * out, int64_t cols, void * config = nullptr) {
+    constexpr bool domain_repair = Op == spe_unary_op::Tan || Op == spe_unary_op::Celu;
     for (int64_t i = 0; i < cols;) {
         const size_t vl = __riscv_vsetvl_e32m2(cols - i);
+        vfloat32m2_t x;
         if constexpr (std::is_same_v<T, float>) {
-            const auto x = __riscv_vle32_v_f32m2(in + i, vl);
-            __riscv_vse32_v_f32m2(out + i, EvalExpLog<Op>(x, vl), vl);
+            x = __riscv_vle32_v_f32m2(in + i, vl);
         } else {
-            const auto x      = __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(in + i, vl), vl);
-            const auto y      = EvalExpLog<Op>(x, vl);
-            // The FP32 approximations can straddle a half rounding midpoint.
-            // Leave those inputs intact for the double reference, even in place.
-            auto       repair = HalfRoundingBoundary(__riscv_vfabs_v_f32m2(y, vl), 2, vl);
+            x = __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(in + i, vl), vl);
+        }
+        vfloat32m2_t y;
+        vbool16_t    repair;
+        if constexpr (Op == spe_unary_op::Celu) {
+            const float alpha = static_cast<const spe_unary_config *>(config)->parameters.Celu.alpha;
+            const auto  neg   = __riscv_vmflt_vf_f32m2_b16(x, 0.f, vl);
+            auto        t     = __riscv_vfmin_vf_f32m2(x, 0.f, vl);
+            if (alpha != 1.f) {
+                t = __riscv_vfdiv_vf_f32m2(t, alpha, vl);
+            }
+            // Preserve the scalar exp(t)-1 cancellation for tiny negative
+            // ratios, including ratios that underflow to negative zero.
+            repair           = __riscv_vmand_mm_b16(neg, __riscv_vmfgt_vf_f32m2_b16(t, -0x1p-24f, vl), vl);
+            const auto value = __riscv_vfmul_vf_f32m2(ExpReduced<ExpResult::Expm1>(t, vl), alpha, vl);
+            y                = __riscv_vmerge_vvm_f32m2(__riscv_vfmax_vf_f32m2(x, 0.f, vl), value, neg, vl);
+        } else if constexpr (Op == spe_unary_op::Tan) {
+            repair = __riscv_vmnot_m_b16(__riscv_vmfle_vf_f32m2_b16(__riscv_vfabs_v_f32m2(x, vl), 0x1p31f, vl), vl);
+            y      = TanReduced(__riscv_vfmerge_vfm_f32m2(x, 0.f, repair, vl), vl);
+        } else if constexpr (Op == spe_unary_op::Sinh || Op == spe_unary_op::Cosh) {
+            y = Hyperbolic<Op>(x, vl);
+        } else {
+            y = EvalExpLog<Op>(x, vl);
+        }
+        // Keep the original inputs of exceptional lanes until the scalar
+        // reference has read them, even when the entire row aliases output.
+        if constexpr (std::is_same_v<T, float>) {
+            if constexpr (domain_repair) {
+                __riscv_vse32_v_f32m2_m(__riscv_vmnot_m_b16(repair, vl), out + i, y, vl);
+            } else {
+                __riscv_vse32_v_f32m2(out + i, y, vl);
+            }
+        } else {
+            const auto midpoint = HalfRoundingBoundary(__riscv_vfabs_v_f32m2(y, vl), 2, vl);
+            if constexpr (domain_repair) {
+                repair = __riscv_vmor_mm_b16(repair, midpoint, vl);
+            } else {
+                repair = midpoint;
+            }
             const auto result = __riscv_vfncvt_f_f_w_f16m1(y, vl);
             __riscv_vse16_v_f16m1_m(__riscv_vmnot_m_b16(repair, vl), out + i, result, vl);
+        }
+        if constexpr (!std::is_same_v<T, float> || domain_repair) {
             for (auto j = __riscv_vfirst_m_b16(repair, vl); j >= 0; j = __riscv_vfirst_m_b16(repair, vl)) {
                 repair  = __riscv_vmandn_mm_b16(repair, __riscv_vmsif_m_b16(repair, vl), vl);
                 T value = in[i + j];
-                scalar::spe_unary_2d<T, T, Op>(&value, 0, sizeof(T), out + i + j, 0, sizeof(T), 1, 1, nullptr);
+                scalar::spe_unary_2d<T, T, Op>(&value, 0, sizeof(T), out + i + j, 0, sizeof(T), 1, 1, config);
             }
         }
         i += vl;
@@ -1572,12 +1670,40 @@ template <typename T> void MishRowRvv(const T * in_ptr, T * out_ptr, int64_t col
         }                                                                                                         \
     }
 
-DEFINE_RVV_SIMPLE_UNARY_2D(float, Softplus, ExpLogRow<spe_unary_op::Softplus>)
-DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Softplus, ExpLogRow<spe_unary_op::Softplus>)
-DEFINE_RVV_SIMPLE_UNARY_2D(float, Expm1, ExpLogRow<spe_unary_op::Expm1>)
-DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Expm1, ExpLogRow<spe_unary_op::Expm1>)
-DEFINE_RVV_SIMPLE_UNARY_2D(float, Log1p, ExpLogRow<spe_unary_op::Log1p>)
-DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Log1p, ExpLogRow<spe_unary_op::Log1p>)
+#define DEFINE_RVV_CELU_2D(T)                                                                                   \
+    template <>                                                                                                 \
+    void spe_unary_2d<T, T, spe_unary_op::Celu>(void * in, int64_t in_offset, int64_t in_stride, void * out,    \
+                                                int64_t out_offset, int64_t out_stride, int64_t x0, int64_t x1, \
+                                                void * config) {                                                \
+        if (spekernel_ext::pointwise_detail::Empty(x0, x1))                                                     \
+            return;                                                                                             \
+        const float alpha = static_cast<const spe_unary_config *>(config)->parameters.Celu.alpha;               \
+        if (!(alpha > 0.f) || !std::isfinite(alpha)) {                                                          \
+            return scalar::spe_unary_2d<T, T, spe_unary_op::Celu>(in, in_offset, in_stride, out, out_offset,    \
+                                                                  out_stride, x0, x1, config);                  \
+        }                                                                                                       \
+        for (int64_t row = 0; row < x0; ++row) {                                                                \
+            const auto * src = spekernel_ext::pointwise_detail::Row<T>(in, in_offset, in_stride, row);          \
+            auto *       dst = spekernel_ext::pointwise_detail::Row<T>(out, out_offset, out_stride, row);       \
+            MathRow<spe_unary_op::Celu>(src, dst, x1, config);                                                  \
+        }                                                                                                       \
+    }
+DEFINE_RVV_CELU_2D(float)
+DEFINE_RVV_CELU_2D(_spe_fp16_)
+#undef DEFINE_RVV_CELU_2D
+
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Tan, MathRow<spe_unary_op::Tan>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Tan, MathRow<spe_unary_op::Tan>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Sinh, MathRow<spe_unary_op::Sinh>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Sinh, MathRow<spe_unary_op::Sinh>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Cosh, MathRow<spe_unary_op::Cosh>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Cosh, MathRow<spe_unary_op::Cosh>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Softplus, MathRow<spe_unary_op::Softplus>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Softplus, MathRow<spe_unary_op::Softplus>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Expm1, MathRow<spe_unary_op::Expm1>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Expm1, MathRow<spe_unary_op::Expm1>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Log1p, MathRow<spe_unary_op::Log1p>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Log1p, MathRow<spe_unary_op::Log1p>)
 DEFINE_RVV_SIMPLE_UNARY_2D(float, Round, RoundRowRvv<__RISCV_FRM_RNE>)
 DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Round, RoundRowRvv<__RISCV_FRM_RNE>)
 DEFINE_RVV_SIMPLE_UNARY_2D(float, Floor, RoundRowRvv<__RISCV_FRM_RDN>)

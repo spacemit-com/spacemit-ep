@@ -125,7 +125,7 @@ data[C] 跨行复用，gamma[C] 和 beta[C] 存放每次调用只转换一次的
   参见 [Direct 特征打包约定](../okf-helper/references/nn.md#spe_direct_conv2d_pack)。
 
 为兼容 Default，二维标量实例包含 FP32/FP16 Celu 和 UINT8 到 FP16 的 Dequantize。
-Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后窄化一次。两者在 RVV 目标上均回退到标量实现。
+Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后窄化一次。U8 DQ 在 RVV 目标上仍使用标量实现。Celu 的 RVV 路径在 alpha 非正或非有限时回退到标量实现。
 精确选择规则见 pointwise_2d 的 OKF 参考。
 
 - `spe_poolnd_nc.cc` 对紧凑排列的有效采样点执行与秩无关的最大池化（F32/F16/I8）、平均池化（F32/F16）和量化平均池化（I8）。

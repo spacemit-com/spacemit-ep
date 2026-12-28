@@ -146,7 +146,7 @@ Default 编译生成的存储规划可以在派发前证明这些逻辑区域互
 
 | 内核类别 | scalar 实例 | RVV 实例 |
 |---|---|---|
-| 一元运算 | 下文列出的精确操作与类型组合，包含全部 11 种数值类型的 `Abs`，以及 10 种数值类型（`f16/f32` 与 8 种整数）的 `Sign`、`Shrink` | f32/f16 同类型各 32 种操作（含 `Abs`、`Sign`、`Shrink`）、f16 转 f32 的 `Exp`，以及其余数值类型的 `Abs` 和整数类型的 `Sign`、`Shrink` |
+| 一元运算 | 下文列出的精确操作与类型组合，包含全部 11 种数值类型的 `Abs`，以及 10 种数值类型（`f16/f32` 与 8 种整数）的 `Sign`、`Shrink` | f32/f16 同类型各 36 种操作（含 `Abs`、`Sign`、`Shrink`）、f16 转 f32 的 `Exp`，以及其余数值类型的 `Abs` 和整数类型的 `Sign`、`Shrink` |
 | 限幅 | 全部 11 种数值类型（`spe_clip_2d<T>`），使用对应类型的 `(min_val, max_val)` 参数，按 `min(max(x, min_val), max_val)` 的顺序计算 | 同样的 11 种数值类型 |
 | 逻辑运算 | `spe_logical_unary_2d<Not>` 和 `spe_logical_binary_2d<And\|Or\|Xor>`（将输入字节按是否非零规范化为 `0`/`1`，支持完整二维广播） | 同左（`Not`、`And`、`Or`、`Xor`） |
 | 按位运算 | `spe_bitwise_unary_2d<T, Not>` 和 `spe_bitwise_binary_2d<T, And\|Or\|Xor>` 覆盖全部 8 种整数类型（`i8..u64`）；`spe_bitwise_binary_2d<T, ShiftLeft\|ShiftRight>` 覆盖 4 种无符号整数类型（`u8/u16/u32/u64`），支持完整二维广播与非交换 `xv` 广播，`shift >= bitwidth` 时输出 `0` | 同左（含无符号移位 `vv`/`vx`/`xv` 及移位溢出掩码保护） |
@@ -170,7 +170,7 @@ scalar 一元运算按类型组合分为以下几组。
 - `_spe_fp16_ -> _spe_fp16_` 支持 Relu、LeakyRelu、Tanh、Sigmoid、HardSigmoid、Swish、HardSwish、Elu、Celu、Selu、GeluTanh、GeluErf、Exp、Expm1、Log1p、Sqrt、Reciprocal、RSqrt、Abs、Neg、Log、Erf、Softplus、Softsign、Sin、Cos、Tan、Sinh、Cosh、Floor、Ceil、Round、Sign、Mish、Shrink、ThresholdedRelu。
 - 8 种整数类型同类型支持 Abs、Sign、Shrink（另 `double` 支持 Abs）。
 
-RVV 的同类型一元运算集合包括 Relu、LeakyRelu、Tanh、Sigmoid、HardSigmoid、Swish、HardSwish、Elu、Selu、GeluTanh、GeluErf、Exp、Sqrt、Reciprocal、RSqrt、Abs、Neg、Log、Sin、Cos、Erf、Softplus、Softsign、Log1p、Expm1、Floor、Ceil、Round、Sign、Mish、Shrink 和 ThresholdedRelu（其中 Abs 覆盖 11 种类型，Sign/Shrink 覆盖 10 种类型）。
+上述 FP32、FP16 同型一元实例均有 RVV 版本。RVV 还覆盖 11 种数值类型的 Abs、10 种类型的 Sign 和 Shrink。
 全部 11 种数值类型（包括 FP16 和 FP32）的非量化 Clip 都直接使用 `spe_clip_2d<T>`，不经过 `spe_unary_2d`。
 同型 FP16/FP32 的 `Floor`、`Ceil` 和 `Round` 分别向下、向上和按最近偶数取整，结果为零时保留输入符号。
 `Softsign` 计算 `x / (1 + |x|)`，保留有符号零，正负无穷及 NaN 均返回 NaN。
@@ -304,11 +304,22 @@ FP32/FP16 的 scalar Softplus 先以双精度计算 `max(x,0) + log1p(exp(-abs(x
 `Log1p` 和 `Expm1` 保留有符号零。`Log1p(-1)` 返回负无穷，小于 −1 时返回 NaN。
 `Expm1(-∞)` 返回 −1，`Softplus(-∞)` 返回正零。三个算子都保留正无穷并传播 NaN。
 
+### Celu、Tan、Sinh 与 Cosh
+
+同型 FP16/FP32 的四个运算均可在 Default 中选择 RVV 版本，标量实现继续供非 RVV 目标和特殊输入使用。
+
+- `Celu` 读取 `spe_unary_config::parameters.Celu.alpha`。有限正参数使用向量计算，非正或非有限参数沿用整块标量计算。
+  极小的负比值会按原双精度 `exp(x/alpha) - 1` 公式重算。输入为 NaN 或有符号零时沿用原公式的正零结果。
+- `Tan` 对绝对值不超过 2³¹ 的有限输入做向量角度缩减，其他元素调用原标量实现。
+- `Sinh` 保留有符号零和无穷的符号，`Cosh` 在零处返回 1，在正负无穷处均返回正无穷。两者都传播 NaN。
+
+FP16 窄化时，接近舍入中点的元素复用原标量计算。对照范围和性能见实际验证记录。
+这些实例不改变 TileCompiler 的算子准入条件。
+
 ### Default 绑定
 
 Default 在构造派发时将 Unary/Binary（含 INT8）、Cast、Q/DQ 和 Requantize 解析为这些扩展函数。
 重新派发时保留所选函数，只更新几何参数。Binary 通过输入尺寸表示行广播和列广播，也覆盖标量位于左侧、须保留操作数顺序的运算。
-Celu F32/F16 通过显式二维实例沿用已有标量公式，RVV 目标回退到这些实例。
 仅当两个操作数映射和独立的输出映射在整个维度边界上均保持连续或广播时，二元调度才合并相邻维度。完整张量和真正的全局标量按展平区间分配给工作线程。
 局部广播保留自身边界，INT8 与 FP32 之间的转换路径按临时缓冲区容量限制区间。Unary 和逐张量 Q/DQ 已对紧凑存储使用展平区间。
 
