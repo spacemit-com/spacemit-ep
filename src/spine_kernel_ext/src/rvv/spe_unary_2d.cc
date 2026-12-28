@@ -6,6 +6,7 @@
 #include "asm/spe_unary_inner_kernel.h"
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
+#include "spe_pointwise_rvv_utils.h"
 #include <cstdint>
 #include <riscv_vector.h>
 #include <type_traits>
@@ -1331,6 +1332,120 @@ template <typename T> void ShrinkRowRvv(const T * in_ptr, T * out_ptr, int64_t c
     }
 }
 
+// All exponents passed here are in [-126, 127].
+inline vfloat32m2_t Pow2Normal(vint32m2_t n, size_t vl) {
+    return __riscv_vreinterpret_v_i32m2_f32m2(__riscv_vsll_vx_i32m2(__riscv_vadd_vx_i32m2(n, 127, vl), 23, vl));
+}
+
+// Reduce by the nearest multiple of ln(2). Keep expm1(r) separate from
+// the 1 so the n == 0 case retains small inputs, including subnormals.
+template <bool MinusOne> inline vfloat32m2_t ExpReduced(vfloat32m2_t x, size_t vl) {
+    const auto & c = SpeErfConstants_RVV;
+    // Saturate only beyond the points that round to -1 / infinity (expm1)
+    // or zero (the negative tail of Softplus).
+    x              = __riscv_vfmax_vf_f32m2(x, MinusOne ? -18.f : -104.f, vl);
+    if constexpr (MinusOne) {
+        x = __riscv_vfmin_vf_f32m2(x, 89.f, vl);
+    }
+    const auto n =
+        __riscv_vfcvt_x_f_v_i32m2_rm(__riscv_vfmul_vf_f32m2(x, c.Exp_Log2Reciprocal, vl), __RISCV_FRM_RNE, vl);
+    const auto nf = __riscv_vfcvt_f_x_v_f32m2(n, vl);
+    auto       r  = __riscv_vfmacc_vf_f32m2(x, c.Exp_log2_hi, nf, vl);
+    r             = __riscv_vfmacc_vf_f32m2(r, c.Exp_log2_lo, nf, vl);
+    // Chebyshev interpolation of (expm1(r) - r) / r^2 on [-ln(2)/2, ln(2)/2].
+    auto p        = __riscv_vfmv_v_f_f32m2(2.485957822e-05f, vl);
+    for (float k : { 0.0001989927396f, 0.001388885405f, 0.008333298484f, 0.04166666672f, 0.1666666672f, 0.5f }) {
+        p = __riscv_vfmadd_vv_f32m2(p, r, __riscv_vfmv_v_f_f32m2(k, vl), vl);
+    }
+    p = __riscv_vfmacc_vv_f32m2(r, __riscv_vfmul_vv_f32m2(r, r, vl), p, vl);
+    if constexpr (MinusOne) {
+        // Split 2^128 to keep finite values just below the overflow threshold.
+        const auto s    = Pow2Normal(__riscv_vmin_vx_i32m2(n, 127, vl), vl);
+        // s - 1 is exact for n in [-24, 24]. Below that interval,
+        // form exp(x) first to preserve the rounding transition at -1.
+        auto       y    = __riscv_vfmacc_vv_f32m2(__riscv_vfsub_vf_f32m2(s, 1.f, vl), s, p, vl);
+        const auto tiny = __riscv_vmslt_vx_i32m2_b16(n, -24, vl);
+        y               = __riscv_vfsub_vf_f32m2_mu(tiny, y, __riscv_vfmacc_vv_f32m2(s, s, p, vl), 1.f, vl);
+        return __riscv_vfadd_vv_f32m2_mu(__riscv_vmseq_vx_i32m2_b16(n, 128, vl), y, y, y, vl);
+    } else {
+        // exp(r) can be below 1. Leave one bit of headroom so the first
+        // product stays normal and only the final scaling can underflow.
+        const auto first = __riscv_vmax_vx_i32m2(n, -125, vl);
+        const auto s     = Pow2Normal(first, vl);
+        return __riscv_vfmul_vv_f32m2(__riscv_vfmacc_vv_f32m2(s, s, p, vl),
+                                      Pow2Normal(__riscv_vsub_vv_i32m2(n, first, vl), vl), vl);
+    }
+}
+
+// For x > -1, normalize 1+x to [sqrt(0.5), sqrt(2)). Use the rounded
+// sum only to choose n, then form r = 2^-n*x + (2^-n - 1) from x itself.
+inline vfloat32m2_t Log1pReduced(vfloat32m2_t x, size_t vl) {
+    const auto bits = __riscv_vreinterpret_v_f32m2_i32m2(__riscv_vfadd_vf_f32m2(x, 1.f, vl));
+    const auto n    = __riscv_vsra_vx_i32m2(__riscv_vsub_vx_i32m2(bits, 0x3f3504f3, vl), 23, vl);
+    // n can be 128 for finite FP32 inputs. Construct 2^(2-n) before scaling.
+    const auto s    = __riscv_vfmul_vf_f32m2(Pow2Normal(__riscv_vrsub_vx_i32m2(n, 2, vl), vl), .25f, vl);
+    const auto r    = __riscv_vfmacc_vv_f32m2(__riscv_vfsub_vf_f32m2(s, 1.f, vl), x, s, vl);
+    // Chebyshev interpolation of (log1p(r) - r) / r^2 over the reduced interval.
+    auto       p    = __riscv_vfmv_v_f_f32m2(0.06769024114f, vl);
+    for (float k : { -0.1155728788f, 0.1181213614f, -0.1242081447f, 0.1423231786f, -0.1666753677f, 0.2000144672f,
+                     -0.2500001094f, 0.3333332279f, -0.5f }) {
+        p = __riscv_vfmadd_vv_f32m2(p, r, __riscv_vfmv_v_f_f32m2(k, vl), vl);
+    }
+    const auto & c    = SpeErfConstants_RVV;
+    const auto   nf   = __riscv_vfcvt_f_x_v_f32m2(n, vl);
+    auto         tail = __riscv_vfmacc_vv_f32m2(__riscv_vfmul_vf_f32m2(nf, -c.Exp_log2_lo, vl),
+                                                __riscv_vfmul_vv_f32m2(r, r, vl), p, vl);
+    return __riscv_vfmacc_vf_f32m2(__riscv_vfadd_vv_f32m2(r, tail, vl), -c.Exp_log2_hi, nf, vl);
+}
+
+template <spe_unary_op Op> inline vfloat32m2_t EvalExpLog(vfloat32m2_t x, size_t vl) {
+    vfloat32m2_t y;
+    if constexpr (Op == spe_unary_op::Softplus) {
+        const auto neg_abs = __riscv_vfneg_v_f32m2(__riscv_vfabs_v_f32m2(x, vl), vl);
+        y = __riscv_vfadd_vv_f32m2(__riscv_vfmax_vf_f32m2(x, 0.f, vl), Log1pReduced(ExpReduced<false>(neg_abs, vl), vl),
+                                   vl);
+    } else if constexpr (Op == spe_unary_op::Expm1) {
+        y = ExpReduced<true>(x, vl);
+    } else {
+        static_assert(Op == spe_unary_op::Log1p);
+        const auto valid   = __riscv_vmand_mm_b16(__riscv_vmfgt_vf_f32m2_b16(x, -1.f, vl),
+                                                  __riscv_vmflt_vf_f32m2_b16(x, INFINITY, vl), vl);
+        const auto invalid = __riscv_vmnot_m_b16(valid, vl);
+        y                  = Log1pReduced(__riscv_vfmerge_vfm_f32m2(x, 0.f, invalid, vl), vl);
+        y                  = __riscv_vfmerge_vfm_f32m2(y, NAN, invalid, vl);
+        y                  = __riscv_vfmerge_vfm_f32m2(y, -INFINITY, __riscv_vmfeq_vf_f32m2_b16(x, -1.f, vl), vl);
+        y                  = __riscv_vfmerge_vfm_f32m2(y, INFINITY, __riscv_vmfeq_vf_f32m2_b16(x, INFINITY, vl), vl);
+    }
+    if constexpr (Op != spe_unary_op::Softplus) {
+        y = __riscv_vmerge_vvm_f32m2(y, x, __riscv_vmfeq_vf_f32m2_b16(x, 0.f, vl), vl);
+    }
+    return __riscv_vfmerge_vfm_f32m2(y, NAN, __riscv_vmfne_vv_f32m2_b16(x, x, vl), vl);
+}
+
+template <spe_unary_op Op, typename T> void ExpLogRow(const T * in, T * out, int64_t cols) {
+    for (int64_t i = 0; i < cols;) {
+        const size_t vl = __riscv_vsetvl_e32m2(cols - i);
+        if constexpr (std::is_same_v<T, float>) {
+            const auto x = __riscv_vle32_v_f32m2(in + i, vl);
+            __riscv_vse32_v_f32m2(out + i, EvalExpLog<Op>(x, vl), vl);
+        } else {
+            const auto x      = __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(in + i, vl), vl);
+            const auto y      = EvalExpLog<Op>(x, vl);
+            // The FP32 approximations can straddle a half rounding midpoint.
+            // Leave those inputs intact for the double reference, even in place.
+            auto       repair = HalfRoundingBoundary(__riscv_vfabs_v_f32m2(y, vl), 2, vl);
+            const auto result = __riscv_vfncvt_f_f_w_f16m1(y, vl);
+            __riscv_vse16_v_f16m1_m(__riscv_vmnot_m_b16(repair, vl), out + i, result, vl);
+            for (auto j = __riscv_vfirst_m_b16(repair, vl); j >= 0; j = __riscv_vfirst_m_b16(repair, vl)) {
+                repair  = __riscv_vmandn_mm_b16(repair, __riscv_vmsif_m_b16(repair, vl), vl);
+                T value = in[i + j];
+                scalar::spe_unary_2d<T, T, Op>(&value, 0, sizeof(T), out + i + j, 0, sizeof(T), 1, 1, nullptr);
+            }
+        }
+        i += vl;
+    }
+}
+
 template <typename T> void MishRowRvv(const T * in_ptr, T * out_ptr, int64_t cols) {
     const auto & c = SpeSigmoidConstants;
     for (int64_t col = 0; col < cols;) {
@@ -1431,6 +1546,12 @@ template <typename T> void MishRowRvv(const T * in_ptr, T * out_ptr, int64_t col
         }                                                                                                         \
     }
 
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Softplus, ExpLogRow<spe_unary_op::Softplus>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Softplus, ExpLogRow<spe_unary_op::Softplus>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Expm1, ExpLogRow<spe_unary_op::Expm1>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Expm1, ExpLogRow<spe_unary_op::Expm1>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Log1p, ExpLogRow<spe_unary_op::Log1p>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Log1p, ExpLogRow<spe_unary_op::Log1p>)
 DEFINE_RVV_SIMPLE_UNARY_2D(float, Round, RoundRowRvv)
 DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Round, RoundRowRvv)
 DEFINE_RVV_SIMPLE_UNARY_2D(float, Mish, MishRowRvv)

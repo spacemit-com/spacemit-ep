@@ -6,6 +6,7 @@
 #include "asm/spe_binary_inner_kernel.h"
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
+#include "spe_pointwise_rvv_utils.h"
 
 #include <cstdint>
 #include <riscv_vector.h>
@@ -66,16 +67,8 @@ void PowHalfRow(const _spe_fp16_ * lhs,
         const auto   a         = __riscv_vfabs_v_f32m2(x, vl);
         auto         magnitude = PowMagnitude(a, y, vl);
 
-        // Half rounding midpoints are 0x1000 in the discarded 13 bits.
-        // Shift subnormal results into the first normal binade for this test.
-        const auto scaled = __riscv_vfadd_vf_f32m2_mu(__riscv_vmflt_vf_f32m2_b16(magnitude, 0x1p-14f, vl), magnitude,
-                                                      magnitude, 0x1p-14f, vl);
-        // Allow 64 FP32 ulps on either side for log2/exp2 approximation
-        // and rounding amplified by the exponent. Use powf in this band.
-        constexpr unsigned guard    = 64;
-        const auto         low      = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_f32m2_u32m2(scaled), 0x1fff, vl);
-        const auto         distance = __riscv_vsub_vx_u32m2(low, 0x1000 - guard, vl);
-        auto               repair   = __riscv_vmsleu_vx_u32m2_b16(distance, 2 * guard, vl);
+        // Allow for the log2/exp2 approximation and error amplified by the exponent.
+        auto       repair  = HalfRoundingBoundary(magnitude, 64, vl);
         // vfclass bits 0/7 are infinities, 8/9 NaNs. Delegate identities
         // such as 1^NaN and NaN^0 to the original implementation.
         const auto classes = __riscv_vor_vv_u32m2(__riscv_vfclass_v_u32m2(x, vl), __riscv_vfclass_v_u32m2(y, vl), vl);

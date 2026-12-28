@@ -1906,7 +1906,7 @@ FP16 和 FP32 的 Sum/Mean 扩展实现保留 NaN 和有符号无穷，不隐式
 
 执行提供程序在规范化外部不可观察的 `Log(Sigmoid(x))` 链时可生成 `pd_op.neg` 和 `pd_op.softplus`。
 两者均映射到已有的 `spe_unary_2d` ABI 和 `spe_unary_op` 枚举值。
-Neg 选择标量或 RVV 的 FP32/FP16 产物，Softplus 选择标量 FP32/FP16 产物。
+Neg 和 Softplus 均按目标能力选择标量或 RVV 的 FP32/FP16 产物。
 Softplus 使用数值稳定的 `max(x,0) + log1p(exp(-abs(x)))` 公式，仅接受 ONNX 默认语义。
 不新增配置数据、暂存空间或 ABI。
 

@@ -123,7 +123,7 @@ template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
         case U::Celu:
             return &ext::scalar::spe_unary_2d<T, T, U::Celu>;
         case U::Softplus:
-            return &ext::scalar::spe_unary_2d<T, T, U::Softplus>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Softplus);
         case U::Softsign:
             return &ext::scalar::spe_unary_2d<T, T, U::Softsign>;
         case U::Tan:
@@ -137,9 +137,9 @@ template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
         case U::Ceil:
             return &ext::scalar::spe_unary_2d<T, T, U::Ceil>;
         case U::Expm1:
-            return &ext::scalar::spe_unary_2d<T, T, U::Expm1>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Expm1);
         case U::Log1p:
-            return &ext::scalar::spe_unary_2d<T, T, U::Log1p>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Log1p);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unavailable Default unary 2D instance");
     }

@@ -33,7 +33,7 @@ ORT 图导入后，后端检查拒绝整数指数以及不兼容的广播或输�
 该共用规则保留最终输出，只接受标准域内无属性且静态形状和 FP16/FP32 类型均相同的节点。
 `pd_op.neg` 和 `pd_op.softplus` 复用普通一元访问、零暂存和 2D ABI 路径。
 Softplus 只接受 ONNX 默认值（PIR 含相应属性时，beta 为 1，threshold 为 20），拒绝参数化变体。
-其标量实现计算 `max(x,0) + log1p(exp(-abs(x)))`。Neg 可选标量或 RVV。无须新增内核 ABI。
+Softplus 使用 `max(x,0) + log1p(exp(-abs(x)))`。Neg 和 Softplus 均可选标量或 RVV，沿用原有内核 ABI。
 
 TileCompiler 的 `ResolveReduceMean` 适配器对 `ReduceMean` 和 `ReduceSum` 都保留以下准入要求。
 各维为静态正值、秩 <=4、归约轴连续、输出非标量，且满足 ONNX 将轴作为输入的最低 opset 要求（`ReduceSum` 的 opset >= 13，`ReduceMean` 的 opset >= 18）。

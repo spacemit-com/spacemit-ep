@@ -10,6 +10,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <gtest/gtest.h>
 #include <limits>
 #include <stdexcept>
@@ -783,20 +784,9 @@ TEST(Pointwise2DScalar, NewOpsArtifactSelectionAndSymbolRetention) {
     EXPECT_EQ(SpeKernelNaryOpId("pd_op.min_n"), static_cast<int>(spe_nary_op::Min));
     EXPECT_EQ(SpeKernelNaryOpId("pd_op.sum"), static_cast<int>(spe_nary_op::NARY_NONE));
 
-    // Scalar-only first-phase float unary ops: Expm1, Log1p.
-    for (const auto op : { spe_unary_op::Expm1, spe_unary_op::Log1p }) {
-        for (const auto dt : { SpeKernelDType::kFloat32, SpeKernelDType::kFloat16 }) {
-            EXPECT_TRUE(SupportsSpeUnary2D(int(dt), int(dt), int(op)));
-            EXPECT_EQ(SelectSpeUnary2DNs(0, int(dt), int(dt), int(op)).arch, SpeKernelArch::kScalar);
-            EXPECT_EQ(SelectSpeUnary2DNs(rvv_target, int(dt), int(dt), int(op)).arch, SpeKernelArch::kScalar);
-        }
-        EXPECT_FALSE(SupportsSpeUnary2D(int(SpeKernelDType::kFloat64), int(SpeKernelDType::kFloat64), int(op)));
-        EXPECT_THROW(SelectSpeUnary2DNs(0, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt32), int(op)),
-                     std::invalid_argument);
-    }
-
-    // RVV-enabled float unary ops: Round, Mish, ThresholdedRelu.
-    for (const auto op : { spe_unary_op::Round, spe_unary_op::Mish, spe_unary_op::ThresholdedRelu }) {
+    // Keep the scalar fallback when the target or the build lacks RVV.
+    for (const auto op : { spe_unary_op::Softplus, spe_unary_op::Expm1, spe_unary_op::Log1p, spe_unary_op::Round,
+                           spe_unary_op::Mish, spe_unary_op::ThresholdedRelu }) {
         for (const auto dt : { SpeKernelDType::kFloat32, SpeKernelDType::kFloat16 }) {
             EXPECT_TRUE(SupportsSpeUnary2D(int(dt), int(dt), int(op)));
             EXPECT_EQ(SelectSpeUnary2DNs(0, int(dt), int(dt), int(op)).arch, SpeKernelArch::kScalar);
@@ -804,6 +794,8 @@ TEST(Pointwise2DScalar, NewOpsArtifactSelectionAndSymbolRetention) {
             EXPECT_EQ(SelectSpeUnary2DNs(rvv_target, int(dt), int(dt), int(op)).arch, SpeKernelArch::kRvv);
         }
         EXPECT_FALSE(SupportsSpeUnary2D(int(SpeKernelDType::kFloat64), int(SpeKernelDType::kFloat64), int(op)));
+        EXPECT_THROW(SelectSpeUnary2DNs(0, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt32), int(op)),
+                     std::invalid_argument);
     }
 
     // 10-type unary ops: Sign, Shrink (scalar + RVV).
@@ -1080,6 +1072,98 @@ TEST(Pointwise2DScalar, NaryKernels) {
 }
 
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+template <spe_unary_op Op> double ExpLogReference(double x) {
+    if constexpr (Op == spe_unary_op::Softplus) {
+        return std::max(x, 0.0) + std::log1p(std::exp(-std::abs(x)));
+    } else if constexpr (Op == spe_unary_op::Log1p) {
+        return std::log1p(x);
+    } else {
+        return std::expm1(x);
+    }
+}
+
+template <typename T, spe_unary_op Op> void CheckExpLogRows() {
+    SCOPED_TRACE(static_cast<int>(Op));
+    constexpr int64_t rows = 3, cols = 259, ip = cols + 3, op = cols + 7;
+    const float       probes[] = { -INFINITY, -104.f, -103.9f, -100.f, -87.5f, -20.f, -17.33f, -17.328f, -2.f,
+                                   std::nextafter(-1.f, -INFINITY), -1.f, std::nextafter(-1.f, 0.f), -0x1p-24f, -0x1p-149f,
+                                   -0.f, 0.f, 0x1p-149f, 0x1p-24f, 0.34657359f, 0.41421356f, 1.f, 10.f, 88.72283f, 88.72284f,
+                                   90.f, std::numeric_limits<float>::max(), INFINITY, NAN,
+                                   // Half inputs that can cross a rounding midpoint after FP32 evaluation.
+                                   0x1.efp-10f, -0x1.0cp-14f, 0x1.80cp-8f, -0x1.7f4p-8f, 0x1.6ap-11f };
+    std::vector<T>    input(1 + rows * ip, T(17));
+    for (int64_t row = 0; row < rows; ++row) {
+        for (int64_t col = 0; col < cols; ++col) {
+            const float x             = (col - 128) * (row == 0 ? 0.0078125f : row == 1 ? 0.125f : 0.75f);
+            input[1 + row * ip + col] = T(x);
+        }
+    }
+    std::copy(std::begin(probes), std::end(probes), input.begin() + 1);
+    for (bool inplace : { false, true }) {
+        const int64_t offset = inplace ? 1 : 2, pitch = inplace ? ip : op;
+        auto          output = inplace ? input : std::vector<T>(offset + rows * pitch, T(17));
+        ext::rvv::spe_unary_2d<T, T, Op>(inplace ? output.data() : input.data(), sizeof(T), ip * sizeof(T),
+                                         output.data(), offset * sizeof(T), pitch * sizeof(T), rows, cols, nullptr);
+        for (int64_t i = 0; i < static_cast<int64_t>(output.size()); ++i) {
+            if (i < offset || (i - offset) % pitch >= cols) {
+                ExpectExactValue(T(17), output[i]);
+                continue;
+            }
+            const double x   = input[1 + (i - offset) / pitch * ip + (i - offset) % pitch];
+            const T      ref = T(ExpLogReference<Op>(x));
+            if (sizeof(T) == 2 || !std::isfinite(double(ref)) || ref == 0) {
+                ExpectExactWithSign(ref, output[i]);
+            } else {
+                const float lo = std::nextafter(float(ref), -INFINITY);
+                const float hi = std::nextafter(float(ref), INFINITY);
+                EXPECT_TRUE(std::isfinite(float(output[i]))) << x;
+                EXPECT_GE(float(output[i]), std::nextafter(lo, -INFINITY)) << x;
+                EXPECT_LE(float(output[i]), std::nextafter(hi, INFINITY)) << x;
+            }
+        }
+    }
+}
+
+TEST(Pointwise2DRvv, SoftplusAvoidsDoubleRoundingInSubnormalTail) {
+    float       x   = -0x1.63333ep+6f;
+    const float ref = static_cast<float>(ExpLogReference<spe_unary_op::Softplus>(x));
+    ext::rvv::spe_unary_2d<float, float, spe_unary_op::Softplus>(&x, 0, sizeof(x), &x, 0, sizeof(x), 1, 1, nullptr);
+    EXPECT_EQ(ref, x);
+}
+
+template <spe_unary_op Op> void CheckHalfExpLog() {
+    SCOPED_TRACE(static_cast<int>(Op));
+    constexpr int64_t       count = 1 << 16;
+    std::vector<_spe_fp16_> values(count);
+    for (int64_t i = 0; i < count; ++i) {
+        const auto bits = static_cast<uint16_t>(i);
+        std::memcpy(&values[i], &bits, sizeof(bits));
+    }
+    const auto        input = values;
+    constexpr int64_t pitch = count * sizeof(_spe_fp16_);
+    ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, Op>(values.data(), 0, pitch, values.data(), 0, pitch, 1, count,
+                                                       nullptr);
+    for (int64_t i = 0; i < count; ++i) {
+        const auto ref = static_cast<_spe_fp16_>(ExpLogReference<Op>(input[i]));
+        ExpectExactWithSign(ref, values[i]);
+    }
+}
+
+TEST(Pointwise2DRvv, ExpLogHalfAllEncodings_Full) {
+    CheckHalfExpLog<spe_unary_op::Softplus>();
+    CheckHalfExpLog<spe_unary_op::Expm1>();
+    CheckHalfExpLog<spe_unary_op::Log1p>();
+}
+
+TEST(Pointwise2DRvv, ExpLogRangesAndInPlaceTails) {
+    CheckExpLogRows<float, spe_unary_op::Softplus>();
+    CheckExpLogRows<_spe_fp16_, spe_unary_op::Softplus>();
+    CheckExpLogRows<float, spe_unary_op::Expm1>();
+    CheckExpLogRows<_spe_fp16_, spe_unary_op::Expm1>();
+    CheckExpLogRows<float, spe_unary_op::Log1p>();
+    CheckExpLogRows<_spe_fp16_, spe_unary_op::Log1p>();
+}
+
 TEST(Pointwise2DRvv, NewUnaryKernels) {
     SpineArchInfoDef rvv_arch{};
     rvv_arch.fields.core_ext_info.fields.rvv = 1;

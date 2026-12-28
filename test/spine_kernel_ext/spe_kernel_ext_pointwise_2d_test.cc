@@ -1453,15 +1453,15 @@ TEST(Pointwise2DArtifacts, EveryRegisteredInstanceLinksToItsDeclaredScope) {
                    spe_unary_op::HardSigmoid, spe_unary_op::Swish, spe_unary_op::HardSwish, spe_unary_op::Elu,
                    spe_unary_op::Selu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf, spe_unary_op::Exp,
                    spe_unary_op::Sqrt, spe_unary_op::Reciprocal, spe_unary_op::RSqrt, spe_unary_op::Abs,
-                   spe_unary_op::Neg, spe_unary_op::Log, spe_unary_op::Sin, spe_unary_op::Cos, spe_unary_op::Erf>(
-        rvv_arch);
+                   spe_unary_op::Neg, spe_unary_op::Log, spe_unary_op::Sin, spe_unary_op::Cos, spe_unary_op::Erf,
+                   spe_unary_op::Softplus, spe_unary_op::Expm1, spe_unary_op::Log1p>(rvv_arch);
     ExportRvvUnary<_spe_fp16_, float, spe_unary_op::Exp>(rvv_arch);
     ExportRvvUnary<_spe_fp16_, _spe_fp16_, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
                    spe_unary_op::Sigmoid, spe_unary_op::HardSigmoid, spe_unary_op::Swish, spe_unary_op::HardSwish,
                    spe_unary_op::Elu, spe_unary_op::Selu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf,
                    spe_unary_op::Exp, spe_unary_op::Sqrt, spe_unary_op::Reciprocal, spe_unary_op::RSqrt,
                    spe_unary_op::Abs, spe_unary_op::Neg, spe_unary_op::Log, spe_unary_op::Sin, spe_unary_op::Cos,
-                   spe_unary_op::Erf>(rvv_arch);
+                   spe_unary_op::Erf, spe_unary_op::Softplus, spe_unary_op::Expm1, spe_unary_op::Log1p>(rvv_arch);
     ExportRvvQuantizedUnary<int8_t, int8_t, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
                             spe_unary_op::Sigmoid, spe_unary_op::Clip, spe_unary_op::HardSigmoid, spe_unary_op::Swish,
                             spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf>(
