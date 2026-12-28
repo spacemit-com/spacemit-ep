@@ -22,6 +22,8 @@
 
 ## 包形态与目录
 
+发布包对应的 tag 文档是该版本的使用和兼容性依据。通过 [Releases](https://github.com/spacemit-com/spacemit-ep/releases) 获取 SDK 压缩包及 `.sha256` 文件并先完成 `sha256sum -c` 校验。`main` 的说明可能包含后续尚未发版的接口或配置；版本及配套 SpeRT/ORT 信息以所选包为准。首次使用 Linux 发布包可从[在线双语快速入门](https://github.com/spacemit-com/spacemit-ep/blob/main/doc/quick_start.md)的示例开始，使用其中对应的版本参数。
+
 发布包版本以根目录 `VERSION_NUMBER` 和 `manifest.json` 为准。最低支持 ONNX Runtime 1.31.1（`>= 1.31.1`），运行时、EP 与工具需使用匹配的架构、操作系统及兼容的 Plugin EP API 版本。
 
 ### 发布包形态

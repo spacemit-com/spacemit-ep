@@ -6,7 +6,7 @@
   <p><strong>面向 SpacemiT RISC-V AI 芯片的推理加速插件集成</strong></p>
 
   <p>
-    <a href="https://github.com/spacemit-com/spacemit-ep/tags"><img src="https://img.shields.io/github/v/tag/spacemit-com/spacemit-ep?sort=date&amp;include_prereleases&amp;label=version&amp;color=blue" alt="Latest GitHub tag"></a>
+    <a href="https://github.com/spacemit-com/spacemit-ep/releases"><img src="https://img.shields.io/github/v/tag/spacemit-com/spacemit-ep?sort=date&amp;include_prereleases&amp;label=version&amp;color=blue" alt="Latest GitHub tag"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
     <a href="doc/Release_README.md"><img src="https://img.shields.io/badge/ONNX%20Runtime-%3E%3D1.31.1-purple" alt="ONNX Runtime >= 1.31.1"></a>
     <a href="doc/configuration_reference.md#常用-provider-options"><img src="https://img.shields.io/badge/RISC--V-K1%20%2F%20K3-orange?logo=riscv&amp;logoColor=white" alt="RISC-V K1 / K3"></a>
@@ -29,6 +29,8 @@
 ---
 
 ## 简介
+
+> 本分支文档描述 `main` 正在开发的代码。下载预编译包请从 [GitHub Releases](https://github.com/spacemit-com/spacemit-ep/releases) 选择版本，并阅读该 Release 对应 tag 下的说明。EP、ORT、SpeRT 及 EPC 编译/运行库应使用该版本要求的配套组件；不要将 `main` 的新增配置直接用于早期发布包。
 
 SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速，支持 Linux 与 OpenHarmony 系统。当前接入 ONNX Runtime，
 支持通过 SpacemiT EP 直接运行 ONNX 模型，也支持将模型编译成 EPC bundle 后独立部署。
@@ -59,60 +61,15 @@ SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速�
 
 ## 快速开始
 
-请先在主机和设备上安装对应平台的 [spine-runtime 0.7.6](https://github.com/spacemit-com/spine-runtime/releases/tag/0.7.6)，确保动态加载器能找到 `libspert.so.1`。
-SDK、ccpkg 和 Python wheel 均不含 SpeRT。EPC 编译还需为主机和目标编译器提供 SpeRT 头文件和链接库，见[编译工具与 Kit](doc/Release_README.md#编译工具与-kit)。
+首次使用请阅读 [中英双语快速入门](doc/quick_start.md)，其中包含 Linux 发布包获取与 SHA-256 校验、SpeRT 依赖准备、可再现的最小 ONNX 模型以及实际结果检查。
 
 ### Default Eager
 
-在目标设备上解压匹配架构与操作系统（Linux / OpenHarmony）的发布包，从包根目录执行。
-将 `MODEL_PATH` 设为待运行的 ONNX 模型路径。
-
-```bash
-export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export SPACEMIT_EP_LIB="$PWD/lib/libonnxruntime_ep_spacemit.so"
-./bin/onnxruntime_ep_demo --model "$MODEL_PATH" \
-    --options 'SPACEMIT_EP_IMPL_BACKEND|default' --runs 5
-```
-
-示例默认使用全零输入。应用接入见 [C++](doc/Release_README.md#c-接入) 和
-[Python](doc/Release_README.md#python-接入) 示例。使用真实输入进行精度对比或性能测量见
-[`onnx_test_runner`](doc/Release_README.md#onnx_test_runner-精度测试) 和
-[ONNX Runtime 性能测试](doc/Release_README.md#onnx-runtime-性能测试)。
+在 K1 / K3 Linux 设备上安装匹配的发布包和 SpeRT，通过 ONNX Runtime 标准 Plugin EP 运行模型。入门示例显式关闭 CPU fallback，以区分模型可运行与全图 EP 接管；常规应用可保留 CPU fallback。详见 [Default Eager 快速入门](doc/quick_start.md#2-default-eager)。
 
 ### EPC AOT
 
-**在主机编译。** 以下示例从 x86_64 Linux 主机为 K3 编译。将 `HOST_PACKAGE` 设为解压后的
-x86_64 发布包目录，`RISCV_ROOT_PATH` 设为 RISC-V GCC 工具链根目录，`MODEL_PATH` 设为静态 ONNX 模型路径。
-
-```bash
-"$HOST_PACKAGE/tools/epc_aot/epc_cli" \
-    --model "$MODEL_PATH" --output bundle-k3 --threads 4 --target spacemit-k3 \
-    --options "SPACEMIT_EPC_DEVICE_CXX|$RISCV_ROOT_PATH/bin/riscv64-unknown-linux-gnu-g++ SPACEMIT_EPC_DEVICE_CCPKG_DIR|$HOST_PACKAGE/ccpkg"
-```
-
-**在 K3 上运行。** 解压与编译工具同版本的设备发布包，将 `bundle-k3/` 和 `input_0.npy` 放在包根目录。
-此示例使用单输入模型，NPY 文件的形状和类型须与 bundle 的输入签名一致。安装与设备及 Python ABI 匹配的 EPC wheel。
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install python/spacemit_epc-*.whl
-```
-
-从包根目录用 `.venv/bin/python` 运行以下代码。
-
-```python
-import numpy as np
-import spacemit_epc
-
-with spacemit_epc.InferenceSession("bundle-k3") as session:
-    input_name = session.get_inputs()[0].name
-    outputs = session.run(None, {input_name: np.load("input_0.npy")})
-```
-
-编译工具链（含 Linux 与 OpenHarmony 交叉编译）、C++ 独立部署和 Python 运行约束见
-[EPC 编译工具与 Kit](doc/Release_README.md#编译工具与-kit)、
-[C++ 独立部署](doc/Release_README.md#c-独立部署)和
-[Python 独立推理](doc/Release_README.md#python-独立推理)。
+在 x86_64 Linux 主机准备匹配的 SDK、目标工具链及主机/设备 SpeRT 开发包，将静态 ONNX 模型编译为 EPC bundle，再部署到目标设备。设备无需安装 ORT，但必须使用匹配版本的 core、EPC runtime 与 SpeRT。详见 [EPC AOT 快速入门](doc/quick_start.md#3-epc-aot)。
 
 ## 文档列表
 
@@ -127,9 +84,9 @@ with spacemit_epc.InferenceSession("bundle-k3") as session:
 ## 参与贡献
 
 疑似安全问题或敏感信息泄露，请按[安全报告指南](SECURITY.md)私下报告。
-一般问题可通过 Issue 反馈，也欢迎通过 Merge Request 改进代码、算子支持和文档。
+一般问题可通过 [GitHub Issue](https://github.com/spacemit-com/spacemit-ep/issues) 反馈，也欢迎通过 Pull Request（PR）改进代码、算子支持和文档。
 反馈模型兼容性问题时，请附上目标设备、模型精度、复现命令和错误信息。
-分支、提交和验证要求见[贡献指南](doc/CONTRIBUTING.md)。
+分支、提交和验证要求见[贡献指南](CONTRIBUTING.md)。
 
 ## 许可证
 

@@ -1,12 +1,12 @@
-# SpacemiT-EP 安全问题报告
+# SpacemiT-EP 安全问题报告 / Security policy
 
 发现可能影响数据保密性、完整性或运行安全的问题时，请先私下报告。适用范围包括 ONNX 导入、Default 与 TileCompiler、扩展 kernel、EPC 编译和运行时、插件及 SDK、构建发布和设备验证工具。普通兼容性、功能和性能问题见[贡献指南](doc/CONTRIBUTING.md)。
 
 ## 如何报告
 
-1. 在本项目 GitLab 新建 Issue 时，先选择 [Confidential（保密）](https://docs.gitlab.com/user/project/issues/confidential_issues/)。提交前确认可见范围适合所含信息。标题仅概括组件和影响。
-2. 若项目未启用 Issue、没有保密选项、无法确认谁可见，或内容仅能向指定人员披露，请通过已有的受限内部渠道私下联系项目 Maintainer。外部使用者可通过已有的产品支持联系人请求转交维护者。先确认对方身份和接收方式，再传递必要材料。
-3. 请勿在普通 Issue、公开 MR、代码评论、CI 日志或共享经验库中披露未修复问题的细节。保密 Issue 仍有多名可见成员，附件也要先脱敏。涉及第三方组件时由维护者协调上游处理。
+1. 打开 [GitHub Security](https://github.com/spacemit-com/spacemit-ep/security)。若该仓库提供 **Report a vulnerability**，使用此入口私下报告，而非创建公开 Issue；此说明不代表仓库已经启用该功能。
+2. 若该入口未开启，或需要向特定人员披露，使用已知的、经确认的产品支持或维护者私下联系渠道。拥有内部 GitLab 权限的报告者也可使用 [Confidential Issue](https://docs.gitlab.com/user/project/issues/confidential_issues/)，先核对可见范围。若没有可靠的私下联系方式，可在公开 Issue 中仅询问安全报告渠道，**不要**披露漏洞本身、受影响的细节或复现材料。
+3. 请勿在普通 Issue、公开 PR、代码评论、CI 日志或共享经验库中披露未修复问题的细节。保密 Issue 仍有多名可见成员，附件也要先脱敏。涉及第三方组件时由维护者协调上游处理。
 
 ## 报告中应包含什么
 
@@ -24,3 +24,11 @@
 维护者在受限范围内核对报告和受影响版本，确定修复、回归验证和披露安排。修复与公告协调完成前保持必要的访问限制。是否回移到其他版本或分支，由维护者结合影响和实际发布情况决定。
 
 Agent 与 OCR 遵循相同的披露边界。遇到敏感内容，公开反馈仅保留安全的位置提示和信息类别，必要细节转入保密渠道。先核对模型服务和输入的授权范围，不能把疑似泄露的 diff、历史评论或未脱敏的日志提交给未经授权的服务。离线检查方法见 [OCR 审查规则](doc/ocr_review.md)。
+
+## English summary
+
+Report suspected vulnerabilities privately. Open the repository's [Security tab](https://github.com/spacemit-com/spacemit-ep/security) and use **Report a vulnerability** if available. If it is unavailable, contact a maintainer through an already established private support channel. If no private channel is known, ask for one in a public issue without disclosing the vulnerability or its details.
+
+Include the affected version or commit, platform, backend, impact, and a minimal reproducible example using synthetic, sanitized inputs. Do not include credentials, production data, private device addresses, or full memory dumps. Use regular issues for non-security compatibility problems.
+
+Identify the affected release(s) from [GitHub Releases](https://github.com/spacemit-com/spacemit-ep/releases); if the range is not known, report the exact tested version or commit. This repository does not state a fixed support lifetime or promise backports for every version. Maintainers determine fixes and affected release branches after verification, and coordinate disclosure privately.

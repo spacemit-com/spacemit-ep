@@ -1,15 +1,16 @@
 # 贡献指南
 
-本指南适用于开发者和 Agent，说明开发分支、Merge Request（MR）、代码风格和提交要求。
+本指南适用于开发者和 Agent，说明开发分支、Pull Request（PR）、代码风格和提交要求。
+公开贡献者请从[仓库贡献入口](../CONTRIBUTING.md)开始，通过 GitHub fork + PR 向 `main` 提交；内部 GitLab 工作流中的等价 Merge Request（MR）沿用本指南。
 项目通用规则以 [AGENTS.md](../AGENTS.md) 为准；本指南补充面向贡献者的具体约定。
 构建环境和命令见 [开发指南](development.md#源码构建)。
 
-发现疑似安全问题或凭据泄露时，按[安全报告指南](../SECURITY.md)私下联系维护者。普通 Issue、MR 和自动评审中仅保留可公开的脱敏信息。
+发现疑似安全问题或凭据泄露时，按[安全报告指南](../SECURITY.md)私下联系维护者。普通 Issue、PR 和自动评审中仅保留可公开的脱敏信息。
 
 ## 工作范围
 
-- 在开发分支完成修改，通过 MR 合入 `main`。不直接向主线提交开发改动。
-- 一个分支和一个 MR 对应一个明确任务，避免混入无关重构、格式化或依赖升级。
+- 在开发分支完成修改，通过 PR 合入 `main`。不直接向主线提交开发改动。
+- 一个分支和一个 PR 对应一个明确任务，避免混入无关重构、格式化或依赖升级。
 - 修改前阅读相关接口、调用方、共享工具和设计文档，说明目标、约束及验证方式。
 - 优先采用满足需求的简单实现，复用现有类型和工具，避免重复实现、无实际需求的抽象及模型专用硬编码。
 - 不重写或强推已经共享的提交历史。
@@ -24,7 +25,7 @@ agent/<type>/<topic>
 ```
 
 - Agent 开发的分支必须使用 `agent/` 前缀，包括开发者委托 Agent 完成的工作。
-- 个人开发分支使用姓名完整拼音作为前缀，全小写、无声调。
+- 公开贡献者使用自己的 GitHub 用户名作为前缀（小写）；内部开发者可以沿用姓名完整拼音（小写、无声调）。
 - `type` 只能取下表中的小写枚举值。
 - `topic` 使用小写英文单词和数字，以单个 `-` 分隔；不使用空格、下划线或中文。
 - 需要关联 Issue 时，可以在主题前添加编号，例如 `agent/fix/123-library-loading`。
@@ -43,7 +44,7 @@ agent/<type>/<topic>
 | `chore` | 无法归入上述类型的维护工作 |
 | `revert` | 回退已有变更 |
 
-重构统一使用 `refactor`，缺陷修复统一使用 `fix`。紧急程度通过 MR 标签体现，
+重构统一使用 `refactor`，缺陷修复统一使用 `fix`。紧急程度通过 PR 标签体现，
 不增加 `bugfix`、`hotfix` 等同义分支类型。
 
 ```text
@@ -53,7 +54,9 @@ agent/perf/reduce-buffer-allocation
 <user_name>/docs/contributing-guide
 ```
 
-## MR 标题
+<a name="mr-标题"></a>
+
+## PR 标题
 
 标题格式为一个模块标签加英文描述：
 
@@ -83,13 +86,13 @@ agent/perf/reduce-buffer-allocation
 - 标题不包含姓名、分支名或 Agent 标识，不使用 `update code`、`some fixes` 等含糊描述。
 - 按主要目的选模块：算子修复及其回归测试归 `OPERATOR`，单独补充测试归 `TEST`；
   为完善流水线而修改 CI 调用的脚本归 `CI`；跨模块架构重构归 `FRAMEWORK`。
-- 不使用 `MISC`、`OTHER` 等兜底标签。扩展枚举时先更新本指南，不能在某个 MR 中临时自创标签。
-- 未完成的 MR 使用 GitLab Draft 状态。GitLab 展示的 `Draft:` 前缀单独处理，后面的标题仍遵循上述格式。
-- MR 范围变化后同步更新标题和描述；分支名可以保留。
+- 不使用 `MISC`、`OTHER` 等兜底标签。扩展枚举时先更新本指南，不能在某个 PR 中临时自创标签。
+- 未完成的 PR 使用 GitHub Draft 状态。内部 GitLab MR 的 `Draft:` 前缀单独处理，后面的标题仍遵循上述格式。
+- PR 范围变化后同步更新标题和描述；分支名可以保留。
 
-分支中的 `type` 表示变更类型，MR 标签表示主要影响的模块，两者分别选择：
+分支中的 `type` 表示变更类型，PR 标签表示主要影响的模块，两者分别选择：
 
-| 分支 | MR 标题 |
+| 分支 | PR 标题 |
 |------|---------|
 | `agent/refactor/frontend-layout` | `[FRAMEWORK] Isolate ONNX Runtime integration` |
 | `<user_name>/fix/conv-padding` | `[OPERATOR] Fix asymmetric convolution padding` |
@@ -113,7 +116,7 @@ agent/perf/reduce-buffer-allocation
 Markdown 需要显式换行时，可使用 `<br>`，不要依赖会被 hook 清除的行尾空格。
 格式工具的版本及检查范围统一由 [.pre-commit-config.yaml](../.pre-commit-config.yaml) 定义。
 
-- C++ 使用 C++17，命名遵循所在模块，代码标识符使用英文。注释重点解释原因、约束和边界条件。
+- 主项目 C++ 使用 C++17，CINN 目标沿用现有的 C++20 要求；命名遵循所在模块，代码标识符使用英文。注释重点解释原因、约束和边界条件。
 - 新代码放入职责对应的目录和命名空间，模块映射与边界见 [架构文档](architecture.md)。
 - `src/frontend/onnxruntime/` 内直接使用 ORT 公开 API；共享引擎模块不得依赖 ORT SDK 或适配层头文件。
   独立 ORT 使用方按架构约定显式声明依赖。
@@ -150,7 +153,7 @@ Markdown 需要显式换行时，可使用 `<br>`，不要依赖会被 hook 清�
 ## 文档与仓库内容
 
 - 产品首页介绍使用和部署方式。开发指南和设计说明放在 `doc/`，从[文档索引](README.md)进入。
-- 接口、配置、构建选项和行为变化，与描述它们的文档在同一个 MR 更新。
+- 接口、配置、构建选项和行为变化，与描述它们的文档在同一个 PR 更新。
 - ONNX 支持变更同步更新[后端支持表](supported_operators.md)。新增或修改 PIR schema 时同步更新 [PIR 算子定义](pir_op_def.md)。
 - TileCompiler 设计更新在 [doc/tile_compiler](tile_compiler/README.md)，
   kernel 接口文档见 [doc/okf-helper](okf-helper/SKILL.md)。
@@ -158,7 +161,9 @@ Markdown 需要显式换行时，可使用 `<br>`，不要依赖会被 hook 清�
 - 源码、脚本、测试和文档不得写入开发机相关的绝对路径；使用仓库相对路径、构建变量、环境变量或命令行参数。
   平台 ABI 路径及共享基础设施路径按 [AGENTS.md](../AGENTS.md) 的例外规则处理。
 
-## 提交与 MR 检查
+<a name="提交与-mr-检查"></a>
+
+## 提交与 PR 检查
 
 安装并使用统一的 pre-commit 流程，系统需提供 `shellcheck`：
 
@@ -186,13 +191,12 @@ Agent 工作流检查由 pre-commit 独立安装解析依赖。直接运行时�
 3. hook 修改文件后，检查修改、重新暂存并再次执行，直到所有适用的 hooks 通过。
 4. 使用简洁英文提交消息描述实际变化，例如 `Add contribution guidelines and editor settings`。
 
-MR 描述至少包含：
+PR 描述至少包含：
 
 - **问题与变化**：解决的问题及最终行为，必要时给出修改前后的例子。
 - **影响范围**：涉及模块、兼容性影响、迁移要求。
 - **验证证据**：构建选项、测试命令或筛选条件、运行结果，硬件相关变更注明设备类型及配置。
 - **未验证范围**：未执行、跳过、失败及剩余限制。
 
-关键结论写入 MR 正文，不能仅引用本机路径或忽略目录中的日志。
-合并前应通过适用的 CI 检查，并由至少一名维护者审阅。CI 的实际检查范围以
-[流水线配置](../.gitlab-ci.yml) 为准。
+关键结论写入 PR 正文，不能仅引用本机路径或忽略目录中的日志。
+合并前应通过适用的 CI 检查，并由至少一名维护者审阅。公开 CI 的实际检查范围以 [GitHub Actions 配置](../.github/workflows/build.yml) 与对应 commit 的运行结果为准；内部 GitLab 检查范围见 [.gitlab-ci.yml](../.gitlab-ci.yml)。

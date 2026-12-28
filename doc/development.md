@@ -1,6 +1,6 @@
 # SpacemiT-EP 开发指南
 
-新贡献者从[贡献指南](CONTRIBUTING.md)了解分支、MR、代码风格和提交要求。
+新贡献者先阅读[公开贡献入口](../CONTRIBUTING.md)与[详细贡献指南](CONTRIBUTING.md)，了解分支、PR、代码风格和提交要求。
 [架构文档](architecture.md)说明源码模块、公共接口和依赖边界。
 从发布包运行模型或接入应用，见[产品首页](../README.md)和[发布包使用说明](Release_README.md)。
 
@@ -18,7 +18,8 @@
 
 ### 前提条件
 
-- CMake 3.30 或更高版本，支持 C++17 的 GCC 或 Clang。
+- CMake 3.30 或更高版本。EP 主代码使用 C++17，CINN 组件要求 C++20，因此完整源码构建需支持 C++20 的 GCC 或 Clang。
+- Linux 主机需提供 Git、C/C++ 编译器、构建工具（例如 Ninja 或 Make）、Python 3 和解压工具。`scripts/build.sh` 默认构建 Python wheel，需要 `setuptools` 与 `wheel`。公共 CI 使用 Ubuntu 24.04、Python 3.12，并由 [Build EP action](../.github/actions/build-ep/action.yml) 固定相关工具版本。
 - ONNX Runtime SDK 的默认版本为 `1.31.1+spacemit.a0`，可通过 `ONNXRUNTIME_INSTALL_DIR` 覆盖。
 - 使用包含匹配编译器和 sysroot 的 SpacemiT RISC-V 交叉工具链，例如 `spacemit-toolchain-linux-glibc-x86_64-v1.2.4`。
 
@@ -33,18 +34,28 @@ EP 使用预编译或已安装的 ONNX Runtime SDK。
 未设置 `ONNXRUNTIME_INSTALL_DIR` 时，CMake 会按目标平台自动从 `cmake/deps.txt` 下载对应架构的
 预编译 SDK（`rv64`、`rv64-ohos`、`x86_64`）。如需使用本地自定义 SDK，可将 `ONNXRUNTIME_INSTALL_DIR`
 指向包含 `include` 和 `lib` 的安装目录（支持发行包的平铺头文件及 CMake install 的 `include/onnxruntime` 目录，无需 pkg-config）。
-以下命令均从仓库根目录执行。将 `TOOLCHAIN_ROOT` 设为 RISC-V 工具链根目录，然后初始化子模块。
+以下命令均从仓库根目录执行。公开贡献者可以直接从 GitHub 克隆或 fork，无需全量递归初始化子模块；可选 `spine-mlir` 指向内部 GitLab 源，需要额外授权。Default 和 TileCompiler 的常规构建无需该子模块。
+
+```bash
+git clone https://github.com/spacemit-com/spacemit-ep.git
+cd spacemit-ep
+```
+
+从 [SpacemiT 工具链发布页](https://github.com/spacemit-com/toolchain/releases) 获取匹配的工具链（示例为 v1.2.4 Linux glibc），将 `TOOLCHAIN_ROOT` 设为解压后的工具链根目录，然后初始化固定的公开 kernel 子模块。
 如果之前从 GitLab 初始化过 `spine-kernel`，先运行 `git submodule sync -- thirdparty/spine-kernel`，将本地子模块的远端地址更新为 GitHub 地址。
 
 ```bash
-git submodule update --init thirdparty/spine-kernel
+git submodule update --init -- thirdparty/spine-kernel
 ```
+
+公共网络构建时建议显式使用 `-DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM -DSPINE_KERNEL_DEPS_SOURCE=UPSTREAM`，与 GitHub Actions 使用的外部下载源一致，不需要内部 Nexus。下面示例中的平台和构建选项可按需要调整：
 
 #### RISC-V 64 交叉编译
 
 ```bash
 export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"
-bash scripts/build.sh riscv64 Release --release
+bash scripts/build.sh riscv64 Release --release \
+    -DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM -DSPINE_KERNEL_DEPS_SOURCE=UPSTREAM
 ```
 
 #### 本地 x86 构建（调试用）
@@ -53,7 +64,8 @@ RISC-V 工具链用于构建 EPC 交叉编译所需的运行库。
 
 ```bash
 export RISCV_ROOT_PATH="$TOOLCHAIN_ROOT"
-bash scripts/build.sh x86_64 Debug
+bash scripts/build.sh x86_64 Debug \
+    -DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM -DSPINE_KERNEL_DEPS_SOURCE=UPSTREAM
 ```
 
 #### RISC-V 64 Clang 交叉编译
@@ -266,6 +278,8 @@ cmake --build "$BUILD_DIR" --target spacemit_ep_test_contrib_ops spacemit_ep_tes
 
 ### 目标设备与整模型
 
+没有内部板卡或 NFS Modelzoo 权限的外部开发者，可先运行上述本地测试和[公开最小模型](quick_start.md)，提交实际运行结果并明确缺失的真机验证。整模型 CI 和内部资源的访问安排见[维护者 CI 指南](ci_test.md)。QEMU 用于功能验证，不作为 K1/K3 的性能依据。
+
 交叉编译用 `bash scripts/build.sh riscv64 Release`。将本次构建的测试和依赖库部署到目标设备，确认无干扰负载后，在设备上运行选定的用例。
 例如核对 IME2 INT8 MatMul 的单面板行补偿时，将 `DEVICE_TEST_DIR` 设为目标端测试程序所在目录。
 
@@ -293,6 +307,6 @@ Default 原生路径可用 [onnx_test_runner](tools/onnx_test_runner/README.md) 
 ## 提交前检查
 
 编辑器配置由 [.editorconfig](../.editorconfig) 提供。
-按[贡献指南](CONTRIBUTING.md#提交与-mr-检查)安装 pre-commit 和 Git hook。
+按[贡献指南](CONTRIBUTING.md#提交与-pr-检查)安装 pre-commit 和 Git hook。
 提交前对暂存改动执行 `pre-commit run`，检查工具和作用范围见
 [.pre-commit-config.yaml](../.pre-commit-config.yaml)。
