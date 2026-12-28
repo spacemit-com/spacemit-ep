@@ -900,7 +900,7 @@ TEST(Pointwise2DScalar, NewOpsArtifactSelectionAndSymbolRetention) {
         EXPECT_EQ(select(rvv_target, spe_binary_op::POW), SpeKernelArch::kScalar);
     }
 
-    // ModFloor (8 ints scalar+RVV) & ModTrunc (8 ints scalar+RVV, f16/f32 scalar-only).
+    // ModFloor is integer-only. ModTrunc also supports same-type FP16/FP32.
     const std::array<SpeKernelDType, 8> int_types{
         SpeKernelDType::kInt8,  SpeKernelDType::kUInt8,  SpeKernelDType::kInt16, SpeKernelDType::kUInt16,
         SpeKernelDType::kInt32, SpeKernelDType::kUInt32, SpeKernelDType::kInt64, SpeKernelDType::kUInt64,
@@ -919,6 +919,10 @@ TEST(Pointwise2DScalar, NewOpsArtifactSelectionAndSymbolRetention) {
                      std::invalid_argument);
         EXPECT_TRUE(SupportsSpeBinary2D(int(dt), int(dt), int(dt), int(spe_binary_op::ModTrunc)));
         EXPECT_EQ(SelectSpeBinary2DNs(rvv_target, int(dt), int(dt), int(dt), int(spe_binary_op::ModTrunc)).arch,
+                  SpeKernelArch::kRvv);
+        EXPECT_EQ(SelectSpeBinary2DNs(cap0_target, int(dt), int(dt), int(dt), int(spe_binary_op::ModTrunc)).arch,
+                  SpeKernelArch::kScalar);
+        EXPECT_EQ(SelectSpeBinary2DNs(0, int(dt), int(dt), int(dt), int(spe_binary_op::ModTrunc)).arch,
                   SpeKernelArch::kScalar);
     }
     EXPECT_FALSE(SupportsSpeBinary2D(int(SpeKernelDType::kFloat64), int(SpeKernelDType::kFloat64),
@@ -1371,6 +1375,98 @@ TEST(Pointwise2DRvv, NewUnaryKernels) {
     RunShrinkTest<uint32_t, true>();
     RunShrinkTest<int64_t, true>();
     RunShrinkTest<uint64_t, true>();
+}
+
+// Include quotients that round up to an integer (1.f / .1f), exceed the
+// precision of FP32, or overflow an unscaled division. Mix these with lanes
+// that need no reduction so a long-running lane cannot disturb its neighbors.
+template <typename T> void CheckFloatModRows() {
+    constexpr int64_t rows = 3, cols = 259, lp = cols + 5, rp = cols + 9, pitch = cols + 11;
+    const float       tiny       = sizeof(T) == 2 ? 0x1p-24f : 0x1p-149f;
+    const float       limit      = sizeof(T) == 2 ? 65504.f : std::numeric_limits<float>::max();
+    const float       cases[][2] = {
+        { 1.f, .1f },
+        { -1.f, -.1f },
+        { 5.3f, -2.f },
+        { -5.3f, 2.f },
+        { -6.f, 3.f },
+        { -0.f, 2.f },
+        { +0.f, -2.f },
+        { -tiny, 1.f },
+        { limit, tiny },
+        { -limit, 3 * tiny },
+        { limit, -0x1p-14f },
+        { 0x1p23f, 1.25f },
+        { 0x1p100f, 1.5f },
+        { 0x1p120f, 1.75f },
+        { 0x1p120f, 0x1.8p-120f },
+        { std::nextafter(6.f, 0.f), 2.f },
+        { std::nextafter(6.f, INFINITY), 2.f },
+        { 2.f, 0.f },
+        { -2.f, -0.f },
+        { 0.f, 0.f },
+        { INFINITY, 1.f },
+        { -INFINITY, -INFINITY },
+        { -1.f, INFINITY },
+        { -0.f, -INFINITY },
+        { NAN, 1.f },
+        { 1.f, NAN }
+    };
+    const auto fn    = &ext::rvv::spe_binary_2d<T, T, T, spe_binary_op::ModTrunc>;
+    const int  saved = std::fegetround();
+    for (const auto [lr, lc, rr, rc] : std::array<std::array<int64_t, 4>, 5>{
+             { { rows, cols, rows, cols },
+              { rows, cols, rows, 1 },
+              { rows, 1, rows, cols },
+              { rows, 1, 1, cols },
+              { 1, cols, rows, 1 } }
+    }) {
+        std::vector<T> lhs(rows * lp + 2, T(33)), rhs(rows * rp + 3, T(33));
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t c = 0; c < cols; ++c) {
+                const auto & pair   = cases[(r + c) % std::size(cases)];
+                lhs[2 + r * lp + c] = T(pair[0]);
+                rhs[3 + r * rp + c] = T(pair[1]);
+            }
+        }
+        lhs[2 + cols - 1] = T(-limit);
+        rhs[3 + cols - 1] = T(3 * tiny);
+        for (int alias : { 0, 1, 2 }) {
+            if ((alias == 1 && (lr != rows || lc != cols)) || (alias == 2 && (rr != rows || rc != cols))) {
+                continue;
+            }
+            const int64_t offset   = alias == 1 ? 2 : alias == 2 ? 3 : 4;
+            const int64_t stride   = alias == 1 ? lp : alias == 2 ? rp : pitch;
+            const auto    initial  = alias == 1 ? lhs : alias == 2 ? rhs : std::vector<T>(rows * pitch + 4, T(33));
+            auto          expected = initial;
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int64_t c = 0; c < cols; ++c) {
+                    const double x                    = lhs[2 + (lr == 1 ? 0 : r) * lp + (lc == 1 ? 0 : c)];
+                    const double y                    = rhs[3 + (rr == 1 ? 0 : r) * rp + (rc == 1 ? 0 : c)];
+                    expected[offset + r * stride + c] = T(std::fmod(x, y));
+                }
+            }
+            for (int mode : { FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO }) {
+                SCOPED_TRACE(mode);
+                auto actual = initial;
+                EXPECT_EQ(std::fesetround(mode), 0);
+                fn(alias == 1 ? actual.data() : lhs.data(), 2 * sizeof(T), lp * sizeof(T),
+                   alias == 2 ? actual.data() : rhs.data(), 3 * sizeof(T), rp * sizeof(T), actual.data(),
+                   offset * sizeof(T), stride * sizeof(T), lr, lc, rr, rc);
+                EXPECT_EQ(std::fegetround(), mode);
+                std::fesetround(saved);
+                for (size_t i = 0; i < actual.size(); ++i) {
+                    ExpectExactWithSign(expected[i], actual[i]);
+                }
+            }
+        }
+    }
+    fn(nullptr, 0, 0, nullptr, 0, 0, nullptr, 0, 0, 1, cols, 0, cols);
+}
+
+TEST(Pointwise2DRvv, FloatModTruncHandlesBroadcastAliasesAndExtremeQuotients) {
+    CheckFloatModRows<float>();
+    CheckFloatModRows<_spe_fp16_>();
 }
 
 TEST(Pointwise2DRvv, ModAndBitShiftKernels) {

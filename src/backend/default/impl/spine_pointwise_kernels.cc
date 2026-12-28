@@ -190,7 +190,7 @@ template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
             case B::POW:
                 return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::POW);
             case B::ModTrunc:
-                return &ext::scalar::spe_binary_2d<T, T, T, B::ModTrunc>;
+                return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::ModTrunc);
             case B::PReLU:
                 return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::PReLU);
             case B::GegluErf:

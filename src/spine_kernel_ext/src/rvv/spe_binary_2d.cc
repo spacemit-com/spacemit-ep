@@ -123,6 +123,72 @@ void PowHalfRow(const _spe_fp16_ * lhs,
         PREFIX##_##NAME##_fv(cols, lhs[0], rhs, out); \
     }
 
+// Divide magnitudes toward zero so that a quotient just below an integer
+// never rounds up to that integer. For q >= 2^23 every FP32 value is
+// already integral. Each fused subtraction then removes an integer multiple
+// of the divisor without rounding the product separately.
+template <typename T> inline vfloat32m4_t FloatMod(vfloat32m4_t x, vfloat32m4_t y, size_t vl) {
+    auto       r = __riscv_vfabs_v_f32m4(x, vl);
+    const auto d = __riscv_vfabs_v_f32m4(y, vl);
+    // A finite dividend modulo infinity is unchanged. Zero divisors,
+    // non-finite dividends and NaN divisors produce NaN.
+    const auto valid =
+        __riscv_vmand_mm_b8(__riscv_vmflt_vf_f32m4_b8(r, INFINITY, vl), __riscv_vmfgt_vf_f32m4_b8(d, 0.f, vl), vl);
+    auto active = __riscv_vmand_mm_b8(valid, __riscv_vmfle_vv_f32m4_b8(d, r, vl), vl);
+    while (__riscv_vfirst_m_b8(active, vl) >= 0) {
+        auto step = d;
+        if constexpr (std::is_same_v<T, float>) {
+            // Limit the encoded exponent gap to 101. Even a subnormal
+            // divisor needs at most 23 more bits, so r/step stays finite.
+            // Each scale is an exact integer multiple no larger than r.
+            const auto limit = __riscv_vsub_vx_i32m4(__riscv_vreinterpret_v_f32m4_i32m4(r), 101 << 23, vl);
+            for (int k = 0; k < 2; ++k) {
+                const auto scale = __riscv_vmand_mm_b8(
+                    active, __riscv_vmslt_vv_i32m4_b8(__riscv_vreinterpret_v_f32m4_i32m4(step), limit, vl), vl);
+                if (__riscv_vfirst_m_b8(scale, vl) < 0) {
+                    break;
+                }
+                step = __riscv_vfmul_vf_f32m4_mu(scale, step, step, 0x1p100f, vl);
+            }
+        }
+        auto q = __riscv_vfdiv_vv_f32m4_rm_mu(active, __riscv_vfmv_v_f_f32m4(0.f, vl), r, step, __RISCV_FRM_RTZ, vl);
+        const auto small = __riscv_vmflt_vf_f32m4_b8(q, 0x1p23f, vl);
+        const auto whole = __riscv_vfcvt_rtz_x_f_v_i32m4_m(small, q, vl);
+        q                = __riscv_vfcvt_f_x_v_f32m4_mu(small, q, whole, vl);
+        r                = __riscv_vfnmsac_vv_f32m4_mu(active, r, q, step, vl);
+        active           = __riscv_vmand_mm_b8(active, __riscv_vmfle_vv_f32m4_b8(d, r, vl), vl);
+    }
+    const auto signed_result = __riscv_vfsgnj_vv_f32m4(r, x, vl);
+    return __riscv_vfmerge_vfm_f32m4(signed_result, NAN, __riscv_vmnot_m_b8(valid, vl), vl);
+}
+
+template <typename T> inline vfloat32m4_t LoadModInput(const T * data, int64_t cols, int64_t col, size_t vl) {
+    if (cols == 1) {
+        return __riscv_vfmv_v_f_f32m4(static_cast<float>(data[0]), vl);
+    }
+    if constexpr (std::is_same_v<T, float>) {
+        return __riscv_vle32_v_f32m4(data + col, vl);
+    } else {
+        return __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(data + col, vl), vl);
+    }
+}
+
+template <typename T>
+void FloatModRow(const T * lhs, const T * rhs, T * out, int64_t lhs_cols, int64_t rhs_cols, int64_t cols) {
+    for (int64_t col = 0; col < cols;) {
+        const size_t vl     = __riscv_vsetvl_e32m4(cols - col);
+        const auto   a      = LoadModInput(lhs, lhs_cols, col, vl);
+        const auto   b      = LoadModInput(rhs, rhs_cols, col, vl);
+        const auto   result = FloatMod<T>(a, b, vl);
+        if constexpr (std::is_same_v<T, float>) {
+            __riscv_vse32_v_f32m4(out + col, result, vl);
+        } else {
+            __riscv_vse16_v_f16m2(out + col, __riscv_vfncvt_f_f_w_f16m2(result, vl), vl);
+        }
+        col += static_cast<int64_t>(vl);
+    }
+}
+
 template <typename T, spe_binary_op op>
 void BinaryRow(const T * lhs, const T * rhs, T * out, int64_t lhs_cols, int64_t rhs_cols, int64_t cols) {
     if constexpr (std::is_same_v<T, float>) {
@@ -421,7 +487,11 @@ void spe_binary_2d(void *  lhs,
         } else if constexpr (integer) {
             IntegerRow<L, op>(lhs_ptr, rhs_ptr, out_ptr, x1, x3, cols);
         } else if constexpr (std::is_same_v<L, R> && std::is_same_v<L, O>) {
-            BinaryRow<L, op>(lhs_ptr, rhs_ptr, out_ptr, x1, x3, cols);
+            if constexpr (op == spe_binary_op::ModTrunc) {
+                FloatModRow(lhs_ptr, rhs_ptr, out_ptr, x1, x3, cols);
+            } else {
+                BinaryRow<L, op>(lhs_ptr, rhs_ptr, out_ptr, x1, x3, cols);
+            }
         } else {
             static_assert(std::is_same_v<L, float> && std::is_same_v<R, float> && std::is_same_v<O, _spe_fp16_> &&
                           op == spe_binary_op::MUL);
@@ -456,6 +526,7 @@ INSTANTIATE_ARITHMETIC(int64_t)
 
 #define INSTANTIATE_SAME(T)                \
     INSTANTIATE_ARITHMETIC(T)              \
+    INSTANTIATE_BINARY(T, T, T, ModTrunc)  \
     INSTANTIATE_BINARY(T, T, T, MUL_ADD)   \
     INSTANTIATE_BINARY(T, T, T, POW)       \
     INSTANTIATE_BINARY(T, T, T, PReLU)     \

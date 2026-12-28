@@ -1500,9 +1500,11 @@ TEST(Pointwise2DArtifacts, EveryRegisteredInstanceLinksToItsDeclaredScope) {
     ExportRvvBinary<int64_t, int64_t, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL, spe_binary_op::DIV>(
         rvv_arch);
     ExportRvvBinary<float, float, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL, spe_binary_op::DIV,
-                    spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>(rvv_arch);
+                    spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU, spe_binary_op::ModTrunc>(
+        rvv_arch);
     ExportRvvBinary<_spe_fp16_, _spe_fp16_, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
-                    spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>(rvv_arch);
+                    spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU,
+                    spe_binary_op::ModTrunc>(rvv_arch);
     ExportRvvBinary<float, _spe_fp16_, spe_binary_op::MUL>(rvv_arch);
     ExportRvvQuantize<float, int16_t>(rvv_arch);
     ExportRvvQuantize<float, int32_t>(rvv_arch);

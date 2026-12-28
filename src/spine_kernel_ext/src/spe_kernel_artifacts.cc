@@ -3116,6 +3116,10 @@ SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dty
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::Swiglu)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::MUL)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::ModTrunc)),
         std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
                         static_cast<int>(spe_binary_op::ModFloor)),
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
@@ -4076,6 +4080,8 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_BINARY_RVV(uint64_t, OP)
     RETAIN_EXT_MOD_RVV_INT(ModFloor)
     RETAIN_EXT_MOD_RVV_INT(ModTrunc)
+    RETAIN_EXT_BINARY_RVV(float, ModTrunc)
+    RETAIN_EXT_BINARY_RVV(_spe_fp16_, ModTrunc)
 #undef RETAIN_EXT_MOD_RVV_INT
     RETAIN_EXT_BINARY_RVV(int32_t, ADD)
     RETAIN_EXT_BINARY_RVV(int32_t, SUB)
