@@ -20,4 +20,4 @@ RVV 填充操作负责整行填充和开头需要完整填充的 M 块。三种�
 
 ## 稠密 K 分块累加与单次尾处理
 
-`spe_mmt4d_kchunk_acc`、`spe_direct_conv2d_kchunk_acc` 和 `spe_dense_epilogue_finalize` 在 IME2 VLENB128 上采用 `PackedPtr` 接口（不透明 `Ime2V16V31Layout`，每 `16×32` 微块 2048 字节，`kIme2V16V31Tile`），为 FP16 `m16n32k8` 与 INT8 `m16n32k16` 提供零栈缓冲的 K/IC 分块累加与单次尾处理归约（显式接收可选 `out_rhs` 残差输入，同时支持 FP16、INT8→INT8 REQUANT 及 INT8→FP32/FP16 DEQUANT 的原地与非原地二元加，将多 Split 寄存器内归约、零点修正、后处理与写回融合在单一内联汇编块中，完整声明 `v0..v31` clobber），详见 [OKF 稠密 K 分块内核](../okf-helper/references/nn.md#dense-k-blocking-and-split-k-kernels)。
+`spe_mmt4d_kchunk_acc`、`spe_direct_conv2d_kchunk_acc` 和 `spe_dense_epilogue_finalize` 在 IME2 VLENB128 上采用标准 `PackedPtr` 接口（累加器使用折叠布局 `TileLayout<R<2>, C<4>, R<8>, C<8>>`，每 `16×32` 微块 2048 字节，精确对应 `v16..v31` 物理排布），为 FP16 `m16n32k8` 与 INT8 `m16n32k16` 提供零栈缓冲的 K/IC 分块累加与单次尾处理归约（显式接收可选 `out_rhs` 残差输入，同时支持 FP16、INT8→INT8 REQUANT 及 INT8→FP32/FP16 DEQUANT 的原地与非原地二元加，将多 Split 寄存器内归约、零点修正、后处理与写回融合在单一内联汇编块中，完整声明 `v0..v31` clobber），详见 [OKF 稠密 K 分块内核](../okf-helper/references/nn.md#dense-k-blocking-and-split-k-kernels)。

@@ -205,7 +205,7 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
         detail::DenseKChunkConfig k_cfg;
         k_cfg.allow_seq_k             = kchunk_.available && k_ > config_.kb;
         k_cfg.allow_split_k           = k_cfg.allow_seq_k && options.workers > 1 && batches_ == 1;
-        k_cfg.acc_tile_bytes          = kchunk_.acc_layout.tile_bytes;
+        k_cfg.acc_tile_bytes          = kchunk_.acc_tile_bytes;
         k_cfg.split_k_partials_budget = kSplitKPartialsBudget;
         k_cfg.need_b_scratch          = true;
 

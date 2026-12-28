@@ -123,36 +123,11 @@ enum class spe_bitwise_op : int64_t {
     ShiftRight = 5,
 };
 
-// Opaque 16x32 hardware v16..v31 register-image layout for IME2 accumulators.
-// Intentionally distinct from Tile2D<16, 32> so row-major and IME2 views
-// cannot be mixed at compile time or in type_index dispatch tables.
-struct Ime2V16V31Layout {
-    using canonical_t                  = Ime2V16V31Layout;
-    static constexpr size_t tile_r     = 16;
-    static constexpr size_t tile_c     = 32;
-    static constexpr size_t tile_elems = 512;
-};
-
-template <typename T> using Ime2AccPtr      = PackedPtr<T, Ime2V16V31Layout>;
-template <typename T> using ConstIme2AccPtr = ConstPackedPtr<T, Ime2V16V31Layout>;
-
-// Accumulator storage descriptor exchanged between spe_*_kchunk_acc and
-// spe_dense_epilogue_finalize. Dispatchers treat each (mb x nb) micro-tile
-// as an opaque 64-byte-aligned byte span of `tile_bytes`.
-enum class spe_dense_acc_format : uint32_t {
-    kRowMajorTile   = 0,  // Row-major [mb, nb] FP32 or INT32 tile (scalar / RVV)
-    kIme2V16V31Tile = 1,  // Hardware v16..v31 register image (IME2 m16n32, 2048 B)
-};
-
-struct spe_dense_acc_layout {
-    spe_dense_acc_format format{ spe_dense_acc_format::kRowMajorTile };
-    int64_t              tile_bytes{ 0 };
-    int64_t              elem_bytes{ 4 };
-};
-
 // Erased runtime callable signatures (positioned pointers, byte strides).
-// Internal kernels use strongly-typed PackedPtr views; entry adapters
-// construct those views without dropping constness.
+// Internal kernels use strongly-typed PackedPtr views (e.g., Tile2D<MB, NB>
+// for row-major accumulators and TileLayout<R<2>, C<4>, R<8>, C<8>> for IME2
+// 16x32 v16..v31 accumulators); entry adapters construct those views without
+// dropping constness.
 using spe_mmt4d_kchunk_acc_fn = void (*)(const void *           lhs,
                                          std::array<int64_t, 2> lhs_stride,
                                          const void *           rhs,
@@ -224,14 +199,14 @@ using spe_im2col_pack_kslice_2d_fn = void (*)(const void *           data_im,
 
 struct spe_mmt4d_kchunk_acc_artifact {
     spe_mmt4d_kchunk_acc_fn fn{ nullptr };
-    spe_dense_acc_layout    acc_layout{};
+    int64_t                 acc_tile_bytes{ 0 };
     std::type_index         acc_type{ typeid(void) };  // Canonical ConstPackedPtr<AccT, AccTile>
     uint8_t                 arch{ 0 };                 // Matches cinn::backends::SpeKernelArch
 };
 
 struct spe_direct_conv2d_kchunk_acc_artifact {
     spe_direct_conv2d_kchunk_acc_fn fn{ nullptr };
-    spe_dense_acc_layout            acc_layout{};
+    int64_t                         acc_tile_bytes{ 0 };
     std::type_index                 acc_type{ typeid(void) };
     uint8_t                         arch{ 0 };
 };

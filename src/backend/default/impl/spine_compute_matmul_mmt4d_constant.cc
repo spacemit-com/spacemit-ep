@@ -130,7 +130,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         detail::DenseKChunkConfig k_cfg;
         k_cfg.allow_seq_k    = kchunk_.available && m > 0 && packed_.k > config_.kb;
         k_cfg.allow_split_k  = k_cfg.allow_seq_k && options.workers > 1 && config_.groups == 1 && uniform_m_tiles;
-        k_cfg.acc_tile_bytes = kchunk_.acc_layout.tile_bytes;
+        k_cfg.acc_tile_bytes = kchunk_.acc_tile_bytes;
         k_cfg.split_k_partials_budget = kSplitKPartialsBudget;
 
         schedule_ = detail::MakeDenseSchedule(

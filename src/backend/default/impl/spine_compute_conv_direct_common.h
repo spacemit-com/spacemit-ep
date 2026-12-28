@@ -258,7 +258,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
         analysis_options.allow_a_cache           = selection_.compact_rows;
         analysis_options.allow_seq_k             = k_enabled;
         analysis_options.allow_split_k           = k_enabled && p.team_workers > 1;
-        analysis_options.acc_tile_bytes          = selection_.kchunk.acc_layout.tile_bytes;
+        analysis_options.acc_tile_bytes          = selection_.kchunk.acc_tile_bytes;
         analysis_options.acc_tiles_per_m_block   = CeilDivide(ow_, c.mb);
         analysis_options.split_k_partials_budget = kDirectSplitICPartialsBudget;
         analysis_options.k_align                 = c.kb;
@@ -278,7 +278,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
                                std::min(ic_aligned, Multiply(CeilDivide(std::max(tile.k_tile, c.kb), c.kb), c.kb));
         p.m_threads      = tile.m_thread;
         p.n_threads      = tile.n_thread;
-        p.acc_tile_bytes = selection_.kchunk.acc_layout.tile_bytes;
+        p.acc_tile_bytes = selection_.kchunk.acc_tile_bytes;
         p.a_bytes        = a_size(p.m_tile, p.k_tile);
         p.b_bytes        = b_size(p.n_tile, p.k_tile);
         p.bias_bytes     = meta_bytes_;

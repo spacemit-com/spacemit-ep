@@ -32,11 +32,17 @@ using cinn::backends::SpeKernelArch;
 using cinn::backends::SpeKernelDType;
 using cinn::backends::SpeKernelTarget;
 
+using mlir::speir::C;
 using mlir::speir::ConstPackedPtr;
 using mlir::speir::PackedPtr;
+using mlir::speir::R;
+using mlir::speir::RowMajor;
 using mlir::speir::Tile2D;
 using mlir::speir::Tile2D_T;
+using mlir::speir::TileLayout;
 using mlir::speir::spekernel::spe_epilogue_params_t;
+
+using Ime2AccTile = TileLayout<R<2>, C<4>, R<8>, C<8>>;
 
 using namespace mlir::speir::spekernel_ext;
 
@@ -222,10 +228,15 @@ TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues)
                                                static_cast<int>(SpeKernelDType::kInt8), 16, 32, 16, 3, 3, 1, 1)
                   .arch,
               SpeKernelArch::kIme2);
-    EXPECT_EQ(SelectSpeDenseEpilogueFinalizeNs(
-                  SpeKernelTarget(k3_a100, all_caps), static_cast<int>(SpeKernelDType::kFloat16),
-                  static_cast<int>(SpeKernelDType::kFloat16), 16, 32, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP,
-                  static_cast<uint32_t>(spe_dense_acc_format::kIme2V16V31Tile))
+    using Ime2F32Acc = ConstPackedPtr<float, Ime2AccTile>;
+    using Ime2I32Acc = ConstPackedPtr<int32_t, Ime2AccTile>;
+    using F16Out     = PackedPtr<_spe_fp16_, Tile2D<1, 1>>;
+    using I8Out      = PackedPtr<int8_t, Tile2D<1, 1>>;
+    static_assert(mlir::speir::is_layout_equivalent_v<Ime2AccTile, TileLayout<R<2>, C<4>, R<2>, R<4>, C<8>>>);
+    static_assert(Ime2F32Acc::tile_r == 16 && Ime2F32Acc::tile_c == 32 && Ime2F32Acc::tile_bytes == 2048);
+
+    EXPECT_EQ(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(k3_a100, all_caps), typeid(Ime2F32Acc), typeid(F16Out),
+                                               EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP)
                   .arch,
               SpeKernelArch::kIme2);
 
@@ -259,48 +270,46 @@ TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues)
     EXPECT_THROW(SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget(k3_a100, all_caps),
                                                   static_cast<int>(SpeKernelDType::kFloat16), 16, 32, 8, 5, 5, 1, 1),
                  std::invalid_argument);
-    // Finalize format mismatch rejected (both selector and type-safe getter).
-    EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(
-                     SpeKernelTarget(scalar, 0U), static_cast<int>(SpeKernelDType::kFloat16),
-                     static_cast<int>(SpeKernelDType::kFloat16), 16, 32, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP,
-                     static_cast<uint32_t>(spe_dense_acc_format::kIme2V16V31Tile)),
+    // Finalize layout mismatch rejected (both selector and type-safe getter).
+    EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(scalar, 0U), typeid(Ime2F32Acc), typeid(F16Out),
+                                                  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
                  std::invalid_argument);
-    EXPECT_NE(std::type_index(typeid(ConstIme2AccPtr<float>)),
-              std::type_index(typeid(ConstPackedPtr<float, Tile2D<16, 32>>)));
-    EXPECT_EQ((get_spe_dense_epilogue_finalize_function<ConstIme2AccPtr<float>, PackedPtr<_spe_fp16_, Tile2D<1, 1>>>(
-                   scalar, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
-                   .fn),
-              nullptr);
+    EXPECT_NE(std::type_index(typeid(Ime2F32Acc)), std::type_index(typeid(ConstPackedPtr<float, Tile2D<16, 32>>)));
+    EXPECT_EQ(
+        (get_spe_dense_epilogue_finalize_function<Ime2F32Acc, F16Out>(scalar, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP).fn),
+        nullptr);
+    // Physically equivalent folded spellings canonicalize to the same finalize entry.
+    EXPECT_EQ(
+        (get_spe_dense_epilogue_finalize_function<
+             PackedPtr<float, TileLayout<R<2>, C<4>, R<2>, R<4>, C<8>>, RowMajor, 64>, F16Out>(
+             k3_a100, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
+             .fn),
+        (get_spe_dense_epilogue_finalize_function<Ime2F32Acc, F16Out>(k3_a100, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP).fn));
 
     // Pruned epilogues must be rejected across scalar, RVV, and IME2.
     for (uint64_t pruned_f : { EPILOGUE_TYPE_MULSCALAR, EPILOGUE_TYPE_ADD_BIAS_PRELU_MINMAXCLIP,
                                EPILOGUE_TYPE_ADD_BIAS_LEAKYRELU_MINMAXCLIP }) {
-        EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(k3_a100, all_caps),
-                                                      static_cast<int>(SpeKernelDType::kFloat16),
-                                                      static_cast<int>(SpeKernelDType::kFloat16), 16, 32, pruned_f,
-                                                      static_cast<uint32_t>(spe_dense_acc_format::kIme2V16V31Tile)),
+        EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(k3_a100, all_caps), typeid(Ime2F32Acc),
+                                                      typeid(F16Out), pruned_f),
                      std::invalid_argument);
         EXPECT_THROW(
-            SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(scalar, 0U), static_cast<int>(SpeKernelDType::kFloat16),
-                                             static_cast<int>(SpeKernelDType::kFloat16), 16, 32, pruned_f,
-                                             static_cast<uint32_t>(spe_dense_acc_format::kRowMajorTile)),
+            SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(scalar, 0U), typeid(ConstPackedPtr<float, Tile2D<16, 32>>),
+                                             typeid(F16Out), pruned_f),
             std::invalid_argument);
-        EXPECT_EQ((get_spe_dense_epilogue_finalize_function<ConstPackedPtr<float, Tile2D<16, 32>>,
-                                                            PackedPtr<_spe_fp16_, Tile2D<1, 1>>>(scalar, pruned_f)
-                       .fn),
-                  nullptr);
+        EXPECT_EQ(
+            (get_spe_dense_epilogue_finalize_function<ConstPackedPtr<float, Tile2D<16, 32>>, F16Out>(scalar, pruned_f)
+                 .fn),
+            nullptr);
     }
     for (uint64_t pruned_q :
          { EPILOGUE_TYPE_ADD_BIAS_PRELU_MINMAXCLIP_REQUANT, EPILOGUE_TYPE_ADD_BIAS_SWISH_MINMAXCLIP_REQUANT }) {
-        EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(k3_a100, all_caps),
-                                                      static_cast<int>(SpeKernelDType::kInt8),
-                                                      static_cast<int>(SpeKernelDType::kInt8), 16, 32, pruned_q,
-                                                      static_cast<uint32_t>(spe_dense_acc_format::kIme2V16V31Tile)),
+        EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(k3_a100, all_caps), typeid(Ime2I32Acc),
+                                                      typeid(I8Out), pruned_q),
                      std::invalid_argument);
-        EXPECT_EQ((get_spe_dense_epilogue_finalize_function<ConstPackedPtr<int32_t, Tile2D<16, 32>>,
-                                                            PackedPtr<int8_t, Tile2D<1, 1>>>(scalar, pruned_q)
-                       .fn),
-                  nullptr);
+        EXPECT_EQ(
+            (get_spe_dense_epilogue_finalize_function<ConstPackedPtr<int32_t, Tile2D<16, 32>>, I8Out>(scalar, pruned_q)
+                 .fn),
+            nullptr);
     }
 }
 
@@ -467,7 +476,7 @@ void VerifyFp16CancellationAndHpBias(uint64_t arch, SpeKernelArch expected_arch,
     const auto acc_art = get_spe_mmt4d_kchunk_acc_function<LhsV, RhsV>(arch);
     ASSERT_NE(acc_art.fn, nullptr);
     EXPECT_EQ(acc_art.arch, static_cast<uint8_t>(expected_arch));
-    const int64_t                tile_bytes      = acc_art.acc_layout.tile_bytes;
+    const int64_t                tile_bytes      = acc_art.acc_tile_bytes;
     const std::array<int64_t, 2> acc_tile_stride = { nc * tile_bytes, tile_bytes };
     const int64_t                split_stride    = mc * nc * tile_bytes;
 
@@ -1032,7 +1041,7 @@ TEST(SpeDenseKChunkTest, RvvKChunkAccFinalizeAndIm2colMatchScalar) {
         ASSERT_NE(acc_art.fn, nullptr);
         EXPECT_EQ(acc_art.arch, static_cast<uint8_t>(SpeKernelArch::kRvv));
 
-        const int64_t                tile_bytes      = acc_art.acc_layout.tile_bytes;
+        const int64_t                tile_bytes      = acc_art.acc_tile_bytes;
         const std::array<int64_t, 2> acc_tile_stride = { nc * tile_bytes, tile_bytes };
         const int64_t                split_stride    = mc * nc * tile_bytes;
         std::vector<uint8_t>         partials(static_cast<size_t>(2 * split_stride), 0);
@@ -1133,7 +1142,7 @@ TEST(SpeDenseKChunkTest, RvvKChunkAccFinalizeAndIm2colMatchScalar) {
         ASSERT_NE(fin_art.fn, nullptr);
         EXPECT_EQ(fin_art.arch, static_cast<uint8_t>(SpeKernelArch::kRvv));
 
-        const int64_t                tile_bytes      = acc_art.acc_layout.tile_bytes;
+        const int64_t                tile_bytes      = acc_art.acc_tile_bytes;
         const std::array<int64_t, 2> acc_tile_stride = { nc * tile_bytes, tile_bytes };
         const int64_t                split_stride    = mc * nc * tile_bytes;
         std::vector<uint8_t>         partials(static_cast<size_t>(3 * split_stride), 0);
@@ -1367,9 +1376,8 @@ TEST(SpeDenseKChunkTest, Ime2Mmt4dAndDirectConvFp16AndInt8MatchUpstream) {
                                                                ConstPackedPtr<_spe_fp16_, Tile2D<nb, kb>>>(ime2_arch);
         ASSERT_NE(acc_art.fn, nullptr);
         EXPECT_EQ(acc_art.arch, static_cast<uint8_t>(SpeKernelArch::kIme2));
-        EXPECT_EQ(acc_art.acc_layout.format, spe_dense_acc_format::kIme2V16V31Tile);
-        EXPECT_EQ(acc_art.acc_layout.tile_bytes, 2048);
-        EXPECT_EQ(acc_art.acc_type, std::type_index(typeid(ConstIme2AccPtr<float>)));
+        EXPECT_EQ(acc_art.acc_tile_bytes, 2048);
+        EXPECT_EQ(acc_art.acc_type, std::type_index(typeid(ConstPackedPtr<float, Ime2AccTile>)));
 
         const auto fin_clip = get_spe_dense_epilogue_finalize_function(ime2_arch, acc_art.acc_type,
                                                                        typeid(PackedPtr<_spe_fp16_, Tile2D<1, 1>>),
@@ -1401,7 +1409,7 @@ TEST(SpeDenseKChunkTest, Ime2Mmt4dAndDirectConvFp16AndInt8MatchUpstream) {
             }
         }
         const std::vector<_spe_fp16_> rhs_orig        = rhs_pitched;
-        const int64_t                 tile_bytes      = acc_art.acc_layout.tile_bytes;
+        const int64_t                 tile_bytes      = acc_art.acc_tile_bytes;
         const std::array<int64_t, 2>  acc_tile_stride = { nc * tile_bytes, tile_bytes };
         const int64_t                 split_stride    = mc * nc * tile_bytes;
         const std::array<int64_t, 3>  splits          = { 5, 4, 3 };
@@ -1475,6 +1483,21 @@ TEST(SpeDenseKChunkTest, Ime2Mmt4dAndDirectConvFp16AndInt8MatchUpstream) {
                 << "IME2 FP16 HP out-of-place add mismatch at " << i;
         }
         EXPECT_EQ(std::memcmp(rhs_pitched.data(), rhs_orig.data(), rhs_orig.size() * 2), 0);
+        // Verify hardware v16..v31 dump matches standard PackedPtr<float, TileLayout<R<2>, C<4>, R<8>, C<8>>>.
+        std::vector<float> unpacked_acc(static_cast<size_t>(M * N), 0.0f);
+        mlir::speir::unpack_matrix_ref(
+            ConstPackedPtr<float, Ime2AccTile>(reinterpret_cast<const float *>(seq_acc.data())), static_cast<size_t>(M),
+            static_cast<size_t>(N), static_cast<size_t>(N), unpacked_acc.data());
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < N; ++c) {
+                float ref_dot = 0.0f;
+                for (int64_t k = 0; k < K; ++k) {
+                    ref_dot += static_cast<float>(a_raw[r * K + k]) * static_cast<float>(b_raw[c * K + k]);
+                }
+                EXPECT_NEAR(unpacked_acc[r * N + c], ref_dot, 5e-3f)
+                    << "IME2 FP16 TileLayout<R<2>,C<4>,R<8>,C<8>> unpack mismatch at (" << r << "," << c << ")";
+            }
+        }
     }
 
     // 2. IME2 INT8 MMT4D m16n32k16 (BOTH SeqK init_zero=false AND SplitK, all 5 retained epilogues BIT-EXACT!).
@@ -1573,7 +1596,7 @@ TEST(SpeDenseKChunkTest, Ime2Mmt4dAndDirectConvFp16AndInt8MatchUpstream) {
         const std::vector<float>      rhs_f32_orig     = rhs_f32_pitched;
         const std::vector<_spe_fp16_> rhs_f16_orig     = rhs_f16_pitched;
 
-        const int64_t                tile_bytes      = acc_art.acc_layout.tile_bytes;
+        const int64_t                tile_bytes      = acc_art.acc_tile_bytes;
         const std::array<int64_t, 2> acc_tile_stride = { nc * tile_bytes, tile_bytes };
         const int64_t                split_stride    = mc * nc * tile_bytes;
         const std::array<int64_t, 3> splits          = { 3, 2, 2 };
@@ -1668,6 +1691,21 @@ TEST(SpeDenseKChunkTest, Ime2Mmt4dAndDirectConvFp16AndInt8MatchUpstream) {
         EXPECT_EQ(std::memcmp(got_dq16_oop.data(), ref_dq16_add.data(), ref_dq16_add.size() * 2), 0);
         EXPECT_EQ(std::memcmp(rhs_f16_pitched.data(), rhs_f16_orig.data(), rhs_f16_orig.size() * 2), 0);
         EXPECT_EQ(got_i32, ref_i32);
+        // Verify hardware v16..v31 dump matches standard PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>> bit-for-bit.
+        std::vector<int32_t> unpacked_i32(static_cast<size_t>(M * N), 0);
+        mlir::speir::unpack_matrix_ref(
+            ConstPackedPtr<int32_t, Ime2AccTile>(reinterpret_cast<const int32_t *>(seq_acc.data())),
+            static_cast<size_t>(M), static_cast<size_t>(N), static_cast<size_t>(N), unpacked_i32.data());
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < N; ++c) {
+                int32_t ref_dot = 0;
+                for (int64_t k = 0; k < K; ++k) {
+                    ref_dot += static_cast<int32_t>(a_raw[r * K + k]) * static_cast<int32_t>(b_raw[c * K + k]);
+                }
+                EXPECT_EQ(unpacked_i32[r * N + c], ref_dot)
+                    << "IME2 INT8 TileLayout<R<2>,C<4>,R<8>,C<8>> unpack mismatch at (" << r << "," << c << ")";
+            }
+        }
     }
 
     // 3. IME2 DirectConv2D 3x3 s1: BOTH FP16 AND INT8, across W = 13, 14, 15, 16, 17, 21, SeqIC + SplitIC!
@@ -1709,7 +1747,7 @@ TEST(SpeDenseKChunkTest, Ime2Mmt4dAndDirectConvFp16AndInt8MatchUpstream) {
                                                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
             ASSERT_NE(fin_art.fn, nullptr);
 
-            const int64_t                tile_bytes   = acc_art.acc_layout.tile_bytes;
+            const int64_t                tile_bytes   = acc_art.acc_tile_bytes;
             const std::array<int64_t, 3> acc_stride   = { out_wt * nc * tile_bytes, nc * tile_bytes, tile_bytes };
             const int64_t                split_stride = H * out_wt * nc * tile_bytes;
             const std::array<int64_t, 3> splits       = { 1, 2, 3 };
@@ -1798,7 +1836,7 @@ TEST(SpeDenseKChunkTest, Ime2Mmt4dAndDirectConvFp16AndInt8MatchUpstream) {
                 ime2_arch, acc_art.acc_type, typeid(PackedPtr<int32_t, Tile2D<1, 1>>), EPILOGUE_TYPE_NONE);
             ASSERT_NE(fin_art.fn, nullptr);
 
-            const int64_t                tile_bytes   = acc_art.acc_layout.tile_bytes;
+            const int64_t                tile_bytes   = acc_art.acc_tile_bytes;
             const std::array<int64_t, 3> acc_stride   = { out_wt * nc * tile_bytes, nc * tile_bytes, tile_bytes };
             const int64_t                split_stride = H * out_wt * nc * tile_bytes;
             const std::array<int64_t, 3> splits       = { 1, 2, 3 };

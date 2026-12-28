@@ -1954,8 +1954,8 @@ sum(input, 0, {row_pitch_bytes, sizeof(float)}, output, 0,
 
 #### 架构（Arch）
 
-- `ime2`（VLENB128）：FP16 `m16n32k8` 与 INT8 `m16n32k16` 的 `spe_mmt4d_kchunk_acc`、`spe_direct_conv2d_kchunk_acc`（3×3 s1）及 `spe_dense_epilogue_finalize`。累加器视图为独立布局标签 `Ime2V16V31Layout`（`Ime2AccPtr<float>` / `Ime2AccPtr<int32_t>`，每微块 2048 字节，`spe_dense_acc_format::kIme2V16V31Tile`），在编译期与行优先 `Tile2D<16, 32>` 隔离；finalize 将加载、多 Split 归约、行列零点修正、后处理（含显式 `out_rhs` 残差读取）与写回融合在单一内联汇编块内，**零栈缓冲**并完整声明 `v0..v31` 向量寄存器破坏。
-- `rvv`（动态 VL）：`perm_inner=true` 的 FP32 `m4n16k8`/`m8n16k8`/`m8n32k8`、FP16 `m4n16k8`/`m8n16k8` 的 `spe_mmt4d_kchunk_acc` 与全原生 RVV `spe_dense_epilogue_finalize`（`Tile2D<mb, nb>`，`kRowMajorTile`），以及按字节存储视图 `std::array<std::byte, Bytes>` 共享实现的 `spe_im2col_pack_kslice_2d`（4B/2B/1B 全部已注册块），**零栈缓冲**。
+- `ime2`（VLENB128）：FP16 `m16n32k8` 与 INT8 `m16n32k16` 的 `spe_mmt4d_kchunk_acc`、`spe_direct_conv2d_kchunk_acc`（3×3 s1）及 `spe_dense_epilogue_finalize`。累加器视图直接采用标准 `PackedPtr` 折叠布局 `TileLayout<R<2>, C<4>, R<8>, C<8>>`（`PackedPtr<float, TileLayout<R<2>, C<4>, R<8>, C<8>>>` / `PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>>`，每 16×32 微块 2048 字节，精确对应 `v16..v31` 物理排布），无需自定义布局标签，在编译期与行优先 `Tile2D<16, 32>` 隔离；finalize 将加载、多 Split 归约、行列零点修正、后处理（含显式 `out_rhs` 残差读取）与写回融合在单一内联汇编块内，**零栈缓冲**并完整声明 `v0..v31` 向量寄存器破坏。
+- `rvv`（动态 VL）：`perm_inner=true` 的 FP32 `m4n16k8`/`m8n16k8`/`m8n32k8`、FP16 `m4n16k8`/`m8n16k8` 的 `spe_mmt4d_kchunk_acc` 与全原生 RVV `spe_dense_epilogue_finalize`（标准行优先 `Tile2D<mb, nb>`），以及按字节存储视图 `std::array<std::byte, Bytes>` 共享实现的 `spe_im2col_pack_kslice_2d`（4B/2B/1B 全部已注册块），**零栈缓冲**。
 - `scalar`：覆盖全部已注册块与精简后处理集的 `PackedPtr` 行优先参考实现。
 
 #### 接口与约定（API）

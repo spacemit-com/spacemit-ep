@@ -521,10 +521,10 @@ DenseKChunkKernels SelectMmt4dKChunkKernels(uint64_t   arch,
         out.im2col_pack = im2col_art.fn;
     }
 
-    out.mmt4d_acc  = acc_art.fn;
-    out.finalize   = fin_art.fn;
-    out.acc_layout = acc_art.acc_layout;
-    out.available  = true;
+    out.mmt4d_acc      = acc_art.fn;
+    out.finalize       = fin_art.fn;
+    out.acc_tile_bytes = acc_art.acc_tile_bytes;
+    out.available      = true;
     return out;
 }
 
@@ -580,10 +580,10 @@ DenseKChunkKernels SelectDirectConv2dKChunkKernels(uint64_t   arch,
         return out;
     }
 
-    out.direct_acc = acc_art.fn;
-    out.finalize   = fin_art.fn;
-    out.acc_layout = acc_art.acc_layout;
-    out.available  = true;
+    out.direct_acc     = acc_art.fn;
+    out.finalize       = fin_art.fn;
+    out.acc_tile_bytes = acc_art.acc_tile_bytes;
+    out.available      = true;
     return out;
 }
 

@@ -3,8 +3,9 @@
 //
 // IME2 INT8 K-chunked accumulation (MMT4D m16n32k16 and DirectConv2D 3x3 s1
 // m16n32k16) and zero-stack in-register INT32 epilogue finalization
-// (PackedPtr ABI). Both MMT4D and DirectConv2D share Ime2V16V31Layout
-// (2048 B per 16x32 micro-tile) and reuse the upstream IME2 macros directly.
+// (PackedPtr ABI). Both MMT4D and DirectConv2D use the standard folded
+// TileLayout<R<2>, C<4>, R<8>, C<8>> accumulator view (2048 B per 16x32
+// micro-tile matching v16..v31) and reuse the upstream IME2 macros directly.
 
 #include "spe_kernel_ext.h"
 
@@ -643,16 +644,17 @@ inline void FinalizeI8ToI32(const void * acc,
 template <>
 void spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
                           ConstPackedPtr<int8_t, Tile2D<32, 16>>,
-                          Ime2AccPtr<int32_t>>(ConstPackedPtr<int8_t, Tile2D<16, 16>> lhs,
-                                               std::array<int64_t, 2>                 lhs_stride,
-                                               ConstPackedPtr<int8_t, Tile2D<32, 16>> rhs,
-                                               std::array<int64_t, 2>                 rhs_stride,
-                                               Ime2AccPtr<int32_t>                    acc,
-                                               std::array<int64_t, 2>                 acc_tile_stride,
-                                               int64_t                                m,
-                                               int64_t                                n,
-                                               int64_t                                kc,
-                                               bool                                   init_zero) {
+                          PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>>>(
+    ConstPackedPtr<int8_t, Tile2D<16, 16>>                 lhs,
+    std::array<int64_t, 2>                                 lhs_stride,
+    ConstPackedPtr<int8_t, Tile2D<32, 16>>                 rhs,
+    std::array<int64_t, 2>                                 rhs_stride,
+    PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>> acc,
+    std::array<int64_t, 2>                                 acc_tile_stride,
+    int64_t                                                m,
+    int64_t                                                n,
+    int64_t                                                kc,
+    bool                                                   init_zero) {
     if (m <= 0 || n <= 0 || kc <= 0) {
         return;
     }
@@ -675,21 +677,21 @@ void spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
 template <>
 void spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
                                   ConstPackedPtr<int8_t, Tile2D<32, 16>>,
-                                  Ime2AccPtr<int32_t>,
+                                  PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>>,
                                   3,
                                   3,
                                   1,
-                                  1>(ConstPackedPtr<int8_t, Tile2D<16, 16>> feature,
-                                     std::array<int64_t, 3>                 feature_stride,
-                                     ConstPackedPtr<int8_t, Tile2D<32, 16>> weight,
-                                     std::array<int64_t, 4>                 weight_stride,
-                                     Ime2AccPtr<int32_t>                    acc,
-                                     std::array<int64_t, 3>                 acc_tile_stride,
-                                     int64_t                                h,
-                                     int64_t                                w,
-                                     int64_t                                n,
-                                     int64_t                                kc,
-                                     bool                                   init_zero) {
+                                  1>(ConstPackedPtr<int8_t, Tile2D<16, 16>>                 feature,
+                                     std::array<int64_t, 3>                                 feature_stride,
+                                     ConstPackedPtr<int8_t, Tile2D<32, 16>>                 weight,
+                                     std::array<int64_t, 4>                                 weight_stride,
+                                     PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>> acc,
+                                     std::array<int64_t, 3>                                 acc_tile_stride,
+                                     int64_t                                                h,
+                                     int64_t                                                w,
+                                     int64_t                                                n,
+                                     int64_t                                                kc,
+                                     bool                                                   init_zero) {
     if (h <= 0 || w <= 0 || n <= 0 || kc <= 0) {
         return;
     }
@@ -736,8 +738,8 @@ void spe_dense_epilogue_finalize(acc_type                               acc_base
         (std::is_same_v<OutT, int8_t> && epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) ||
         ((std::is_same_v<OutT, float> || std::is_same_v<OutT, _spe_fp16_>) &&
          epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
-    static_assert(std::is_same_v<acc_type, ConstIme2AccPtr<int32_t>>,
-                  "IME2 I8 finalize expects ConstIme2AccPtr<int32_t>");
+    static_assert(std::is_same_v<acc_type, ConstPackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>>>,
+                  "IME2 I8 finalize expects ConstPackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>>");
     static_assert(spekernel::is_dense_tile<out_type>, "IME2 I8 finalize expects dense Tile2D<1, 1> output");
     if (m <= 0 || n <= 0 || split_count <= 0) {
         return;
@@ -840,11 +842,12 @@ void spe_dense_epilogue_finalize(acc_type                               acc_base
     }
 }
 
-#define INSTANTIATE_IME2_I8_FINALIZE(OUT_T, EP)                                                                    \
-    template void spe_dense_epilogue_finalize<ConstIme2AccPtr<int32_t>, PackedPtr<OUT_T, Tile2D<1, 1>>, EP>(       \
-        ConstIme2AccPtr<int32_t>, std::array<int64_t, 2>, int64_t, int64_t, ConstPackedPtr<OUT_T, Tile2D<1, 1>>,   \
-        std::array<int64_t, 2>, PackedPtr<OUT_T, Tile2D<1, 1>>, std::array<int64_t, 2>, int64_t, int64_t, int64_t, \
-        int64_t, const void *);
+#define INSTANTIATE_IME2_I8_FINALIZE(OUT_T, EP)                                                                \
+    template void spe_dense_epilogue_finalize<ConstPackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>>,     \
+                                              PackedPtr<OUT_T, Tile2D<1, 1>>, EP>(                             \
+        ConstPackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>>, std::array<int64_t, 2>, int64_t, int64_t, \
+        ConstPackedPtr<OUT_T, Tile2D<1, 1>>, std::array<int64_t, 2>, PackedPtr<OUT_T, Tile2D<1, 1>>,           \
+        std::array<int64_t, 2>, int64_t, int64_t, int64_t, int64_t, const void *);
 
 INSTANTIATE_IME2_I8_FINALIZE(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
 INSTANTIATE_IME2_I8_FINALIZE(float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)

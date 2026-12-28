@@ -70,11 +70,11 @@ void spe_mmt4d_kchunk_acc(lhs_type               lhs,
     static_assert(kb == static_cast<int64_t>(rhs_type::logical_tile_c), "LHS/RHS K tiles must agree");
     static_assert(mb == static_cast<int64_t>(acc_type::tile_r) && nb == static_cast<int64_t>(acc_type::tile_c),
                   "Acc tile geometry must match (mb, nb)");
-    static_assert(spekernel::is_row_major_tile<acc_type>, "Scalar accumulator must be row-major Tile2D");
 
     if (m <= 0 || n <= 0 || kc <= 0) {
         return;
     }
+    using AccTile        = typename acc_type::inner_tile;
     const auto * lhs_ptr = reinterpret_cast<const uint8_t *>(lhs.data());
     const auto * rhs_ptr = reinterpret_cast<const uint8_t *>(rhs.data());
     auto *       acc_ptr = reinterpret_cast<uint8_t *>(acc.data());
@@ -95,17 +95,18 @@ void spe_mmt4d_kchunk_acc(lhs_type               lhs,
                 const auto * rhs_blk = reinterpret_cast<const T *>(rhs_nc + ki * rhs_stride[1]);
                 for (int64_t r = 0; r < valid_m; ++r) {
                     const T * lhs_row = lhs_blk + r * kb;
-                    AccT *    acc_row = tile_acc + r * nb;
                     for (int64_t kk = 0; kk < kb; ++kk) {
                         const AccT a_val = static_cast<AccT>(lhs_row[kk]);
                         if constexpr (perm_rhs) {
                             const T * rhs_k = rhs_blk + kk * nb;
                             for (int64_t c = 0; c < valid_n; ++c) {
-                                acc_row[c] += a_val * static_cast<AccT>(rhs_k[c]);
+                                tile_acc[AccTile::logical_offset(static_cast<size_t>(r), static_cast<size_t>(c))] +=
+                                    a_val * static_cast<AccT>(rhs_k[c]);
                             }
                         } else {
                             for (int64_t c = 0; c < valid_n; ++c) {
-                                acc_row[c] += a_val * static_cast<AccT>(rhs_blk[c * kb + kk]);
+                                tile_acc[AccTile::logical_offset(static_cast<size_t>(r), static_cast<size_t>(c))] +=
+                                    a_val * static_cast<AccT>(rhs_blk[c * kb + kk]);
                             }
                         }
                     }
@@ -136,11 +137,11 @@ void spe_direct_conv2d_kchunk_acc(feature_type           feature,
     static_assert(kb == static_cast<int64_t>(weight_type::logical_tile_c), "Feature/Weight K tiles must agree");
     static_assert(mb == static_cast<int64_t>(acc_type::tile_r) && nb == static_cast<int64_t>(acc_type::tile_c),
                   "Acc tile geometry must match (mb, nb)");
-    static_assert(spekernel::is_row_major_tile<acc_type>, "Scalar accumulator must be row-major Tile2D");
 
     if (h <= 0 || w <= 0 || n <= 0 || kc <= 0) {
         return;
     }
+    using AccTile         = typename acc_type::inner_tile;
     const auto * feat_ptr = reinterpret_cast<const uint8_t *>(feature.data());
     const auto * wgt_ptr  = reinterpret_cast<const uint8_t *>(weight.data());
     auto *       acc_ptr  = reinterpret_cast<uint8_t *>(acc.data());
@@ -176,14 +177,15 @@ void spe_direct_conv2d_kchunk_acc(feature_type           feature,
                                 lhs_m %= mb;
                                 const auto * lhs_row =
                                     reinterpret_cast<const T *>(f_mc + ki * feature_stride[2]) + lhs_m * kb;
-                                AccT * acc_row = tile_acc + r * nb;
                                 for (int64_t c = 0; c < valid_n; ++c) {
-                                    const T * rhs_col = rhs_data + c * kb;
-                                    AccT      sum     = acc_row[c];
+                                    const T *    rhs_col = rhs_data + c * kb;
+                                    const size_t acc_idx =
+                                        AccTile::logical_offset(static_cast<size_t>(r), static_cast<size_t>(c));
+                                    AccT sum = tile_acc[acc_idx];
                                     for (int64_t kk = 0; kk < kb; ++kk) {
                                         sum += static_cast<AccT>(lhs_row[kk]) * static_cast<AccT>(rhs_col[kk]);
                                     }
-                                    acc_row[c] = sum;
+                                    tile_acc[acc_idx] = sum;
                                 }
                             }
                         }
@@ -224,8 +226,8 @@ void spe_dense_epilogue_finalize(acc_type                               acc_base
          (epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP ||
           epilogue_type == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP)) ||
         (!is_quant && std::is_same_v<OutT, float> && epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
-    static_assert(spekernel::is_row_major_tile<acc_type>, "Scalar finalize expects row-major Tile2D accumulator");
     static_assert(spekernel::is_dense_tile<out_type>, "Dense finalize expects dense Tile2D<1, 1> output");
+    using AccTile = typename acc_type::inner_tile;
 
     if (m <= 0 || n <= 0 || split_count <= 0) {
         return;
@@ -294,10 +296,11 @@ void spe_dense_epilogue_finalize(acc_type                               acc_base
                                              nullptr;
                 const int32_t row_corr = rows_ptr ? rows_ptr[r] : 0;
                 for (int64_t c = 0; c < valid_n; ++c) {
-                    AccT sum = 0;
+                    const size_t acc_idx = AccTile::logical_offset(static_cast<size_t>(r), static_cast<size_t>(c));
+                    AccT         sum     = 0;
                     for (int64_t s = 0; s < split_count; ++s) {
                         const auto * tile_acc = reinterpret_cast<const AccT *>(acc_root + s * split_stride + tile_off);
-                        sum += tile_acc[r * nb_i + c];
+                        sum += tile_acc[acc_idx];
                     }
 
                     if constexpr (is_quant) {

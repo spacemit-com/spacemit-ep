@@ -338,7 +338,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         k_cfg.allow_seq_k             = can_k_block;
         k_cfg.allow_split_k           = can_k_block && options.workers > 1 && config_.groups == 1 && uniform_splitk_m;
         k_cfg.fused_im2col_kslice     = can_k_block && with_im2col_;
-        k_cfg.acc_tile_bytes          = active_kchunk.acc_layout.tile_bytes;
+        k_cfg.acc_tile_bytes          = active_kchunk.acc_tile_bytes;
         k_cfg.split_k_partials_budget = 4 * 1024 * 1024;
 
         schedule_ = detail::MakeDenseSchedule(

@@ -23,7 +23,7 @@ struct DenseKChunkKernels {
     mlir::speir::spekernel_ext::spe_direct_conv2d_kchunk_acc_fn direct_acc{ nullptr };
     mlir::speir::spekernel_ext::spe_dense_epilogue_finalize_fn  finalize{ nullptr };
     mlir::speir::spekernel_ext::spe_im2col_pack_kslice_2d_fn    im2col_pack{ nullptr };
-    mlir::speir::spekernel_ext::spe_dense_acc_layout            acc_layout{};
+    int64_t                                                     acc_tile_bytes{ 0 };
     bool                                                        available{ false };
 };
 

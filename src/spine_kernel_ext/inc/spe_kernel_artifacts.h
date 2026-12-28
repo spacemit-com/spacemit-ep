@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <typeindex>
 
 namespace cinn {
 namespace backends {
@@ -439,12 +440,9 @@ SpeKernelNs SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget arch,
                                              int             sh,
                                              int             sw);
 SpeKernelNs SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget arch,
-                                             int             in_dtype,
-                                             int             out_dtype,
-                                             int             mb,
-                                             int             nb,
-                                             uint64_t        epilogue,
-                                             uint32_t        acc_format);
+                                             std::type_index acc_type,
+                                             std::type_index out_type,
+                                             uint64_t        epilogue);
 SpeKernelNs SelectSpeIm2colPackKSlice2dNs(SpeKernelTarget arch, int dtype, int mb, int kb);
 
 // Init/Prepare run on the host (GP) cores, which lack the IME1/IME2 instructions
