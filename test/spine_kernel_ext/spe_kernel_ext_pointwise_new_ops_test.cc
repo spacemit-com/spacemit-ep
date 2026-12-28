@@ -466,7 +466,24 @@ template <typename T, bool RVV> void RunMishTest() {
     }
 }
 
-template <typename T, spe_binary_op op, bool RVV> void RunIntModTest() {
+template <typename T, spe_binary_op Op> T RefIntegerBinary(T a, T b) {
+    if constexpr (Op == spe_binary_op::ModFloor || Op == spe_binary_op::ModTrunc) {
+        return RefIntMod<T, Op>(a, b);
+    } else {
+        // Evaluate in a wider signed type before reducing to the destination width.
+        const __int128     x = a, y = b;
+        const __int128     wide  = Op == spe_binary_op::ADD ? x + y :
+                                   Op == spe_binary_op::SUB ? x - y :
+                                   Op == spe_binary_op::MUL ? x * y :
+                                                              x / y;
+        constexpr __int128 range = __int128{ 1 } << (sizeof(T) * 8);
+        const auto         low   = wide % range;
+        return static_cast<T>(low >= range / 2 ? low - range : low < -range / 2 ? low + range : low);
+    }
+}
+
+template <typename T, spe_binary_op op, bool RVV> void RunIntBinaryTest() {
+    SCOPED_TRACE(static_cast<int>(op));
     auto fn = &ext::scalar::spe_binary_2d<T, T, T, op>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
@@ -489,6 +506,8 @@ template <typename T, spe_binary_op op, bool RVV> void RunIntModTest() {
                         lhs[2 + r * lp + c] = std::numeric_limits<T>::min();
                     } else if (r == 0 && c == 1) {
                         lhs[2 + r * lp + c] = std::numeric_limits<T>::max();
+                    } else if (sizeof(T) == 8 && c == 2) {
+                        lhs[2 + r * lp + c] = static_cast<T>((int64_t{ 1 } << 53) + 1);
                     } else {
                         lhs[2 + r * lp + c] = static_cast<T>(((c + 3 * r) % 23) - 11);
                     }
@@ -532,23 +551,41 @@ template <typename T, spe_binary_op op, bool RVV> void RunIntModTest() {
                 const int64_t c   = off % opitch;
                 const T       a   = lhs[2 + (lr == 1 ? 0 : r) * lp + (lc == 1 ? 0 : c)];
                 const T       b   = rhs[3 + (rr == 1 ? 0 : r) * rp + (rc == 1 ? 0 : c)];
-                const T       exp = RefIntMod<T, op>(a, b);
+                const T       exp = RefIntegerBinary<T, op>(a, b);
                 EXPECT_EQ(exp, out[idx]);
             } else {
                 EXPECT_EQ(sentinel, out[idx]);
             }
         }
-    }
 
-    // Division by zero throws without corrupting output.
-    fill_inputs(rows, cols, rows, cols);
-    rhs[3 + (rows - 1) * rp + (cols - 1)] = T{ 0 };
+        // Either complete, unbroadcast operand may alias the output.
+        for (const bool left : { true, false }) {
+            if (left ? (lr != rows || lc != cols) : (rr != rows || rc != cols)) {
+                continue;
+            }
+            auto          alias    = left ? lhs : rhs;
+            auto          expected = alias;
+            const int64_t offset = left ? 2 : 3, pitch = left ? lp : rp;
+            for (int64_t r = 0; r < rows; ++r) {
+                std::copy_n(out.data() + 4 + r * opitch, cols, expected.data() + offset + r * pitch);
+            }
+            fn(left ? alias.data() : lhs.data(), 2 * sizeof(T), lp * sizeof(T), left ? rhs.data() : alias.data(),
+               3 * sizeof(T), rp * sizeof(T), alias.data(), offset * sizeof(T), pitch * sizeof(T), lr, lc, rr, rc);
+            EXPECT_EQ(expected, alias);
+        }
+    }
     std::fill(out.begin(), out.end(), sentinel);
-    EXPECT_THROW(fn(lhs.data(), 2 * sizeof(T), lp * sizeof(T), rhs.data(), 3 * sizeof(T), rp * sizeof(T), out.data(),
-                    4 * sizeof(T), opitch * sizeof(T), rows, cols, rows, cols),
-                 std::invalid_argument);
-    for (const T v : out) {
-        EXPECT_EQ(sentinel, v);
+    if constexpr (op == spe_binary_op::DIV || op == spe_binary_op::ModFloor || op == spe_binary_op::ModTrunc) {
+        // Even a zero at the end of the last row must be found before writing.
+        for (int64_t width : { cols, int64_t{ 1 } }) {
+            fill_inputs(rows, cols, rows, width);
+            rhs[3 + (rows - 1) * rp + width - 1] = T{ 0 };
+            const auto original                  = lhs;
+            EXPECT_THROW(fn(lhs.data(), 2 * sizeof(T), lp * sizeof(T), rhs.data(), 3 * sizeof(T), rp * sizeof(T),
+                            lhs.data(), 2 * sizeof(T), lp * sizeof(T), rows, cols, rows, width),
+                         std::invalid_argument);
+            EXPECT_EQ(original, lhs);
+        }
     }
 
     // Empty geometry touches nothing.
@@ -850,6 +887,19 @@ TEST(Pointwise2DScalar, NewOpsArtifactSelectionAndSymbolRetention) {
         EXPECT_FALSE(SupportsSpeUnary2D(int(SpeKernelDType::kBool), int(SpeKernelDType::kBool), int(op)));
     }
 
+    for (const auto dt : { SpeKernelDType::kInt32, SpeKernelDType::kInt64 }) {
+        const auto select = [dt](SpeKernelTarget target, spe_binary_op op) {
+            return SelectSpeBinary2DNs(target, int(dt), int(dt), int(dt), int(op)).arch;
+        };
+        for (const auto op : { spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL, spe_binary_op::DIV }) {
+            EXPECT_EQ(select(rvv_target, op), SpeKernelArch::kRvv);
+            EXPECT_EQ(select(cap0_target, op), SpeKernelArch::kScalar);
+            EXPECT_EQ(select(0, op), SpeKernelArch::kScalar);
+        }
+        EXPECT_EQ(select(rvv_target, spe_binary_op::MUL_ADD), SpeKernelArch::kScalar);
+        EXPECT_EQ(select(rvv_target, spe_binary_op::POW), SpeKernelArch::kScalar);
+    }
+
     // ModFloor (8 ints scalar+RVV) & ModTrunc (8 ints scalar+RVV, f16/f32 scalar-only).
     const std::array<SpeKernelDType, 8> int_types{
         SpeKernelDType::kInt8,  SpeKernelDType::kUInt8,  SpeKernelDType::kInt16, SpeKernelDType::kUInt16,
@@ -1005,24 +1055,43 @@ TEST(Pointwise2DScalar, NewUnaryKernels) {
     RunShrinkTest<uint64_t, false>();
 }
 
-TEST(Pointwise2DScalar, ModAndBitShiftKernels) {
-    RunIntModTest<int8_t, spe_binary_op::ModFloor, false>();
-    RunIntModTest<uint8_t, spe_binary_op::ModFloor, false>();
-    RunIntModTest<int16_t, spe_binary_op::ModFloor, false>();
-    RunIntModTest<uint16_t, spe_binary_op::ModFloor, false>();
-    RunIntModTest<int32_t, spe_binary_op::ModFloor, false>();
-    RunIntModTest<uint32_t, spe_binary_op::ModFloor, false>();
-    RunIntModTest<int64_t, spe_binary_op::ModFloor, false>();
-    RunIntModTest<uint64_t, spe_binary_op::ModFloor, false>();
+template <typename T, bool RVV> void RunSignedArithmetic() {
+    RunIntBinaryTest<T, spe_binary_op::ADD, RVV>();
+    RunIntBinaryTest<T, spe_binary_op::SUB, RVV>();
+    RunIntBinaryTest<T, spe_binary_op::MUL, RVV>();
+    RunIntBinaryTest<T, spe_binary_op::DIV, RVV>();
+}
 
-    RunIntModTest<int8_t, spe_binary_op::ModTrunc, false>();
-    RunIntModTest<uint8_t, spe_binary_op::ModTrunc, false>();
-    RunIntModTest<int16_t, spe_binary_op::ModTrunc, false>();
-    RunIntModTest<uint16_t, spe_binary_op::ModTrunc, false>();
-    RunIntModTest<int32_t, spe_binary_op::ModTrunc, false>();
-    RunIntModTest<uint32_t, spe_binary_op::ModTrunc, false>();
-    RunIntModTest<int64_t, spe_binary_op::ModTrunc, false>();
-    RunIntModTest<uint64_t, spe_binary_op::ModTrunc, false>();
+TEST(Pointwise2DScalar, SignedArithmetic) {
+    RunSignedArithmetic<int32_t, false>();
+    RunSignedArithmetic<int64_t, false>();
+}
+
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+TEST(Pointwise2DRvv, SignedArithmetic) {
+    RunSignedArithmetic<int32_t, true>();
+    RunSignedArithmetic<int64_t, true>();
+}
+#endif
+
+TEST(Pointwise2DScalar, ModAndBitShiftKernels) {
+    RunIntBinaryTest<int8_t, spe_binary_op::ModFloor, false>();
+    RunIntBinaryTest<uint8_t, spe_binary_op::ModFloor, false>();
+    RunIntBinaryTest<int16_t, spe_binary_op::ModFloor, false>();
+    RunIntBinaryTest<uint16_t, spe_binary_op::ModFloor, false>();
+    RunIntBinaryTest<int32_t, spe_binary_op::ModFloor, false>();
+    RunIntBinaryTest<uint32_t, spe_binary_op::ModFloor, false>();
+    RunIntBinaryTest<int64_t, spe_binary_op::ModFloor, false>();
+    RunIntBinaryTest<uint64_t, spe_binary_op::ModFloor, false>();
+
+    RunIntBinaryTest<int8_t, spe_binary_op::ModTrunc, false>();
+    RunIntBinaryTest<uint8_t, spe_binary_op::ModTrunc, false>();
+    RunIntBinaryTest<int16_t, spe_binary_op::ModTrunc, false>();
+    RunIntBinaryTest<uint16_t, spe_binary_op::ModTrunc, false>();
+    RunIntBinaryTest<int32_t, spe_binary_op::ModTrunc, false>();
+    RunIntBinaryTest<uint32_t, spe_binary_op::ModTrunc, false>();
+    RunIntBinaryTest<int64_t, spe_binary_op::ModTrunc, false>();
+    RunIntBinaryTest<uint64_t, spe_binary_op::ModTrunc, false>();
 
     // Float ModTrunc (fmod=1).
     const float          inf = std::numeric_limits<float>::infinity();
@@ -1315,23 +1384,23 @@ TEST(Pointwise2DRvv, ModAndBitShiftKernels) {
         SelectSpeBitwiseBinary2DNs(rvv_arch.value, int(SpeKernelDType::kUInt64), int(ext::spe_bitwise_op::ShiftRight)),
         SpeKernelArch::kRvv);
 
-    RunIntModTest<int8_t, spe_binary_op::ModFloor, true>();
-    RunIntModTest<uint8_t, spe_binary_op::ModFloor, true>();
-    RunIntModTest<int16_t, spe_binary_op::ModFloor, true>();
-    RunIntModTest<uint16_t, spe_binary_op::ModFloor, true>();
-    RunIntModTest<int32_t, spe_binary_op::ModFloor, true>();
-    RunIntModTest<uint32_t, spe_binary_op::ModFloor, true>();
-    RunIntModTest<int64_t, spe_binary_op::ModFloor, true>();
-    RunIntModTest<uint64_t, spe_binary_op::ModFloor, true>();
+    RunIntBinaryTest<int8_t, spe_binary_op::ModFloor, true>();
+    RunIntBinaryTest<uint8_t, spe_binary_op::ModFloor, true>();
+    RunIntBinaryTest<int16_t, spe_binary_op::ModFloor, true>();
+    RunIntBinaryTest<uint16_t, spe_binary_op::ModFloor, true>();
+    RunIntBinaryTest<int32_t, spe_binary_op::ModFloor, true>();
+    RunIntBinaryTest<uint32_t, spe_binary_op::ModFloor, true>();
+    RunIntBinaryTest<int64_t, spe_binary_op::ModFloor, true>();
+    RunIntBinaryTest<uint64_t, spe_binary_op::ModFloor, true>();
 
-    RunIntModTest<int8_t, spe_binary_op::ModTrunc, true>();
-    RunIntModTest<uint8_t, spe_binary_op::ModTrunc, true>();
-    RunIntModTest<int16_t, spe_binary_op::ModTrunc, true>();
-    RunIntModTest<uint16_t, spe_binary_op::ModTrunc, true>();
-    RunIntModTest<int32_t, spe_binary_op::ModTrunc, true>();
-    RunIntModTest<uint32_t, spe_binary_op::ModTrunc, true>();
-    RunIntModTest<int64_t, spe_binary_op::ModTrunc, true>();
-    RunIntModTest<uint64_t, spe_binary_op::ModTrunc, true>();
+    RunIntBinaryTest<int8_t, spe_binary_op::ModTrunc, true>();
+    RunIntBinaryTest<uint8_t, spe_binary_op::ModTrunc, true>();
+    RunIntBinaryTest<int16_t, spe_binary_op::ModTrunc, true>();
+    RunIntBinaryTest<uint16_t, spe_binary_op::ModTrunc, true>();
+    RunIntBinaryTest<int32_t, spe_binary_op::ModTrunc, true>();
+    RunIntBinaryTest<uint32_t, spe_binary_op::ModTrunc, true>();
+    RunIntBinaryTest<int64_t, spe_binary_op::ModTrunc, true>();
+    RunIntBinaryTest<uint64_t, spe_binary_op::ModTrunc, true>();
 
     RunBitShiftTest<uint8_t, ext::spe_bitwise_op::ShiftLeft, true>();
     RunBitShiftTest<uint16_t, ext::spe_bitwise_op::ShiftLeft, true>();

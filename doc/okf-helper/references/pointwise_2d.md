@@ -150,7 +150,7 @@ Default 编译生成的存储规划可以在派发前证明这些逻辑区域互
 | 限幅 | 全部 11 种数值类型（`spe_clip_2d<T>`），使用对应类型的 `(min_val, max_val)` 参数，按 `min(max(x, min_val), max_val)` 的顺序计算 | 同样的 11 种数值类型 |
 | 逻辑运算 | `spe_logical_unary_2d<Not>` 和 `spe_logical_binary_2d<And\|Or\|Xor>`（将输入字节按是否非零规范化为 `0`/`1`，支持完整二维广播） | 同左（`Not`、`And`、`Or`、`Xor`） |
 | 按位运算 | `spe_bitwise_unary_2d<T, Not>` 和 `spe_bitwise_binary_2d<T, And\|Or\|Xor>` 覆盖全部 8 种整数类型（`i8..u64`）；`spe_bitwise_binary_2d<T, ShiftLeft\|ShiftRight>` 覆盖 4 种无符号整数类型（`u8/u16/u32/u64`），支持完整二维广播与非交换 `xv` 广播，`shift >= bitwidth` 时输出 `0` | 同左（含无符号移位 `vv`/`vx`/`xv` 及移位溢出掩码保护） |
-| 二元运算 | f32 到 f32/f16、f16 到 f16/f32、i32 到 i32、i64 到 i64 支持 ADD/SUB/MUL/DIV/MUL_ADD/POW；f32/f16 同类型支持 PReLU、GegluErf、GegluTanh、Swiglu、ModTrunc；8 种整数同类型支持 ModFloor 与 ModTrunc | f32/f16 同类型支持十种操作（含 PReLU、GegluErf、GegluTanh、Swiglu），f32 到 f16 的 MUL，以及 8 种整数同类型的 ModFloor/ModTrunc（浮点 ModTrunc 首期回退标量） |
+| 二元运算 | f32 到 f32/f16、f16 到 f16/f32、i32 到 i32、i64 到 i64 支持 ADD/SUB/MUL/DIV/MUL_ADD/POW；f32/f16 同类型支持 PReLU、GegluErf、GegluTanh、Swiglu、ModTrunc；8 种整数同类型支持 ModFloor 与 ModTrunc | f32/f16 同类型支持十种操作（含 PReLU、GegluErf、GegluTanh、Swiglu），f32 到 f16 的 MUL，i32 和 i64 同类型的 ADD/SUB/MUL/DIV，以及 8 种整数同类型的 ModFloor/ModTrunc（浮点 ModTrunc 首期回退标量） |
 | 多输入逐元素（N-ary） | `spe_nary_2d<T, Sum\|Mean>` 覆盖 `f32`/`f16`（FP16 以 FP32 累加）；`spe_nary_2d<T, Max\|Min>` 覆盖 10 种类型（`f32`/`f16` 与 8 种整数，浮点采用 PropagateNaN），支持每输入独立二维广播 | 同左（`Sum`/`Mean`/`Max`/`Min` 全部支持 RVV） |
 | 量化一元运算 | i8/u8 同类型的 Relu、LeakyRelu、Tanh、Sigmoid、Clip、HardSigmoid、Swish、HardSwish、Elu、GeluTanh、GeluErf、Abs、Erf，另有 i8 到 f32 的 Exp | 除 Abs/Erf 外同左 |
 | 量化二元运算 | i8 的 ADD/MUL/PReLU 和 u8 的 ADD/MUL，均为同类型 | 同左，支持所有合法广播方向 |
@@ -202,7 +202,11 @@ RVV 路径先将全宽整数或浮点值与零比较，float/f16 使用 `vmfne`�
 只有 `MUL_ADD` 同时读写输出，即 `out = lhs * rhs + old_out`。其他二元运算均只赋值。
 `GegluErf`、`GegluTanh` 与 `Swiglu` 禁止广播（`lhs_rows != rhs_rows || lhs_cols != rhs_cols` 时抛出异常），FP32 与 FP16 均在 FP32 域计算 `act_f32(float(x)) * float(gate)` 后向输出类型窄化一次。RVV `GegluErf` 沿用现有分段 erf 多项式近似，RVV `GegluTanh` 沿用现有 Padé 有理近似（仅将 Padé 自变量钳位到 `[-9, 9]`，不对最终输出做 `[-256, 256]` 截断），RVV `Swiglu` 沿用现有 `SpeSigmoidConstants` 指数多项式与 2 步 Newton-Raphson 倒数近似（直接通过 IEEE-754 `vfncvt` 窄化到 FP16，不做 `±65504` 截断以保留 `NaN`/`±Inf`）。
 新增逐元素内核在数值与边界上与 ORT CPU 对齐：`Round` 执行与舍入模式无关的 ties-to-even（RNE）并保留 `-0.0`/`±Inf`/`NaN`；`Sign` 对浮点 `NaN` 和 `±0.0` 返回 `+0.0`；`ThresholdedRelu` 按严格 `x > alpha`（`NaN` 返回 `0`）；`Shrink` 按 FP32 域比较与偏移截断转换回目标类型（`NaN` 返回 `0`）；`Mish` 标量采用稳定 `double` 形式、RVV 采用基于单次 `exp(-|x|)` 的有理形式；`ModFloor`/`ModTrunc` 整数除零在写输出前抛出 `std::invalid_argument`，并安全处理 `INT_MIN % -1 == 0`；`BitShift`（`ShiftLeft`/`ShiftRight`）在 `shift >= sizeof(T) * 8` 时返回 `0`；`spe_nary_2d` 中 `Sum`/`Mean` 对 FP16 采用 FP32 累加并在 `Mean` 除法后单次窄化，`Max`/`Min` 浮点采用 PropagateNaN 且与输入 0 完整同形时支持原地别名。
-scalar 普通运算保留双精度中间值，包括已有的 i64 精度限制。浮点 RVV Sigmoid/Swish 保留近似指数、倒数修正及 f16 提升和尾部处理方式。
+同型 INT32/INT64 的二维 ADD、SUB、MUL 和 DIV 在标量与 RVV 路径上都直接用整数计算，不经过双精度浮点转换。
+加、减、乘保留结果的低 32 或 64 位并按二进制补码解释。除法向零截断，`INT_MIN / -1` 返回对应位宽的 `INT_MIN`。
+非空 DIV 调用在写输出前检查右输入矩形的所有逻辑元素，遇零抛出 `std::invalid_argument`。空矩形直接返回。
+预检范围限于一次内核调用。Default 可把输出拆成多个矩形并行执行，除零失败时其他矩形可能已经写回。
+整数 MUL_ADD 和 POW 仍沿用标量双精度中间值及其 i64 精度限制。浮点 RVV Sigmoid/Swish 保留近似指数、倒数修正及 f16 提升和尾部处理方式。
 有符号 RVV INT8 Sigmoid 在舍入、加输出零点前，采用与 F32 Sigmoid 相同的指数范围缩减和两步倒数精化。
 普通路径和查表路径均保持显式 DQ → F32 Sigmoid → Q 的输出编码。这项修正不保证无符号 Sigmoid 或其他量化一元运算也满足同样的等价性。
 

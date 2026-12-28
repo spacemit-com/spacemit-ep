@@ -177,7 +177,74 @@ void BinaryRow(const T * lhs, const T * rhs, T * out, int64_t lhs_cols, int64_t 
 #undef COMMUTATIVE_ROW
 #undef ORDERED_ROW
 
-template <typename T> void CheckNonZeroDivisorRowRvv(const T * rhs, int64_t count) {
+// The overloaded intrinsics select vv or vx from the right operand.
+// Keep the dividend and subtrahend in their original positions.
+template <spe_binary_op Op, typename V, typename B> inline V IntegerOp(V a, B b, size_t vl) {
+    if constexpr (Op == spe_binary_op::ADD) {
+        return __riscv_vadd(a, b, vl);
+    } else if constexpr (Op == spe_binary_op::SUB) {
+        return __riscv_vsub(a, b, vl);
+    } else if constexpr (Op == spe_binary_op::MUL) {
+        return __riscv_vmul(a, b, vl);
+    } else {
+        static_assert(Op == spe_binary_op::DIV);
+        // The divisor was checked before any store. vdiv truncates toward
+        // zero and returns the dividend for INT_MIN / -1.
+        return __riscv_vdiv(a, b, vl);
+    }
+}
+
+template <typename T> inline auto LoadInteger(const T * data, size_t vl) {
+    if constexpr (std::is_same_v<T, int32_t>) {
+        return __riscv_vle32_v_i32m4(data, vl);
+    } else {
+        static_assert(std::is_same_v<T, int64_t>);
+        return __riscv_vle64_v_i64m4(data, vl);
+    }
+}
+
+// A left scalar can use vx for commutative ops and vrsub for subtraction.
+// There is no reverse integer division, so broadcast only the dividend.
+template <spe_binary_op Op, typename T, typename V> inline V IntegerLeftScalar(T a, V b, size_t vl) {
+    if constexpr (Op == spe_binary_op::SUB) {
+        return __riscv_vrsub(b, a, vl);
+    } else if constexpr (Op == spe_binary_op::DIV) {
+        // Keep the dividend in a register. GCC 15 otherwise folds the load
+        // and vmv into a zero-stride vlse for every vector chunk on K3.
+        asm("" : "+r"(a));
+        if constexpr (std::is_same_v<T, int32_t>) {
+            return __riscv_vdiv(__riscv_vmv_v_x_i32m4(a, vl), b, vl);
+        } else {
+            return __riscv_vdiv(__riscv_vmv_v_x_i64m4(a, vl), b, vl);
+        }
+    } else {
+        return IntegerOp<Op>(b, a, vl);
+    }
+}
+
+template <typename T, spe_binary_op Op>
+void IntegerRow(const T * lhs, const T * rhs, T * out, int64_t lhs_cols, int64_t rhs_cols, int64_t cols) {
+    for (int64_t col = 0; col < cols;) {
+        const size_t vl = sizeof(T) == 4 ? __riscv_vsetvl_e32m4(cols - col) : __riscv_vsetvl_e64m4(cols - col);
+        const auto   y  = lhs_cols == 1 ? IntegerLeftScalar<Op>(lhs[0], LoadInteger(rhs + col, vl), vl) :
+                          rhs_cols == 1 ? IntegerOp<Op>(LoadInteger(lhs + col, vl), rhs[0], vl) :
+                                          IntegerOp<Op>(LoadInteger(lhs + col, vl), LoadInteger(rhs + col, vl), vl);
+        if constexpr (std::is_same_v<T, int32_t>) {
+            __riscv_vse32_v_i32m4(out + col, y, vl);
+        } else {
+            __riscv_vse64_v_i64m4(out + col, y, vl);
+        }
+        col += static_cast<int64_t>(vl);
+    }
+}
+
+template <typename T> void CheckNonZeroDivisorRowRvv(const T * rhs, int64_t count, const char * error) {
+    if (count == 1) {
+        if (rhs[0] == 0) {
+            throw std::invalid_argument(error);
+        }
+        return;
+    }
 #define CHECK_ZERO_ROW(TYPE, BITS, SUFFIX, MASK)                                 \
     if constexpr (std::is_same_v<T, TYPE>) {                                     \
         for (int64_t col = 0; col < count;) {                                    \
@@ -185,7 +252,7 @@ template <typename T> void CheckNonZeroDivisorRowRvv(const T * rhs, int64_t coun
             const auto   vb = __riscv_vle##BITS##_v_##SUFFIX##m4(rhs + col, vl); \
             const auto   zr = __riscv_vmseq_vx_##SUFFIX##m4_##MASK(vb, 0, vl);   \
             if (__riscv_vfirst_m_##MASK(zr, vl) >= 0) {                          \
-                throw std::invalid_argument("Integer modulo by zero");           \
+                throw std::invalid_argument(error);                              \
             }                                                                    \
             col += static_cast<int64_t>(vl);                                     \
         }                                                                        \
@@ -202,7 +269,7 @@ template <typename T> void CheckNonZeroDivisorRowRvv(const T * rhs, int64_t coun
             const auto   vb = __riscv_vle64_v_u64m4(rhs + col, vl);
             const auto   zr = __riscv_vmseq_vx_u64m4_b16(vb, 0, vl);
             if (__riscv_vfirst_m_b16(zr, vl) >= 0) {
-                throw std::invalid_argument("Integer modulo by zero");
+                throw std::invalid_argument(error);
             }
             col += static_cast<int64_t>(vl);
         }
@@ -337,28 +404,23 @@ void spe_binary_2d(void *  lhs,
     if (spekernel_ext::pointwise_detail::Empty(rows, cols)) {
         return;
     }
-    if constexpr ((op == spe_binary_op::ModFloor || op == spe_binary_op::ModTrunc) && std::is_same_v<L, R> &&
-                  std::is_same_v<L, O> && std::is_integral_v<L>) {
-        const int64_t rhs_rows = (x2 == 1) ? 1 : rows;
-        for (int64_t r = 0; r < rhs_rows; ++r) {
+    constexpr bool integer = std::is_integral_v<L> && std::is_same_v<L, R> && std::is_same_v<L, O>;
+    constexpr bool modulo  = op == spe_binary_op::ModFloor || op == spe_binary_op::ModTrunc;
+    if constexpr (integer && (modulo || op == spe_binary_op::DIV)) {
+        for (int64_t r = 0; r < x2; ++r) {
             const auto * rhs_ptr = spekernel_ext::pointwise_detail::Row<R>(rhs, rhs_offset, rhs_stride, r);
-            CheckNonZeroDivisorRowRvv(rhs_ptr, x3);
+            CheckNonZeroDivisorRowRvv(rhs_ptr, x3, modulo ? "Integer modulo by zero" : "Integer division by zero");
         }
-        for (int64_t row = 0; row < rows; ++row) {
-            const auto * lhs_ptr =
-                spekernel_ext::pointwise_detail::Row<L>(lhs, lhs_offset, lhs_stride, x0 == 1 ? 0 : row);
-            const auto * rhs_ptr =
-                spekernel_ext::pointwise_detail::Row<R>(rhs, rhs_offset, rhs_stride, x2 == 1 ? 0 : row);
-            auto * out_ptr = spekernel_ext::pointwise_detail::Row<O>(out, out_offset, out_stride, row);
-            ModIntRowRvv<L, op>(lhs_ptr, rhs_ptr, out_ptr, x1, x3, cols);
-        }
-        return;
     }
     for (int64_t row = 0; row < rows; ++row) {
         const auto * lhs_ptr = spekernel_ext::pointwise_detail::Row<L>(lhs, lhs_offset, lhs_stride, x0 == 1 ? 0 : row);
         const auto * rhs_ptr = spekernel_ext::pointwise_detail::Row<R>(rhs, rhs_offset, rhs_stride, x2 == 1 ? 0 : row);
         auto *       out_ptr = spekernel_ext::pointwise_detail::Row<O>(out, out_offset, out_stride, row);
-        if constexpr (std::is_same_v<L, R> && std::is_same_v<L, O>) {
+        if constexpr (integer && modulo) {
+            ModIntRowRvv<L, op>(lhs_ptr, rhs_ptr, out_ptr, x1, x3, cols);
+        } else if constexpr (integer) {
+            IntegerRow<L, op>(lhs_ptr, rhs_ptr, out_ptr, x1, x3, cols);
+        } else if constexpr (std::is_same_v<L, R> && std::is_same_v<L, O>) {
             BinaryRow<L, op>(lhs_ptr, rhs_ptr, out_ptr, x1, x3, cols);
         } else {
             static_assert(std::is_same_v<L, float> && std::is_same_v<R, float> && std::is_same_v<O, _spe_fp16_> &&
@@ -383,11 +445,17 @@ void spe_binary_2d(void *  lhs,
     template void spe_binary_2d<L, R, O, spe_binary_op::OP>(void *, int64_t, int64_t, void *, int64_t, int64_t,  \
                                                             void *, int64_t, int64_t, int64_t, int64_t, int64_t, \
                                                             int64_t);
+#define INSTANTIATE_ARITHMETIC(T)    \
+    INSTANTIATE_BINARY(T, T, T, ADD) \
+    INSTANTIATE_BINARY(T, T, T, SUB) \
+    INSTANTIATE_BINARY(T, T, T, MUL) \
+    INSTANTIATE_BINARY(T, T, T, DIV)
+
+INSTANTIATE_ARITHMETIC(int32_t)
+INSTANTIATE_ARITHMETIC(int64_t)
+
 #define INSTANTIATE_SAME(T)                \
-    INSTANTIATE_BINARY(T, T, T, ADD)       \
-    INSTANTIATE_BINARY(T, T, T, SUB)       \
-    INSTANTIATE_BINARY(T, T, T, MUL)       \
-    INSTANTIATE_BINARY(T, T, T, DIV)       \
+    INSTANTIATE_ARITHMETIC(T)              \
     INSTANTIATE_BINARY(T, T, T, MUL_ADD)   \
     INSTANTIATE_BINARY(T, T, T, POW)       \
     INSTANTIATE_BINARY(T, T, T, PReLU)     \
@@ -414,6 +482,7 @@ INSTANTIATE_MOD_INT(uint64_t)
 
 #undef INSTANTIATE_MOD_INT
 #undef INSTANTIATE_SAME
+#undef INSTANTIATE_ARITHMETIC
 #undef INSTANTIATE_BINARY
 
 }  // namespace mlir::speir::spekernel_ext::rvv

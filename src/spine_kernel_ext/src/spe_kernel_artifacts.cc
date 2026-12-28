@@ -3058,6 +3058,22 @@ SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dty
         throw std::invalid_argument("unsupported ext spe_binary_2d instance");
     }
     static constexpr std::array rvv_instances = {
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_binary_op::ADD)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_binary_op::SUB)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_binary_op::MUL)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_binary_op::DIV)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_binary_op::ADD)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_binary_op::SUB)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_binary_op::MUL)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_binary_op::DIV)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
                         DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::ADD)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
@@ -4047,21 +4063,29 @@ void RetainPointwise2DKernels() {
 #undef RETAIN_EXT_UNARY_RVV_FLOAT
 #undef RETAIN_EXT_UNARY_RVV
 
-#define RETAIN_EXT_MOD_RVV(T, OP) \
+#define RETAIN_EXT_BINARY_RVV(T, OP) \
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<T, T, T, spe_binary_op::OP>>();
-#define RETAIN_EXT_MOD_RVV_INT(OP)   \
-    RETAIN_EXT_MOD_RVV(int8_t, OP)   \
-    RETAIN_EXT_MOD_RVV(uint8_t, OP)  \
-    RETAIN_EXT_MOD_RVV(int16_t, OP)  \
-    RETAIN_EXT_MOD_RVV(uint16_t, OP) \
-    RETAIN_EXT_MOD_RVV(int32_t, OP)  \
-    RETAIN_EXT_MOD_RVV(uint32_t, OP) \
-    RETAIN_EXT_MOD_RVV(int64_t, OP)  \
-    RETAIN_EXT_MOD_RVV(uint64_t, OP)
+#define RETAIN_EXT_MOD_RVV_INT(OP)      \
+    RETAIN_EXT_BINARY_RVV(int8_t, OP)   \
+    RETAIN_EXT_BINARY_RVV(uint8_t, OP)  \
+    RETAIN_EXT_BINARY_RVV(int16_t, OP)  \
+    RETAIN_EXT_BINARY_RVV(uint16_t, OP) \
+    RETAIN_EXT_BINARY_RVV(int32_t, OP)  \
+    RETAIN_EXT_BINARY_RVV(uint32_t, OP) \
+    RETAIN_EXT_BINARY_RVV(int64_t, OP)  \
+    RETAIN_EXT_BINARY_RVV(uint64_t, OP)
     RETAIN_EXT_MOD_RVV_INT(ModFloor)
     RETAIN_EXT_MOD_RVV_INT(ModTrunc)
 #undef RETAIN_EXT_MOD_RVV_INT
-#undef RETAIN_EXT_MOD_RVV
+    RETAIN_EXT_BINARY_RVV(int32_t, ADD)
+    RETAIN_EXT_BINARY_RVV(int32_t, SUB)
+    RETAIN_EXT_BINARY_RVV(int32_t, MUL)
+    RETAIN_EXT_BINARY_RVV(int32_t, DIV)
+    RETAIN_EXT_BINARY_RVV(int64_t, ADD)
+    RETAIN_EXT_BINARY_RVV(int64_t, SUB)
+    RETAIN_EXT_BINARY_RVV(int64_t, MUL)
+    RETAIN_EXT_BINARY_RVV(int64_t, DIV)
+#undef RETAIN_EXT_BINARY_RVV
 
 #define RETAIN_EXT_NARY_RVV(T, OP) RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_nary_2d<T, spe_nary_op::OP>>();
     RETAIN_EXT_NARY_RVV(float, Sum)

@@ -151,13 +151,13 @@ template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
         if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
             switch (op) {
                 case B::ADD:
-                    return &ext::scalar::spe_binary_2d<T, T, T, B::ADD>;
+                    return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::ADD);
                 case B::SUB:
-                    return &ext::scalar::spe_binary_2d<T, T, T, B::SUB>;
+                    return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::SUB);
                 case B::MUL:
-                    return &ext::scalar::spe_binary_2d<T, T, T, B::MUL>;
+                    return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::MUL);
                 case B::DIV:
-                    return &ext::scalar::spe_binary_2d<T, T, T, B::DIV>;
+                    return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::DIV);
                 case B::POW:
                     return &ext::scalar::spe_binary_2d<T, T, T, B::POW>;
                 case B::ModFloor:

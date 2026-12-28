@@ -45,6 +45,8 @@ rank 0 表示标量，`DDim` 的 rank 值为 -1 表示秩未知。各算子仍�
 [布局与导入](tile_compiler/frontend_canonicalization.md)
 
 Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广播。
+对于运行时 INT32/INT64 逐元素运算，`Add`、`Sub`、`Mul` 溢出时保留对应位宽的低位。
+`Div` 向零截断，最小值除以 −1 返回最小值，非空输出遇零除数时报错。
 这些二元算子和 `PRelu` 在 Default 上要求标准 schema 的操作数广播，带旧 `axis` 或 `broadcast` 属性的节点会被拒绝。
 [Default 二元算子校验](../src/backend/default/spine_default_capability.cc)
 
