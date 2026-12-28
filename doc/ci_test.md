@@ -1,5 +1,7 @@
 # 整模型 CI 测试指南
 
+本页同时记录公共 GitHub Actions 与面向维护者的整模型测试、板卡/NFS 和内部 GitLab 发布流程。外部贡献者无需内部设备、共享存储、Nexus 或 GitLab 凭据即可进行[公开本地构建及测试](development.md)；提交 PR 时请注明未验证的硬件或整模型用例。
+
 本文说明如何运行 K1/K3 的模型正确性、性能测试，以及如何读取和恢复报告。
 模型目录和用例维护见 [modelzoo 管理指南](modelzoo_management.md)，
 配置字段及运行器开发说明见 [CI 运行器配置](testing/ci_runner.md)。
@@ -318,7 +320,7 @@ job 超时默认不执行 `after_script`，需根据完整矩阵耗时设置 `RU
 
 ## GitHub Actions 常规构建审批
 
-[Build EP](../.github/workflows/build.yml) 在推送到 `main` 时自动启动构建和单元测试，无需人工审批。
+[Build EP](../.github/workflows/build.yml) 在推送到 `main` 时自动启动构建，无需人工审批。流水线设计在构建成功后运行单元测试；但单元测试 job 的 `skipped` 状态不能视为通过，需以该次 Actions 实际结果为准。
 面向 `main` 的 PR、手动、定期和 GitHub Release 触发的 Build EP 仍先等待一名仓库管理员批准。
 管理员在运行页点击 **Review deployments**，选择 `build-approval`，再点击 **Approve and deploy**。一次批准即可启动三个平台的 SDK 构建。
 [Pre-commit](../.github/workflows/pre-commit.yml) 独立运行，无需审批。
