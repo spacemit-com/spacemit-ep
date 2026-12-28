@@ -4,6 +4,7 @@
 
 #include "dlpack/dlpack.h"
 #include "spe_kernel_cxx_v2.h"
+#include "spe_kernel_ext.h"
 
 namespace spacemit::operator_impl::detail {
 
@@ -16,6 +17,15 @@ mlir::speir::spekernel::spe_direct_conv2d_function_def SelectDirectKernel(uint64
                                                                           const std::array<int, 2> & kernel,
                                                                           const std::array<int, 2> & strides,
                                                                           size_t                     flags);
+
+struct DenseKChunkKernels {
+    mlir::speir::spekernel_ext::spe_mmt4d_kchunk_acc_fn         mmt4d_acc{ nullptr };
+    mlir::speir::spekernel_ext::spe_direct_conv2d_kchunk_acc_fn direct_acc{ nullptr };
+    mlir::speir::spekernel_ext::spe_dense_epilogue_finalize_fn  finalize{ nullptr };
+    mlir::speir::spekernel_ext::spe_im2col_pack_kslice_2d_fn    im2col_pack{ nullptr };
+    mlir::speir::spekernel_ext::spe_dense_acc_layout            acc_layout{};
+    bool                                                        available{ false };
+};
 
 mlir::speir::spekernel::spe_mmt4d_function_def SelectMmt4dKernel(uint64_t   arch,
                                                                  DLDataType input_type,
@@ -34,6 +44,36 @@ mlir::speir::spekernel::spe_mmt4d_add_function_def SelectMmt4dAddKernel(uint64_t
                                                                         int64_t    kb,
                                                                         bool       perm_inner,
                                                                         size_t     epilogue);
+
+// Select K-chunk accumulation + single-shot finalize (+ optional fused 2D
+// im2col+pack K-slice) artifacts for MMT4D (with optional fused residual add).
+// Applies the zero-regression acceleration gate: available is true only when
+// the returned kchunk kernel's arch is at least as fast as the baseline MMT4D
+// kernel on `arch` (e.g., never falls back from IME1 assembly to scalar).
+DenseKChunkKernels SelectMmt4dKChunkKernels(uint64_t   arch,
+                                            DLDataType input_type,
+                                            DLDataType output_type,
+                                            int64_t    mb,
+                                            int64_t    nb,
+                                            int64_t    kb,
+                                            bool       perm_inner,
+                                            size_t     epilogue,
+                                            bool       with_im2col_2d = false,
+                                            bool       residual_add   = false);
+
+// Select IC-chunk accumulation + single-shot finalize artifacts for 3x3 s1
+// DirectConv2D with the same zero-regression acceleration gate.
+DenseKChunkKernels SelectDirectConv2dKChunkKernels(uint64_t   arch,
+                                                   DLDataType input_type,
+                                                   DLDataType output_type,
+                                                   int64_t    mb,
+                                                   int64_t    nb,
+                                                   int64_t    kb,
+                                                   int64_t    kh,
+                                                   int64_t    kw,
+                                                   int64_t    sh,
+                                                   int64_t    sw,
+                                                   size_t     epilogue);
 
 std::type_index PackTileLayout(DLDataType dtype,
                                int64_t    rows,

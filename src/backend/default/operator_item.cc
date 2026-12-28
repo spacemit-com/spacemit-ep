@@ -193,6 +193,10 @@ std::string OperatorItem::DispatchName() const {
     return impl_->dispatch ? std::string(impl_->dispatch->Name()) : std::string{};
 }
 
+const ComputeDispatch * OperatorItem::DebugDispatch() const {
+    return impl_->dispatch.get();
+}
+
 std::string OperatorItem::Name() const {
     return impl_->ir.Name();
 }

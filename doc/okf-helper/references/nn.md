@@ -1946,3 +1946,30 @@ sum(input, 0, {row_pitch_bytes, sizeof(float)}, output, 0,
 ```
 
 已交叉核对声明、实现和选择器。Default 原生归约调用方未引入新的内核 ABI 或实例。
+
+### Dense K-Blocking and Split-K Kernels {#dense-k-blocking-and-split-k-kernels}
+
+- 所列实例状态（Status）为 `stable`；作用域（Scope）为 `spekernel_ext`。
+- 选择器：`SelectSpeMmt4dKChunkAccNs`、`SelectSpeDirectConv2dKChunkAccNs`、`SelectSpeDenseEpilogueFinalizeNs`、`SelectSpeIm2colPackKSlice2dNs`；运行时工厂：`get_spe_mmt4d_kchunk_acc_function`、`get_spe_direct_conv2d_kchunk_acc_function`、`get_spe_dense_epilogue_finalize_function`、`get_spe_im2col_pack_kslice_2d_function`（与选择器共享同一份实例清单）。
+
+#### 架构（Arch）
+
+- `ime2`（VLENB128）：FP16 `m16n32k8` 与 INT8 `m16n32k16` 的 `spe_mmt4d_kchunk_acc`、`spe_direct_conv2d_kchunk_acc`（3×3 s1）及 `spe_dense_epilogue_finalize`。累加器视图为独立布局标签 `Ime2V16V31Layout`（`Ime2AccPtr<float>` / `Ime2AccPtr<int32_t>`，每微块 2048 字节，`spe_dense_acc_format::kIme2V16V31Tile`），在编译期与行优先 `Tile2D<16, 32>` 隔离；finalize 将加载、多 Split 归约、行列零点修正、后处理（含显式 `out_rhs` 残差读取）与写回融合在单一内联汇编块内，**零栈缓冲**并完整声明 `v0..v31` 向量寄存器破坏。
+- `rvv`（动态 VL）：`perm_inner=true` 的 FP32 `m4n16k8`/`m8n16k8`/`m8n32k8`、FP16 `m4n16k8`/`m8n16k8` 的 `spe_mmt4d_kchunk_acc` 与全原生 RVV `spe_dense_epilogue_finalize`（`Tile2D<mb, nb>`，`kRowMajorTile`），以及按字节存储视图 `std::array<std::byte, Bytes>` 共享实现的 `spe_im2col_pack_kslice_2d`（4B/2B/1B 全部已注册块），**零栈缓冲**。
+- `scalar`：覆盖全部已注册块与精简后处理集的 `PackedPtr` 行优先参考实现。
+
+#### 接口与约定（API）
+
+- 内部内核均采用 `PackedPtr` / `ConstPackedPtr` 强类型视图与**已定位基址**（无地址 `offset` 参数），所有步长以**字节**计。DirectConv2D 的 `feature_stride` 为 `{h_stride, mc_stride, kc_stride}` 三元组。
+- `spe_mmt4d_kchunk_acc` 与 `spe_direct_conv2d_kchunk_acc` 仅做 `kc` 个 K/IC 块的纯累加（`init_zero=true` 清零，`false` 续加），不施加任何后处理。
+- `spe_dense_epilogue_finalize` 跨 `split_count >= 1` 个间距为 `split_stride` 字节的只读部分和归约并单次执行尾处理，入参显式接收 `(out_rhs, out_rhs_stride)`（`ConstPackedPtr`）和 `(out, out_stride)`（`PackedPtr`）：
+  - 与主线 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2` 保持一致，不依赖 `InplaceADD` 标志；当 `out_rhs.data() != nullptr` 时，在对应常规后处理上从 `out_rhs`（按 `out_rhs_stride` 字节步长）读取残差并写回 `out`（按 `out_stride`），同时支持原地（`out_rhs == out && out_rhs_stride == out_stride`）与非原地独立步长残差视图；非残差调用传入 `nullptr` / `{0, 0}`。
+  - 严格裁剪至 Default 生产所需掩码集合：
+    - 浮点（FP32/FP16）：`NONE`、`ADD_BIAS`、`ADD_BIAS_MINMAXCLIP`（`out_rhs != nullptr` 时执行 post-clip 残差加），外加 FP16 `16×32` 的 `HP_ADD_BIAS_MINMAXCLIP`（同样支持 `out_rhs != nullptr` 残差加）；
+    - 量化（INT8 输入）：`ADD_BIAS_MINMAXCLIP_REQUANT`（→INT8，`out_rhs != nullptr` 时使用 `InplaceAddOrMul` 参数融合残差再量化）、`ADD_BIAS_MINMAXCLIP_DEQUANT`（→FP32/FP16，`out_rhs != nullptr` 时在输出类型域加残差），以及用于测试校验的诊断实例 `NONE`（→INT32）。
+    - 明确不注册 `MULSCALAR`、`PRELU*`、`LEAKYRELU*`、`SWISH*` 与已移除的 `InplaceADD` 组合掩码。
+- `spe_im2col_pack_kslice_2d` 直接从 NHWC 输入打包 `[m_start, m_start + m_count) × [k_begin, k_begin + k_count)`（`k_begin` 须为 `kb` 的整数倍），输出 `[mc, kc_chunk, mb, kb]`，空输入安全填充 `pad`。
+
+#### 证据
+
+`spacemit_ep_test_spine_kernel_ext`（`SpeDenseKChunkTest.*`）覆盖标量、RVV 与 IME2 的 SeqK（`init_zero=false`）与 Split-K（`split_count>1`）正确性、FP16 `+4097/-4096` 抵消与 HP 偏置舍入边界、FP32/FP16/FP16-HP/INT8-REQUANT/INT8-DEQUANT 全部残差加路径（`out_rhs == out` 原地与 `out_rhs != out` 独立跨步非原地均对照主线 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2`）、FP16+INT8 DirectConv2D（`W=13..21`）、融合 im2col 字节级对比，以及裁剪后处理/累加器布局失配反例；`DenseKBlocking.*` 验证 Default 派发层在批量 `transA` Split-K、INT8 融合 `Conv+Add`（`conv_nd_mmt4d_int8_with_binary`）、FP16 融合 `MatMul+Add`（`matmul_mmt4d_constant_with_binary`）、动态形状/同 shape 重绑定/非紧凑步长、外部 scratch 别名保护与回退路径下的端到端一致性。

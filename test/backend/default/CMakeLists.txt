@@ -18,6 +18,7 @@ spine_add_executable(
   operator/reduction/reduction_test.cc
   operator/tensor/data_movement_test.cc
   operator/tensor/indexing_spatial_test.cc
+  runtime/dense_k_blocking_test.cc
   runtime/executor_lifecycle_test.cc
   runtime/pitched_layout_contract_test.cc
   runtime/runtime_memory_plan_test.cc)

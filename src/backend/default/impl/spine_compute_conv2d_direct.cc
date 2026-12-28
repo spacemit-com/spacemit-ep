@@ -71,6 +71,9 @@ class SpineConv2dDirectDispatch final : public detail::SpineConvDirectCommonDisp
         if (!selected.kernel || !detail::ResolveDirectPacking(inputs[0], options, selected)) {
             SPINE_THROW_INVALID_ARGUMENT("Stage2 direct artifact unavailable");
         }
+        selected.kchunk = detail::SelectDirectConv2dKChunkKernels(options.arch, inputs[0].dtype, output.dtype, c.mb,
+                                                                  c.nb, c.kb, c.kernel[0], c.kernel[1], c.strides[0],
+                                                                  c.strides[1], static_cast<size_t>(flags));
         return selected;
     }
 

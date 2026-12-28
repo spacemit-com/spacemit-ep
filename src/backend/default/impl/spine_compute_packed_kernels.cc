@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/spine_compute_packed_kernels.h"
 
+#include <stdexcept>
+
 #include "backend/default/impl/native_kernel_utils.h"
 #include "spacemit_ep_core.h"
 #include "spe_kernel_artifacts.h"
@@ -303,6 +305,286 @@ sk::spe_mmt4d_add_function_def SelectMmt4dAddKernel(uint64_t   arch,
         }
     }
     return nullptr;
+}
+
+namespace {
+
+namespace ske = mlir::speir::spekernel_ext;
+
+int ToSpeKernelDType(DLDataType dtype) {
+    using cinn::backends::SpeKernelDType;
+    if (dtype == core::dtype::kFloat32) {
+        return static_cast<int>(SpeKernelDType::kFloat32);
+    }
+    if (dtype == core::dtype::kFloat16) {
+        return static_cast<int>(SpeKernelDType::kFloat16);
+    }
+    if (dtype == core::dtype::kInt8) {
+        return static_cast<int>(SpeKernelDType::kInt8);
+    }
+    if (dtype == core::dtype::kInt32) {
+        return static_cast<int>(SpeKernelDType::kInt32);
+    }
+    return static_cast<int>(SpeKernelDType::kUnknown);
+}
+
+std::type_index DenseOutputViewType(DLDataType dtype) {
+    if (dtype == core::dtype::kFloat32) {
+        return typeid(PackedPtr<float, Tile2D<1, 1>>);
+    }
+    if (dtype == core::dtype::kFloat16) {
+        return typeid(PackedPtr<_spe_fp16_, Tile2D<1, 1>>);
+    }
+    if (dtype == core::dtype::kInt8) {
+        return typeid(PackedPtr<int8_t, Tile2D<1, 1>>);
+    }
+    if (dtype == core::dtype::kInt32) {
+        return typeid(PackedPtr<int32_t, Tile2D<1, 1>>);
+    }
+    return typeid(void);
+}
+
+template <typename T, int MB, int NB, int KB>
+ske::spe_mmt4d_kchunk_acc_artifact LookupMmt4dKChunkAcc(uint64_t arch, bool perm_inner) {
+    if (perm_inner) {
+        return ske::get_spe_mmt4d_kchunk_acc_function<ConstPackedPtr<T, Tile2D<MB, KB>>,
+                                                      ConstPackedPtr<T, Tile2D_T<NB, KB>>>(arch);
+    }
+    return ske::get_spe_mmt4d_kchunk_acc_function<ConstPackedPtr<T, Tile2D<MB, KB>>, ConstPackedPtr<T, Tile2D<NB, KB>>>(
+        arch);
+}
+
+template <int MB, int NB, int KB>
+ske::spe_mmt4d_kchunk_acc_artifact Mmt4dKChunkAccForBlock(uint64_t arch, DLDataType input_type, bool perm_inner) {
+    if (input_type == core::dtype::kFloat32) {
+        return LookupMmt4dKChunkAcc<float, MB, NB, KB>(arch, perm_inner);
+    }
+    if (input_type == core::dtype::kFloat16) {
+        return LookupMmt4dKChunkAcc<_spe_fp16_, MB, NB, KB>(arch, perm_inner);
+    }
+    if (input_type == core::dtype::kInt8 && !perm_inner) {
+        return LookupMmt4dKChunkAcc<int8_t, MB, NB, KB>(arch, false);
+    }
+    return {};
+}
+
+bool SupportsDenseResidualAddEpilogue(int in_dtype, int out_dtype, size_t epilogue) {
+    using cinn::backends::SpeKernelDType;
+    if (in_dtype == static_cast<int>(SpeKernelDType::kInt8)) {
+        if (out_dtype == static_cast<int>(SpeKernelDType::kInt8)) {
+            return epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        }
+        if (out_dtype == static_cast<int>(SpeKernelDType::kFloat32) ||
+            out_dtype == static_cast<int>(SpeKernelDType::kFloat16)) {
+            return epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
+        }
+        return false;
+    }
+    if (in_dtype == static_cast<int>(SpeKernelDType::kFloat16) && out_dtype == in_dtype) {
+        return epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP || epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP;
+    }
+    if (in_dtype == static_cast<int>(SpeKernelDType::kFloat32) && out_dtype == in_dtype) {
+        return epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+    }
+    return false;
+}
+
+uint8_t BaselineMmt4dArch(uint64_t arch,
+                          int      in_dtype,
+                          int      out_dtype,
+                          int      mb,
+                          int      nb,
+                          int      kb,
+                          bool     perm_inner,
+                          size_t   epilogue,
+                          bool     residual_add) {
+    using cinn::backends::SpeKernelArch;
+    using cinn::backends::SpeKernelDType;
+    using cinn::backends::SpeKernelTarget;
+    const SpeKernelTarget target(arch);
+    try {
+        if (residual_add) {
+            if (in_dtype == static_cast<int>(SpeKernelDType::kInt8)) {
+                return static_cast<uint8_t>(cinn::backends::SelectSpeMmt4dAddQuantizeNs(target, in_dtype, in_dtype,
+                                                                                        out_dtype, mb, nb, kb, epilogue)
+                                                .arch);
+            }
+            return static_cast<uint8_t>(cinn::backends::SelectSpeMmt4dAddNs(target, in_dtype, in_dtype, out_dtype, mb,
+                                                                            nb, kb, perm_inner, epilogue)
+                                            .arch);
+        }
+        if (in_dtype == static_cast<int>(SpeKernelDType::kInt8)) {
+            return static_cast<uint8_t>(
+                cinn::backends::SelectSpeMmt4dQuantizeNs(target, in_dtype, in_dtype, out_dtype, mb, nb, kb, epilogue)
+                    .arch);
+        }
+        const auto ns =
+            cinn::backends::SelectSpeMmt4dNs(target, in_dtype, in_dtype, out_dtype, mb, nb, kb, perm_inner, epilogue);
+        return static_cast<uint8_t>(ns.arch);
+    } catch (const std::invalid_argument &) {
+        return static_cast<uint8_t>(SpeKernelArch::kScalar);
+    }
+}
+
+uint8_t BaselineDirectConv2dArch(uint64_t arch,
+                                 int      in_dtype,
+                                 int      out_dtype,
+                                 int      mb,
+                                 int      nb,
+                                 int      kb,
+                                 int      kh,
+                                 int      kw,
+                                 int      sh,
+                                 int      sw,
+                                 size_t   epilogue) {
+    using cinn::backends::SpeKernelArch;
+    using cinn::backends::SpeKernelDType;
+    using cinn::backends::SpeKernelTarget;
+    const SpeKernelTarget target(arch);
+    try {
+        if (in_dtype == static_cast<int>(SpeKernelDType::kInt8)) {
+            return static_cast<uint8_t>(cinn::backends::SelectSpeDirectConv2dQuantizeNs(target, in_dtype, out_dtype, mb,
+                                                                                        nb, kb, kh, kw, sh, sw,
+                                                                                        static_cast<int>(epilogue))
+                                            .arch);
+        }
+        return static_cast<uint8_t>(cinn::backends::SelectSpeDirectConv2dNs(target, in_dtype).arch);
+    } catch (const std::invalid_argument &) {
+        return static_cast<uint8_t>(SpeKernelArch::kScalar);
+    }
+}
+
+}  // namespace
+
+DenseKChunkKernels SelectMmt4dKChunkKernels(uint64_t   arch,
+                                            DLDataType input_type,
+                                            DLDataType output_type,
+                                            int64_t    mb,
+                                            int64_t    nb,
+                                            int64_t    kb,
+                                            bool       perm_inner,
+                                            size_t     epilogue,
+                                            bool       with_im2col_2d,
+                                            bool       residual_add) {
+    DenseKChunkKernels out{};
+    const int          in_dt  = ToSpeKernelDType(input_type);
+    const int          out_dt = ToSpeKernelDType(output_type);
+    if (in_dt == static_cast<int>(cinn::backends::SpeKernelDType::kUnknown) ||
+        out_dt == static_cast<int>(cinn::backends::SpeKernelDType::kUnknown)) {
+        return out;
+    }
+    if (residual_add && !SupportsDenseResidualAddEpilogue(in_dt, out_dt, epilogue)) {
+        return out;
+    }
+
+    static constexpr struct {
+        int64_t                                     mb, nb, kb;
+        decltype(&Mmt4dKChunkAccForBlock<8, 16, 8>) select;
+    } blocks[] = {
+        { 4,  16, 8,  Mmt4dKChunkAccForBlock<4,  16, 8>  },
+        { 8,  8,  8,  Mmt4dKChunkAccForBlock<8,  8,  8>  },
+        { 8,  16, 8,  Mmt4dKChunkAccForBlock<8,  16, 8>  },
+        { 8,  32, 8,  Mmt4dKChunkAccForBlock<8,  32, 8>  },
+        { 16, 8,  8,  Mmt4dKChunkAccForBlock<16, 8,  8>  },
+        { 16, 32, 8,  Mmt4dKChunkAccForBlock<16, 32, 8>  },
+        { 16, 32, 16, Mmt4dKChunkAccForBlock<16, 32, 16> },
+    };
+
+    ske::spe_mmt4d_kchunk_acc_artifact acc_art{};
+    for (const auto & block : blocks) {
+        if (block.mb == mb && block.nb == nb && block.kb == kb) {
+            acc_art = block.select(arch, input_type, perm_inner);
+            break;
+        }
+    }
+    if (!acc_art.fn) {
+        return out;
+    }
+    // Acceleration tier gate: never drop from IME1/IME2/RVV to a lower tier.
+    const uint8_t base_arch = BaselineMmt4dArch(arch, in_dt, out_dt, static_cast<int>(mb), static_cast<int>(nb),
+                                                static_cast<int>(kb), perm_inner, epilogue, residual_add);
+    if (acc_art.arch < base_arch) {
+        return out;
+    }
+
+    const auto fin_art = ske::get_spe_dense_epilogue_finalize_function(arch, acc_art.acc_type,
+                                                                       DenseOutputViewType(output_type), epilogue);
+    if (!fin_art.fn) {
+        return out;
+    }
+
+    if (with_im2col_2d) {
+        const auto im2col_art = ske::get_spe_im2col_pack_kslice_2d_function(arch, PackTileLayout(input_type, mb, kb));
+        if (!im2col_art.fn) {
+            return out;
+        }
+        out.im2col_pack = im2col_art.fn;
+    }
+
+    out.mmt4d_acc  = acc_art.fn;
+    out.finalize   = fin_art.fn;
+    out.acc_layout = acc_art.acc_layout;
+    out.available  = true;
+    return out;
+}
+
+DenseKChunkKernels SelectDirectConv2dKChunkKernels(uint64_t   arch,
+                                                   DLDataType input_type,
+                                                   DLDataType output_type,
+                                                   int64_t    mb,
+                                                   int64_t    nb,
+                                                   int64_t    kb,
+                                                   int64_t    kh,
+                                                   int64_t    kw,
+                                                   int64_t    sh,
+                                                   int64_t    sw,
+                                                   size_t     epilogue) {
+    DenseKChunkKernels out{};
+    if (kh != 3 || kw != 3 || sh != 1 || sw != 1) {
+        return out;
+    }
+    const int in_dt  = ToSpeKernelDType(input_type);
+    const int out_dt = ToSpeKernelDType(output_type);
+    if (in_dt == static_cast<int>(cinn::backends::SpeKernelDType::kUnknown) ||
+        out_dt == static_cast<int>(cinn::backends::SpeKernelDType::kUnknown)) {
+        return out;
+    }
+
+    ske::spe_direct_conv2d_kchunk_acc_artifact acc_art{};
+    if (input_type == core::dtype::kFloat16 && mb == 16 && nb == 32 && kb == 8) {
+        acc_art =
+            ske::get_spe_direct_conv2d_kchunk_acc_function<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                           ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>, 3, 3, 1, 1>(arch);
+    } else if (input_type == core::dtype::kInt8 && mb == 16 && nb == 32 && kb == 16) {
+        acc_art =
+            ske::get_spe_direct_conv2d_kchunk_acc_function<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                           ConstPackedPtr<int8_t, Tile2D<32, 16>>, 3, 3, 1, 1>(arch);
+    } else if (input_type == core::dtype::kInt8 && mb == 8 && nb == 16 && kb == 8) {
+        acc_art =
+            ske::get_spe_direct_conv2d_kchunk_acc_function<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                           ConstPackedPtr<int8_t, Tile2D<16, 8>>, 3, 3, 1, 1>(arch);
+    }
+    if (!acc_art.fn) {
+        return out;
+    }
+    const uint8_t base_arch = BaselineDirectConv2dArch(arch, in_dt, out_dt, static_cast<int>(mb), static_cast<int>(nb),
+                                                       static_cast<int>(kb), static_cast<int>(kh), static_cast<int>(kw),
+                                                       static_cast<int>(sh), static_cast<int>(sw), epilogue);
+    if (acc_art.arch < base_arch) {
+        return out;
+    }
+
+    const auto fin_art = ske::get_spe_dense_epilogue_finalize_function(arch, acc_art.acc_type,
+                                                                       DenseOutputViewType(output_type), epilogue);
+    if (!fin_art.fn) {
+        return out;
+    }
+
+    out.direct_acc = acc_art.fn;
+    out.finalize   = fin_art.fn;
+    out.acc_layout = acc_art.acc_layout;
+    out.available  = true;
+    return out;
 }
 
 }  // namespace spacemit::operator_impl::detail

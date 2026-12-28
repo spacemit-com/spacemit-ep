@@ -12,6 +12,7 @@ set(SPINE_KERNEL_EXT_TEST_INCLUDES
 set(SPINE_KERNEL_EXT_TEST_SRCS
     spe_colsum_colscale_hp_test.cc
     spe_deform_im2col_pack_2d_test.cc
+    spe_dense_kchunk_test.cc
     spe_gather_test.cc
     spe_im2col_pack_test.cc
     spe_kernel_artifacts_test.cc
@@ -39,7 +40,6 @@ set(SPINE_KERNEL_EXT_TEST_SRCS
     spe_reduce_quantize_test.cc
     spe_resize_nd_test.cc
     spe_where_test.cc)
-
 if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
   list(
     APPEND

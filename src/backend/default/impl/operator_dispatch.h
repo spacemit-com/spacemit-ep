@@ -23,6 +23,17 @@ class OperatorItem;
 // Operand/result slots are fixed before dispatch initialization; Run does not
 // repeat arity checks. Redispatch caches physical byte layouts; Run reads current
 // bases from the same read-only descriptors.
+struct DenseScheduleDebugInfo {
+    uint8_t k_mode{ 0 };  // 0=None, 1=SeqK, 2=SplitK
+    int64_t m_tile{ 0 };
+    int64_t n_tile{ 0 };
+    int64_t k_tile{ 0 };
+    int64_t m_threads{ 1 };
+    int64_t n_threads{ 1 };
+    int64_t split_k{ 1 };
+    bool    fused_im2col_kslice{ false };
+};
+
 class ComputeDispatch {
   public:
     virtual ~ComputeDispatch() = default;
@@ -32,6 +43,8 @@ class ComputeDispatch {
     virtual std::string_view Name() const { return "dispatch"; }
 
     virtual size_t WorkspaceBytes() const { return 0; }
+
+    virtual DenseScheduleDebugInfo DebugDenseSchedule() const { return {}; }
 
     virtual void ReDispatch(const OperatorItem &,
                             const std::vector<SpineTensorInfo> &,
