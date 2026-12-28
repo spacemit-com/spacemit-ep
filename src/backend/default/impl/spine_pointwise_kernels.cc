@@ -125,7 +125,7 @@ template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
         case U::Softplus:
             return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Softplus);
         case U::Softsign:
-            return &ext::scalar::spe_unary_2d<T, T, U::Softsign>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Softsign);
         case U::Tan:
             return &ext::scalar::spe_unary_2d<T, T, U::Tan>;
         case U::Sinh:
@@ -133,9 +133,9 @@ template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
         case U::Cosh:
             return &ext::scalar::spe_unary_2d<T, T, U::Cosh>;
         case U::Floor:
-            return &ext::scalar::spe_unary_2d<T, T, U::Floor>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Floor);
         case U::Ceil:
-            return &ext::scalar::spe_unary_2d<T, T, U::Ceil>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Ceil);
         case U::Expm1:
             return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Expm1);
         case U::Log1p:

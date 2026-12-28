@@ -2831,6 +2831,18 @@ SpeKernelNs SelectSpeUnary2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype
         std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                         static_cast<int>(spe_unary_op::Log1p)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Floor)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Floor)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Ceil)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Ceil)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Softsign)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Softsign)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
                         static_cast<int>(spe_unary_op::Round)),
         std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                         static_cast<int>(spe_unary_op::Round)),
@@ -4003,6 +4015,9 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_UNARY_RVV_FLOAT(Softplus)
     RETAIN_EXT_UNARY_RVV_FLOAT(Expm1)
     RETAIN_EXT_UNARY_RVV_FLOAT(Log1p)
+    RETAIN_EXT_UNARY_RVV_FLOAT(Floor)
+    RETAIN_EXT_UNARY_RVV_FLOAT(Ceil)
+    RETAIN_EXT_UNARY_RVV_FLOAT(Softsign)
     RETAIN_EXT_UNARY_RVV_FLOAT(Round)
     RETAIN_EXT_UNARY_RVV_FLOAT(Mish)
     RETAIN_EXT_UNARY_RVV_FLOAT(ThresholdedRelu)

@@ -1104,7 +1104,9 @@ DEFINE_RVV_ABS_2D(uint64_t)
 
 namespace {
 
-template <typename T> void RoundRowRvv(const T * in_ptr, T * out_ptr, int64_t cols) {
+// Above 2^23 all finite FP32 values are integral. Exclude them and
+// non-finite inputs from integer conversion, and keep the input sign on zero.
+template <unsigned Mode, typename T> void RoundRowRvv(const T * in_ptr, T * out_ptr, int64_t cols) {
     for (int64_t col = 0; col < cols;) {
         const size_t vl = __riscv_vsetvl_e32m4(cols - col);
         vfloat32m4_t vx;
@@ -1117,7 +1119,7 @@ template <typename T> void RoundRowRvv(const T * in_ptr, T * out_ptr, int64_t co
         const auto small   = __riscv_vmflt_vf_f32m4_b8(ax, 8388608.0f, vl);
         const auto zero    = __riscv_vfmv_v_f_f32m4(0.0f, vl);
         const auto vx_safe = __riscv_vmerge_vvm_f32m4(zero, vx, small, vl);
-        const auto vi      = __riscv_vfcvt_x_f_v_i32m4_rm(vx_safe, __RISCV_FRM_RNE, vl);
+        const auto vi      = __riscv_vfcvt_x_f_v_i32m4_rm(vx_safe, Mode, vl);
         const auto vf      = __riscv_vfsgnj_vv_f32m4(__riscv_vfcvt_f_x_v_f32m4(vi, vl), vx, vl);
         const auto vr      = __riscv_vmerge_vvm_f32m4(vx, vf, small, vl);
         if constexpr (std::is_same_v<T, float>) {
@@ -1126,6 +1128,30 @@ template <typename T> void RoundRowRvv(const T * in_ptr, T * out_ptr, int64_t co
             __riscv_vse16_v_f16m2(out_ptr + col, __riscv_vfncvt_f_f_w_f16m2(vr, vl), vl);
         }
         col += static_cast<int64_t>(vl);
+    }
+}
+
+// Widen each input by one precision for x / (1 + |x|). In particular,
+// adding 1 in FP32 can lose it entirely near 2^24. Keep the division
+// for infinities too, matching the scalar Inf/Inf -> NaN result.
+template <typename T> void SoftsignRowRvv(const T * in, T * out, int64_t cols) {
+    for (int64_t i = 0; i < cols;) {
+        const size_t vl = __riscv_vsetvl_e32m4(cols - i);
+        if constexpr (std::is_same_v<T, float>) {
+            const auto x = __riscv_vfwcvt_f_f_v_f64m8(__riscv_vle32_v_f32m4(in + i, vl), vl);
+            const auto d = __riscv_vfadd_vf_f64m8(__riscv_vfabs_v_f64m8(x, vl), 1.0, vl);
+            const auto y = __riscv_vfdiv_vv_f64m8(x, d, vl);
+            __riscv_vse32_v_f32m4(out + i, __riscv_vfncvt_f_f_w_f32m4(y, vl), vl);
+        } else {
+            const auto x = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(in + i, vl), vl);
+            // For the smallest half subnormal, 1 + |x| can round to 1 in
+            // FP32. Keep it strictly larger so directed rounding of the
+            // quotient can still distinguish this result from x itself.
+            const auto d = __riscv_vfadd_vf_f32m4_rm(__riscv_vfabs_v_f32m4(x, vl), 1.f, __RISCV_FRM_RUP, vl);
+            const auto y = __riscv_vfdiv_vv_f32m4(x, d, vl);
+            __riscv_vse16_v_f16m2(out + i, __riscv_vfncvt_f_f_w_f16m2(y, vl), vl);
+        }
+        i += vl;
     }
 }
 
@@ -1552,8 +1578,14 @@ DEFINE_RVV_SIMPLE_UNARY_2D(float, Expm1, ExpLogRow<spe_unary_op::Expm1>)
 DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Expm1, ExpLogRow<spe_unary_op::Expm1>)
 DEFINE_RVV_SIMPLE_UNARY_2D(float, Log1p, ExpLogRow<spe_unary_op::Log1p>)
 DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Log1p, ExpLogRow<spe_unary_op::Log1p>)
-DEFINE_RVV_SIMPLE_UNARY_2D(float, Round, RoundRowRvv)
-DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Round, RoundRowRvv)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Round, RoundRowRvv<__RISCV_FRM_RNE>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Round, RoundRowRvv<__RISCV_FRM_RNE>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Floor, RoundRowRvv<__RISCV_FRM_RDN>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Floor, RoundRowRvv<__RISCV_FRM_RDN>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Ceil, RoundRowRvv<__RISCV_FRM_RUP>)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Ceil, RoundRowRvv<__RISCV_FRM_RUP>)
+DEFINE_RVV_SIMPLE_UNARY_2D(float, Softsign, SoftsignRowRvv)
+DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Softsign, SoftsignRowRvv)
 DEFINE_RVV_SIMPLE_UNARY_2D(float, Mish, MishRowRvv)
 DEFINE_RVV_SIMPLE_UNARY_2D(_spe_fp16_, Mish, MishRowRvv)
 DEFINE_RVV_THRESHOLDED_RELU_2D(float)

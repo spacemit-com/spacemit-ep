@@ -146,7 +146,7 @@ Default 编译生成的存储规划可以在派发前证明这些逻辑区域互
 
 | 内核类别 | scalar 实例 | RVV 实例 |
 |---|---|---|
-| 一元运算 | 下文列出的精确操作与类型组合，包含全部 11 种数值类型的 `Abs`，以及 10 种数值类型（`f16/f32` 与 8 种整数）的 `Sign`、`Shrink` | f32/f16 同类型各 29 种操作（含 `Abs`、`Sign`、`Shrink`）、f16 转 f32 的 `Exp`，以及其余数值类型的 `Abs` 和整数类型的 `Sign`、`Shrink` |
+| 一元运算 | 下文列出的精确操作与类型组合，包含全部 11 种数值类型的 `Abs`，以及 10 种数值类型（`f16/f32` 与 8 种整数）的 `Sign`、`Shrink` | f32/f16 同类型各 32 种操作（含 `Abs`、`Sign`、`Shrink`）、f16 转 f32 的 `Exp`，以及其余数值类型的 `Abs` 和整数类型的 `Sign`、`Shrink` |
 | 限幅 | 全部 11 种数值类型（`spe_clip_2d<T>`），使用对应类型的 `(min_val, max_val)` 参数，按 `min(max(x, min_val), max_val)` 的顺序计算 | 同样的 11 种数值类型 |
 | 逻辑运算 | `spe_logical_unary_2d<Not>` 和 `spe_logical_binary_2d<And\|Or\|Xor>`（将输入字节按是否非零规范化为 `0`/`1`，支持完整二维广播） | 同左（`Not`、`And`、`Or`、`Xor`） |
 | 按位运算 | `spe_bitwise_unary_2d<T, Not>` 和 `spe_bitwise_binary_2d<T, And\|Or\|Xor>` 覆盖全部 8 种整数类型（`i8..u64`）；`spe_bitwise_binary_2d<T, ShiftLeft\|ShiftRight>` 覆盖 4 种无符号整数类型（`u8/u16/u32/u64`），支持完整二维广播与非交换 `xv` 广播，`shift >= bitwidth` 时输出 `0` | 同左（含无符号移位 `vv`/`vx`/`xv` 及移位溢出掩码保护） |
@@ -170,8 +170,11 @@ scalar 一元运算按类型组合分为以下几组。
 - `_spe_fp16_ -> _spe_fp16_` 支持 Relu、LeakyRelu、Tanh、Sigmoid、HardSigmoid、Swish、HardSwish、Elu、Celu、Selu、GeluTanh、GeluErf、Exp、Expm1、Log1p、Sqrt、Reciprocal、RSqrt、Abs、Neg、Log、Erf、Softplus、Softsign、Sin、Cos、Tan、Sinh、Cosh、Floor、Ceil、Round、Sign、Mish、Shrink、ThresholdedRelu。
 - 8 种整数类型同类型支持 Abs、Sign、Shrink（另 `double` 支持 Abs）。
 
-RVV 的同类型一元运算集合包括 Relu、LeakyRelu、Tanh、Sigmoid、HardSigmoid、Swish、HardSwish、Elu、Selu、GeluTanh、GeluErf、Exp、Sqrt、Reciprocal、RSqrt、Abs、Neg、Log、Sin、Cos、Erf、Softplus、Log1p、Expm1、Round、Sign、Mish、Shrink 和 ThresholdedRelu（其中 Abs 覆盖 11 种类型，Sign/Shrink 覆盖 10 种类型）。
+RVV 的同类型一元运算集合包括 Relu、LeakyRelu、Tanh、Sigmoid、HardSigmoid、Swish、HardSwish、Elu、Selu、GeluTanh、GeluErf、Exp、Sqrt、Reciprocal、RSqrt、Abs、Neg、Log、Sin、Cos、Erf、Softplus、Softsign、Log1p、Expm1、Floor、Ceil、Round、Sign、Mish、Shrink 和 ThresholdedRelu（其中 Abs 覆盖 11 种类型，Sign/Shrink 覆盖 10 种类型）。
 全部 11 种数值类型（包括 FP16 和 FP32）的非量化 Clip 都直接使用 `spe_clip_2d<T>`，不经过 `spe_unary_2d`。
+同型 FP16/FP32 的 `Floor`、`Ceil` 和 `Round` 分别向下、向上和按最近偶数取整，结果为零时保留输入符号。
+`Softsign` 计算 `x / (1 + |x|)`，保留有符号零，正负无穷及 NaN 均返回 NaN。
+上述运算沿用标量的二维步长和原地更新约定。Default 可按目标能力选择 RVV 或标量实现。
 独立的 FP16/FP32 `Erf` 在 FP32 域分段计算，保留有符号零，正负无穷分别返回 ±1，NaN 返回 NaN。近似值与逐元素 `erff` 可能相差末位。
 FP16 `POW` 的两侧均可广播。右侧每行只有一个元素且其值为 2 时使用向量平方。一般路径以 FP32 计算幅值，负底数根据指数是否为整数及其奇偶性恢复结果。输入非有限或结果接近 FP16 舍入中点时，仅对应元素沿用 `powf` 后窄化的行为。
 大多数类型转换组合仍使用标量循环。
