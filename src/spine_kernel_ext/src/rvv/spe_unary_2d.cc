@@ -15,6 +15,49 @@ using namespace mlir::speir::spekernel;
 using namespace pointwise_detail;
 
 namespace {
+// Chebyshev interpolation in two ranges. Use x + x*P(x*x) near zero
+// (no cancellation) and 1 - erfc(x) in the tail. erf(4) rounds to 1.
+inline vfloat32m4_t ErfF32(vfloat32m4_t x, size_t vl) {
+    const auto a     = __riscv_vfabs_v_f32m4(x, vl);
+    const auto small = __riscv_vmflt_vf_f32m4_b8(a, 1.f, vl);
+    const auto u     = __riscv_vfmin_vf_f32m4(a, 1.f, vl);
+    const auto z     = __riscv_vfmul_vv_f32m4(u, u, vl);
+    // P(z) interpolates erf(sqrt(z))/sqrt(z) - 1 on [0, 1].
+    auto       p     = __riscv_vfmv_v_f_f32m4(-9.667044571e-06f, vl);
+    for (float c : { 0.0001126595903f, -0.0008484080406f, 0.005221031808f, -0.02686543073f, 0.112837825f,
+                     -0.3761263847f, 0.1283791671f }) {
+        p = __riscv_vfmadd_vv_f32m4(p, z, __riscv_vfmv_v_f_f32m4(c, vl), vl);
+    }
+    p = __riscv_vfmacc_vv_f32m4(u, u, p, vl);
+
+    // Interpolate erfc(2 + t) on [-1, 2].
+    const auto t = __riscv_vfsub_vf_f32m4(__riscv_vfmin_vf_f32m4(a, 4.f, vl), 2.f, vl);
+    auto       q = __riscv_vfmv_v_f_f32m4(3.701029459e-07f, vl);
+    for (float c : { -3.669206205e-06f, 1.234785384e-05f, -2.0908736e-06f, -0.0001000838642f, 0.0002571662443f,
+                     4.914006895e-05f, -0.001586995093f, 0.003378520743f, -0.0004606461343f, -0.01308887854f,
+                     0.03444518884f, -0.04822298854f, 0.04133395972f, -0.02066698535f, 0.004677735029f }) {
+        q = __riscv_vfmadd_vv_f32m4(q, t, __riscv_vfmv_v_f_f32m4(c, vl), vl);
+    }
+    auto y = __riscv_vmerge_vvm_f32m4(__riscv_vfrsub_vf_f32m4(q, 1.f, vl), p, small, vl);
+    // vfmin discards NaNs. Recover them and the sign bit of negative zero.
+    y      = __riscv_vfmerge_vfm_f32m4(y, NAN, __riscv_vmfne_vv_f32m4_b8(x, x, vl), vl);
+    return __riscv_vfsgnj_vv_f32m4(y, x, vl);
+}
+
+template <typename T> void ErfRow(const T * in, T * out, int64_t count) {
+    for (int64_t i = 0; i < count;) {
+        const size_t vl = __riscv_vsetvl_e32m4(count - i);
+        if constexpr (std::is_same_v<T, float>) {
+            const auto x = __riscv_vle32_v_f32m4(in + i, vl);
+            __riscv_vse32_v_f32m4(out + i, ErfF32(x, vl), vl);
+        } else {
+            const auto x = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(in + i, vl), vl);
+            __riscv_vse16_v_f16m2(out + i, __riscv_vfncvt_f_f_w_f16m2(ErfF32(x, vl), vl), vl);
+        }
+        i += vl;
+    }
+}
+
 // A seven-bit rsqrt estimate is insufficient for either the F32 output or a
 // half QDQ bridge. Evaluate in F32, narrowing only the final half output.
 template <typename T> void ReciprocalSqrtRow(const T * input, T * output, int64_t count) {
@@ -506,9 +549,7 @@ void spe_unary_2d<float, float, spe_unary_op::Erf>(void *  in,
     for (int64_t row = 0; row < x0; ++row) {
         auto * in_ptr  = reinterpret_cast<float *>(static_cast<int8_t *>(in) + in_offset + row * in_stride);
         auto * out_ptr = reinterpret_cast<float *>(static_cast<int8_t *>(out) + out_offset + row * out_stride);
-        for (int64_t i = 0; i < x1; i++) {
-            out_ptr[i] = std::erff(in_ptr[i]);
-        }
+        ErfRow(in_ptr, out_ptr, x1);
     }
 }
 
@@ -958,9 +999,7 @@ void spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Erf>(void *  in,
     for (int64_t row = 0; row < x0; ++row) {
         auto * in_ptr  = reinterpret_cast<_spe_fp16_ *>(static_cast<int8_t *>(in) + in_offset + row * in_stride);
         auto * out_ptr = reinterpret_cast<_spe_fp16_ *>(static_cast<int8_t *>(out) + out_offset + row * out_stride);
-        for (int64_t i = 0; i < x1; i++) {
-            out_ptr[i] = (_spe_fp16_) std::erff((float) in_ptr[i]);
-        }
+        ErfRow(in_ptr, out_ptr, x1);
     }
 }
 

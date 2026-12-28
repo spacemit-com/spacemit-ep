@@ -172,7 +172,9 @@ scalar 一元运算按类型组合分为以下几组。
 
 RVV 的同类型一元运算集合包括 Relu、LeakyRelu、Tanh、Sigmoid、HardSigmoid、Swish、HardSwish、Elu、Selu、GeluTanh、GeluErf、Exp、Sqrt、Reciprocal、RSqrt、Abs、Neg、Log、Sin、Cos、Erf、Round、Sign、Mish、Shrink 和 ThresholdedRelu（其中 Abs 覆盖 11 种类型，Sign/Shrink 覆盖 10 种类型）。
 全部 11 种数值类型（包括 FP16 和 FP32）的非量化 Clip 都直接使用 `spe_clip_2d<T>`，不经过 `spe_unary_2d`。
-RVV 命名空间不保证每个内部操作都向量化。f16 POW 和大多数类型转换组合仍使用标量循环。
+独立的 FP16/FP32 `Erf` 在 FP32 域分段计算，保留有符号零，正负无穷分别返回 ±1，NaN 返回 NaN。近似值与逐元素 `erff` 可能相差末位。
+FP16 `POW` 的两侧均可广播。右侧每行只有一个元素且其值为 2 时使用向量平方。一般路径以 FP32 计算幅值，负底数根据指数是否为整数及其奇偶性恢复结果。输入非有限或结果接近 FP16 舍入中点时，仅对应元素沿用 `powf` 后窄化的行为。
+大多数类型转换组合仍使用标量循环。
 f32/f32 到 f16 的混合 MUL 在 vv 形式下可回退到使用双精度中间值的扩展 scalar 实现，vs/sv 形式沿用已有向量路径。
 量化 PReLU 的标量数据与向量斜率组合使用扩展 scalar 运算，因为旧 RVV 实现不支持该方向。
 

@@ -150,6 +150,127 @@ TEST(Pointwise2DRvv, RsqrtPreservesIeeeDomainBoundaries) {
     RsqrtDomainBoundaries<_spe_fp16_, true>();
 }
 
+template <typename T> void CheckErfInPlace() {
+    constexpr int64_t rows = 2, cols = 259, pitch = cols + 3;
+    std::vector<T>    data(1 + rows * pitch, T(17));
+    for (int64_t i = 0; i < rows * cols; ++i) {
+        data[1 + i / cols * pitch + i % cols] = T(-4.5f + 9.f * i / (rows * cols - 1));
+    }
+    const float probes[] = { 0.f,
+                             -0.f,
+                             INFINITY,
+                             -INFINITY,
+                             NAN,
+                             0x1p-149f,
+                             -0x1p-24f,
+                             std::nextafter(1.f, 0.f),
+                             1.f,
+                             std::nextafter(1.f, 2.f),
+                             std::nextafter(4.f, 0.f),
+                             4.f,
+                             std::nextafter(4.f, 5.f) };
+    std::copy(std::begin(probes), std::end(probes), data.begin() + 1);
+    const auto input = data;
+    ext::rvv::spe_unary_2d<T, T, spe_unary_op::Erf>(data.data(), sizeof(T), pitch * sizeof(T), data.data(), sizeof(T),
+                                                    pitch * sizeof(T), rows, cols, nullptr);
+    for (size_t i = 0; i < data.size(); ++i) {
+        if (i == 0 || (i - 1) % pitch >= cols) {
+            Same(input[i], data[i]);
+            continue;
+        }
+        const float x = input[i], actual = data[i];
+        if constexpr (std::is_same_v<T, float>) {
+            const float ref = static_cast<float>(std::erf(double(x)));
+            if (std::isnan(x)) {
+                EXPECT_TRUE(std::isnan(actual));
+            } else {
+                EXPECT_GE(actual, std::nextafter(ref, -INFINITY)) << x;
+                EXPECT_LE(actual, std::nextafter(ref, INFINITY)) << x;
+            }
+        } else {
+            Same(T(std::erf(x)), data[i]);
+        }
+        if (x == 0) {
+            EXPECT_EQ(actual, 0.f);
+            EXPECT_EQ(std::signbit(actual), std::signbit(x));
+        }
+    }
+}
+
+TEST(Pointwise2DRvv, ErfInPlaceAtRangeBoundaries) {
+    CheckErfInPlace<float>();
+    CheckErfInPlace<_spe_fp16_>();
+}
+
+TEST(Pointwise2DRvv, PowHalfPreservesAliasedOperandsForExceptionalLanes) {
+    using T                = _spe_fp16_;
+    // Repeat across multiple VL chunks and a tail. Adjacent values around 1
+    // stress range reduction; -25 and -24 straddle the half underflow boundary.
+    const float pairs[][2] = {
+        { -0.f,           3         },
+        { 0,              -2        },
+        { -0.f,           -3        },
+        { -0.f,           1.5f      },
+        { -0.f,           -1.5f     },
+        { 1.5625f,        2.5f      },
+        { 0,              0         },
+        { -2,             -3        },
+        { -2,             4         },
+        { -2,             1.5f      },
+        { -1,             65504     },
+        { -1,             2047      },
+        { -1,             INFINITY  },
+        { 1,              NAN       },
+        { NAN,            0         },
+        { NAN,            1         },
+        { -INFINITY,      -3        },
+        { -INFINITY,      3         },
+        { 0.5f,           -INFINITY },
+        { 2,              -25       },
+        { 2,              -24       },
+        { 2,              16        },
+        { 0x1p-24f,       0.5f      },
+        { 1.0009765625f,  10000     },
+        { 0.99951171875f, 30000     },
+        { -0.5f,          25        },
+        { 1.25f,          -1.5f     }
+    };
+    constexpr int64_t count = 259;
+    for (int alias : { 0, 1 }) {
+        std::vector<T> lhs(count + 2, T(17)), rhs(lhs), expected(lhs);
+        for (int64_t i = 0; i < count; ++i) {
+            const auto & pair = pairs[i % std::size(pairs)];
+            lhs[i + 1]        = T(pair[0]);
+            rhs[i + 1]        = T(pair[1]);
+            expected[i + 1]   = T(std::pow(float(lhs[i + 1]), float(rhs[i + 1])));
+        }
+        auto & out = alias ? rhs : lhs;
+        ext::rvv::spe_binary_2d<T, T, T, spe_binary_op::POW>(lhs.data(), sizeof(T), count * sizeof(T), rhs.data(),
+                                                             sizeof(T), count * sizeof(T), out.data(), sizeof(T),
+                                                             count * sizeof(T), 1, count, 1, count);
+        for (size_t i = 0; i < out.size(); ++i) {
+            Same(expected[i], out[i]);
+            if (expected[i] == 0) {
+                EXPECT_EQ(std::signbit(float(expected[i])), std::signbit(float(out[i])));
+            }
+        }
+    }
+}
+
+TEST(Pointwise2DRvv, PowHalfScalarSquareInPlace) {
+    using T                       = _spe_fp16_;
+    T                    exponent = 2;
+    T                    values[] = { T(-0.f), T(0.f), T(-1.125f), T(0x1p-12f), T(65504.f), T(-INFINITY), T(NAN) };
+    constexpr int64_t    n        = std::size(values);
+    const std::vector<T> input(values, values + n);
+    ext::rvv::spe_binary_2d<T, T, T, spe_binary_op::POW>(values, 0, sizeof(values), &exponent, 0, sizeof(T), values, 0,
+                                                         sizeof(values), 1, n, 1, 1);
+    for (int64_t i = 0; i < n; ++i) {
+        Same(T(std::pow(float(input[i]), 2.f)), values[i]);
+    }
+    EXPECT_FALSE(std::signbit(float(values[0])));
+}
+
 template <typename T> void GeluErfInPlace() {
     // Nonzero byte offset, row padding, a partial vector and exact aliasing.
     constexpr int64_t rows = 3, cols = 257, pitch = cols + 5;

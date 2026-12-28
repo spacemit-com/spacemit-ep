@@ -17,6 +17,99 @@ using namespace mlir::speir::spekernel;
 using namespace pointwise_detail;
 
 namespace {
+// Widening normalizes even the smallest nonzero half. Split a = 2^n * (1 + r)
+// around 1 so that log2(a) keeps its relative accuracy for large exponents.
+inline vfloat32m2_t PowMagnitude(vfloat32m2_t a, vfloat32m2_t y, size_t vl) {
+    const auto bits     = __riscv_vreinterpret_v_f32m2_i32m2(a);
+    const auto n        = __riscv_vsra_vx_i32m2(__riscv_vsub_vx_i32m2(bits, 0x3f3504f3, vl), 23, vl);  // sqrt(0.5)
+    const auto mantissa = __riscv_vsub_vv_i32m2(bits, __riscv_vsll_vx_i32m2(n, 23, vl), vl);
+    const auto r        = __riscv_vfsub_vf_f32m2(__riscv_vreinterpret_v_i32m2_f32m2(mantissa), 1.f, vl);
+    // Chebyshev interpolants for log2(1+r)/r on [sqrt(0.5)-1, sqrt(2)-1]
+    // and exp2(t) on [-0.5, 0.5].
+    auto       p        = __riscv_vfmv_v_f_f32m2(-0.1074978942f, vl);
+    for (float c : { 0.1847603337f, -0.1913883766f, 0.2048576478f, -0.2396081219f, 0.2885525614f, -0.3606965418f,
+                     0.4808985203f, -0.7213473545f, 1.44269504f }) {
+        p = __riscv_vfmadd_vv_f32m2(p, r, __riscv_vfmv_v_f_f32m2(c, vl), vl);
+    }
+    auto log2a   = __riscv_vfmacc_vv_f32m2(__riscv_vfcvt_f_x_v_f32m2(n, vl), r, p, vl);
+    // Outside this range the final half is already zero or infinity.
+    auto z       = __riscv_vfmul_vv_f32m2(log2a, y, vl);
+    z            = __riscv_vfmax_vf_f32m2(__riscv_vfmin_vf_f32m2(z, 16.f, vl), -26.f, vl);
+    const auto k = __riscv_vfcvt_x_f_v_i32m2_rm(z, __RISCV_FRM_RNE, vl);
+    const auto t = __riscv_vfsub_vv_f32m2(z, __riscv_vfcvt_f_x_v_f32m2(k, vl), vl);
+    auto       q = __riscv_vfmv_v_f_f32m2(0.000154614447f, vl);
+    for (float c : { 0.001340042818f, 0.009618056679f, 0.05550327227f, 0.2402265092f, 0.6931472067f, 1.f }) {
+        q = __riscv_vfmadd_vv_f32m2(q, t, __riscv_vfmv_v_f_f32m2(c, vl), vl);
+    }
+    return __riscv_vreinterpret_v_i32m2_f32m2(
+        __riscv_vadd_vv_i32m2(__riscv_vreinterpret_v_f32m2_i32m2(q), __riscv_vsll_vx_i32m2(k, 23, vl), vl));
+}
+
+void PowHalfRow(const _spe_fp16_ * lhs,
+                const _spe_fp16_ * rhs,
+                _spe_fp16_ *       out,
+                int64_t            lhs_cols,
+                int64_t            rhs_cols,
+                int64_t            cols) {
+    // A half product needs at most 22 significant bits, so squaring
+    // directly in half gives the same single rounding as the widened square.
+    if (rhs_cols == 1 && rhs[0] == 2.f) {
+        _spe_binary_f16f16f16_mul_vv(cols, lhs, lhs, out);
+        return;
+    }
+    for (int64_t i = 0; i < cols;) {
+        const size_t vl        = __riscv_vsetvl_e16m1(cols - i);
+        const auto   x         = lhs_cols == 1 ? __riscv_vfmv_v_f_f32m2(lhs[0], vl) :
+                                                 __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(lhs + i, vl), vl);
+        const auto   y         = rhs_cols == 1 ? __riscv_vfmv_v_f_f32m2(rhs[0], vl) :
+                                                 __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(rhs + i, vl), vl);
+        const auto   a         = __riscv_vfabs_v_f32m2(x, vl);
+        auto         magnitude = PowMagnitude(a, y, vl);
+
+        // Half rounding midpoints are 0x1000 in the discarded 13 bits.
+        // Shift subnormal results into the first normal binade for this test.
+        const auto scaled = __riscv_vfadd_vf_f32m2_mu(__riscv_vmflt_vf_f32m2_b16(magnitude, 0x1p-14f, vl), magnitude,
+                                                      magnitude, 0x1p-14f, vl);
+        // Allow 64 FP32 ulps on either side for log2/exp2 approximation
+        // and rounding amplified by the exponent. Use powf in this band.
+        constexpr unsigned guard    = 64;
+        const auto         low      = __riscv_vand_vx_u32m2(__riscv_vreinterpret_v_f32m2_u32m2(scaled), 0x1fff, vl);
+        const auto         distance = __riscv_vsub_vx_u32m2(low, 0x1000 - guard, vl);
+        auto               repair   = __riscv_vmsleu_vx_u32m2_b16(distance, 2 * guard, vl);
+        // vfclass bits 0/7 are infinities, 8/9 NaNs. Delegate identities
+        // such as 1^NaN and NaN^0 to the original implementation.
+        const auto classes = __riscv_vor_vv_u32m2(__riscv_vfclass_v_u32m2(x, vl), __riscv_vfclass_v_u32m2(y, vl), vl);
+        repair             = __riscv_vmor_mm_b16(repair,
+                                                 __riscv_vmsne_vx_u32m2_b16(__riscv_vand_vx_u32m2(classes, 0x381, vl), 0, vl), vl);
+
+        if (__riscv_vfirst_m_b16(__riscv_vmfle_vf_f32m2_b16(x, 0.f, vl), vl) >= 0) {
+            const auto zero       = __riscv_vmfeq_vf_f32m2_b16(x, 0.f, vl);
+            auto       zero_power = __riscv_vfmerge_vfm_f32m2(__riscv_vfmv_v_f_f32m2(0.f, vl), INFINITY,
+                                                              __riscv_vmflt_vf_f32m2_b16(y, 0.f, vl), vl);
+            zero_power = __riscv_vfmerge_vfm_f32m2(zero_power, 1.f, __riscv_vmfeq_vf_f32m2_b16(y, 0.f, vl), vl);
+            magnitude  = __riscv_vmerge_vvm_f32m2(magnitude, zero_power, zero, vl);
+
+            // Only odd integer powers inherit the base sign, including -0.
+            const auto exponent = __riscv_vfcvt_rtz_x_f_v_i32m2(y, vl);
+            const auto integral = __riscv_vmfeq_vv_f32m2_b16(__riscv_vfcvt_f_x_v_f32m2(exponent, vl), y, vl);
+            const auto odd      = __riscv_vmsne_vx_i32m2_b16(__riscv_vand_vx_i32m2(exponent, 1, vl), 0, vl);
+            magnitude =
+                __riscv_vfsgnj_vv_f32m2_mu(__riscv_vmand_mm_b16(integral, odd, vl), magnitude, magnitude, x, vl);
+            const auto invalid = __riscv_vmandn_mm_b16(__riscv_vmflt_vf_f32m2_b16(x, 0.f, vl), integral, vl);
+            magnitude          = __riscv_vfmerge_vfm_f32m2(magnitude, NAN, invalid, vl);
+        }
+        // Preserve both original operands for the exceptional lanes even if
+        // the destination aliases either non-broadcast input.
+        const auto result = __riscv_vfncvt_f_f_w_f16m1(magnitude, vl);
+        __riscv_vse16_v_f16m1_m(__riscv_vmnot_m_b16(repair, vl), out + i, result, vl);
+        for (auto j = __riscv_vfirst_m_b16(repair, vl); j >= 0; j = __riscv_vfirst_m_b16(repair, vl)) {
+            repair     = __riscv_vmandn_mm_b16(repair, __riscv_vmsif_m_b16(repair, vl), vl);
+            out[i + j] = static_cast<_spe_fp16_>(
+                std::pow(float(lhs[lhs_cols == 1 ? 0 : i + j]), float(rhs[rhs_cols == 1 ? 0 : i + j])));
+        }
+        i += vl;
+    }
+}
 
 // Commutative operations can share the vector/scalar path. SUB, DIV, POW and
 // PReLU select a distinct scalar/vector body, never exchanging operand roles.
@@ -81,11 +174,7 @@ void BinaryRow(const T * lhs, const T * rhs, T * out, int64_t lhs_cols, int64_t 
         } else if constexpr (op == spe_binary_op::MUL_ADD) {
             COMMUTATIVE_ROW(_spe_binary_f16f16f16, muladd)
         } else if constexpr (op == spe_binary_op::POW) {
-            // The legacy f16 RVV entry itself uses float std::pow.
-            for (int64_t col = 0; col < cols; ++col) {
-                out[col] = static_cast<T>(std::pow(static_cast<float>(lhs[lhs_cols == 1 ? 0 : col]),
-                                                   static_cast<float>(rhs[rhs_cols == 1 ? 0 : col])));
-            }
+            PowHalfRow(lhs, rhs, out, lhs_cols, rhs_cols, cols);
         } else if constexpr (op == spe_binary_op::PReLU) {
             ORDERED_ROW(_spe_binary_f16f16f16, prelu)
         }
