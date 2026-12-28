@@ -29,7 +29,7 @@ package_data = {}
 ort_libs = []
 data_files = []
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
@@ -44,7 +44,7 @@ classifiers = [
 ]
 if platform.system() == "Linux":
     ep_lib_path = os.path.basename(glob.glob("onnxruntime_ep_spacemit/libonnxruntime_ep_spacemit.so.*")[0])
-    package_data["onnxruntime_ep_spacemit"] = [ep_lib_path] + [
+    package_data["onnxruntime_ep_spacemit"] = [ep_lib_path, "THIRD-PARTY-NOTICES.md", "LICENSES/*.txt"] + [
         os.path.basename(path) for path in glob.glob("onnxruntime_ep_spacemit/libspacemit_core.so*")
     ]
 

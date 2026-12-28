@@ -250,6 +250,13 @@ if(SPACEMIT_EP_BUILD_PYTHON)
             ./onnxruntime_ep_spacemit/$<TARGET_SONAME_FILE_NAME:spacemit_core>
     COMMAND cp ${SPACEMIT_EP_ROOT_DIR}/VERSION_NUMBER ./
     COMMAND cp ${SPACEMIT_EP_ROOT_DIR}/requirements.txt ./
+    COMMAND ${CMAKE_COMMAND} -E copy "${SPACEMIT_EP_ROOT_DIR}/LICENSE" ./
+    COMMAND
+      ${CMAKE_COMMAND} -E copy "${SPACEMIT_EP_ROOT_DIR}/THIRD-PARTY-NOTICES.md"
+      ./onnxruntime_ep_spacemit/
+    COMMAND
+      ${CMAKE_COMMAND} -E copy_directory "${SPACEMIT_EP_ROOT_DIR}/LICENSES"
+      ./onnxruntime_ep_spacemit/LICENSES
     COMMAND ${Python3_EXECUTABLE} setup.py bdist_wheel --plat=${PLAT_FULL_NAME}
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/python
     DEPENDS onnxruntime_ep_spacemit spacemit_core spacemit_ep_python_dir)

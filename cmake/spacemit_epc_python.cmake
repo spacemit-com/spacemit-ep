@@ -24,6 +24,11 @@ add_custom_target(
   COMMAND
     ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${SPINE_RUNTIME_TARGET}>"
     "${EPC_PYTHON_DIR}/spacemit_epc/$<TARGET_SONAME_FILE_NAME:${SPINE_RUNTIME_TARGET}>"
+  COMMAND ${CMAKE_COMMAND} -E copy "${SPACEMIT_EP_ROOT_DIR}/LICENSE" ./
+  COMMAND ${CMAKE_COMMAND} -E copy
+          "${SPACEMIT_EP_ROOT_DIR}/THIRD-PARTY-NOTICES.md" ./spacemit_epc/
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${SPACEMIT_EP_ROOT_DIR}/LICENSES"
+          ./spacemit_epc/LICENSES
   COMMAND ${Python3_EXECUTABLE} setup.py bdist_wheel
           --plat-name=linux_${CMAKE_SYSTEM_PROCESSOR}
   WORKING_DIRECTORY "${EPC_PYTHON_DIR}"

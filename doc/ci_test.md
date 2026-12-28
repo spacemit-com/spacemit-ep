@@ -219,14 +219,14 @@ python3 test/ci_test/common/report.py \
   [`scripts/package_unit_tests.sh`](../scripts/package_unit_tests.sh) 对 5 个 C++ 测试二进制与配套共享库
   （`libspacemit_core.so*`、`libonnxruntime.so*`、`libspert.so*`）做 `strip` 裁剪后，连同
   [`scripts/run_unit_tests.sh`](../scripts/run_unit_tests.sh)、`scripts/check_gtest_results.py` 与 `SHA256SUMS.txt`
-  压缩为 `unit-tests-<platform>.tar.xz`（约 21–23 MiB）上传为 `unit-tests-<platform>` 制品（`release.yml` 保持 `build-tests: false` 不受影响）。
+  压缩为 `unit-tests-<platform>.tar.xz`（约 21–23 MiB）上传为 `unit-tests-<platform>` 制品（发布包矩阵仍单独关闭测试构建）。
 - **`test-x86_64`（`ubuntu-24.04`）**：下载 `unit-tests-x86_64` 制品，校验 SHA-256 与动态库解析路径后运行
   对应分层的全部 5 个测试二进制，并以 `SPERT_BACKEND=spacemit-k1` 再跑同一分层。GTest JSON 结果归档为 `unit-test-results-x86_64`。
 - **`test-k3`（`[self-hosted, linux, riscv64, spacemit-k3]`）**：零 JavaScript Action 依赖，先校验 `riscv64` 与
   SpacemiT K3 设备树，通过 GitHub REST API（`permissions: { actions: read }`，使用 `0600` 临时 `curl` 配置文件并按 1 MiB 并发 HTTP Range 分片拉取，签名 URL 到期前自动刷新，下载完成即清除配置文件与 `GH_TOKEN`）获取 `unit-tests-riscv64` 制品，校验 SHA-256 与全部 5 个二进制的 `ldd` 装载路径，随后在真机上执行对应分层测试并由 `check_gtest_results.py` 汇总结果。
 - 仅 GitHub Release 发布事件（`release.published`）运行 `full`。PR、`main` 推送、手动和定期构建统一运行
   `fast`。手动触发时用 `clean_build` 控制是否绕过编译缓存，已移除 `test_tier` 输入。
-  发布事件下的单测与 [发布打包](../.github/workflows/release.yml) 独立执行，单测结果不控制发布。
+  [发布工作流](../.github/workflows/release.yml)通过 `workflow_call` 调用同一提交的 Build EP。验证和打包并行，上传须等待验证成功。
 - **公开仓库自托管 Runner 安全要求**：由于 `test-k3` 会在自托管 K3 硬件上执行 PR 编译产物，仓库设置
   **Settings → Actions → General → Fork pull request workflows** 必须开启
   **Require approval for all outside collaborators**，维护者在审批 `build-approval` 前应先审查 PR 改动（包含工作流、脚本与 C++ 测试代码）。
@@ -320,7 +320,7 @@ job 超时默认不执行 `after_script`，需根据完整矩阵耗时设置 `RU
 
 ## GitHub Actions 常规构建审批
 
-[Build EP](../.github/workflows/build.yml) 在推送到 `main` 时自动启动构建，无需人工审批。流水线设计在构建成功后运行单元测试；但单元测试 job 的 `skipped` 状态不能视为通过，需以该次 Actions 实际结果为准。
+[Build EP](../.github/workflows/build.yml) 在推送到 `main` 时自动启动构建，无需人工审批。审批任务跳过时，只要三平台构建成功且工作流未取消，两个单测任务都会运行。
 面向 `main` 的 PR、手动、定期和 GitHub Release 触发的 Build EP 仍先等待一名仓库管理员批准。
 管理员在运行页点击 **Review deployments**，选择 `build-approval`，再点击 **Approve and deploy**。一次批准即可启动三个平台的 SDK 构建。
 [Pre-commit](../.github/workflows/pre-commit.yml) 独立运行，无需审批。
@@ -337,10 +337,11 @@ job 超时默认不执行 `after_script`，需根据完整矩阵耗时设置 `RU
 - **仅构建**。工作流合入默认分支后，在 **Actions → Build EP Release → Run workflow** 选择分支，
   或通过 [REST API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
   指定分支或 tag。手动运行只生成 Actions 产物，即使指定了 tag 也不会修改 Release 或发布 Python 包。
-- **构建并附加到 Release**。在 **Releases → Draft a new release** 选择或创建 tag，保留附件区为空，
+- **构建并附加到 Release**。在 **Releases → Draft a new release** 选择或创建与 `VERSION_NUMBER` 完全相同的 tag（不加 `v`），在可变发布中保留附件区为空，
   点击 **Publish release**。[发布事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release)
-  会按该 tag 的提交构建。正式版和预发布版都支持。三个平台全部成功后，工作流将三个压缩包和三个校验文件附加到这次发布的 Release，
-  然后将 Linux riscv64 的两个 wheel 发布到 SpacemiT GitLab PyPI。
+  会按该 tag 的提交构建。正式版和预发布版都支持。管理员批准 `build-approval` 后，同一运行对该 tag 和提交执行 `full` 单测。
+  三个平台打包、Build EP 工作流、x86_64 和 K3 测试步骤均成功后，才将三个压缩包和三个校验文件附加到原 Release。跳过、失败或取消均不能放行。
+  确认附件齐全后，将 Linux riscv64 的两个 wheel 发布到 SpacemiT GitLab PyPI。
 
 通过 API 手动构建 `main` 时，使用具有 Actions 写权限的凭据执行以下命令。
 
@@ -352,9 +353,13 @@ gh api --method POST repos/spacemit-com/spacemit-ep/actions/workflows/release.ym
 在运行页的 **Artifacts** 下载对应平台的 `spacemit-ort.<平台>.<版本>`，解压后在同一目录执行
 `sha256sum --check *.tar.gz.sha256` 校验压缩包。
 
-自动附加文件要求发布时仓库未启用[不可变发布](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)。
-上传前会再次确认 tag 仍指向构建提交、原 Release 仍已发布且没有附件。工作流不会覆盖已有附件。
-若上传中断，先检查已上传的文件，清空该次发布的附件后可重跑失败的上传任务。
+每个归档均检查 SHA-256 和 `manifest.json` 中的 `arch`、`version`、`git_commit_id`。打包自定义 ORT 时，在 SDK 根目录提供对应的 `LICENSE` 和 `ThirdPartyNotices.txt`，或用 `ORT_NOTICES_DIR` 指定两者所在目录。仓库锁定的三个 SDK 未附带这两个文件，打包脚本按未裁剪的 ORT 库摘要匹配[同一源码版本的声明](../thirdparty/onnxruntime/README.md)。
+
+上传中断时，在原运行中选择 **Re-run failed jobs**，复用相同的构建产物。不要清空附件。重新构建可能产生不同的字节和摘要。
+
+- 上传前重新核对 tag 指向、原 Release ID 和发布状态，逐一比对已有文件名、上传状态和 GitHub 返回的 SHA-256。出现额外文件、摘要缺失或冲突时停止，保留现场供维护者核查。
+- 仅补传缺失文件，上传后复查全部六项。[不可变发布](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)锁定后无法补传。即使提前附加了文件，本次构建的摘要也可能不同，不能依赖自动匹配。
+- 若原产物已过期或需更换二进制，使用新版本和新 tag，保留旧版以便回退。
 
 单独推送 tag、推送分支、提交 PR、保存草稿和编辑 Release 都不会触发打包。
 常规 [Build EP](../.github/workflows/build.yml) 仍检查 SDK 构建。GitHub 工作流不创建 Release，也不上传 Nexus。
@@ -364,7 +369,7 @@ gh api --method POST repos/spacemit-com/spacemit-ep/actions/workflows/release.ym
 首次发布前配置一次凭据。
 
 1. 在 [GitLab 项目 33](https://git.spacemit.com/archive/pypi) 的 **Settings → Repository → Deploy tokens**
-   创建带 `write_package_registry` 权限的[项目部署令牌](https://docs.gitlab.com/user/project/deploy_tokens/)。
+   创建带 `read_package_registry` 和 `write_package_registry` 权限的[项目部署令牌](https://docs.gitlab.com/user/project/deploy_tokens/)。
 2. 在 GitHub 仓库的 **Settings → Environments → gitlab-pypi → Environment secrets** 中，
    将部署令牌的用户名存为 `GITLAB_PYPI_USERNAME`，令牌值存为 `GITLAB_PYPI_TOKEN`。
    该环境只允许 tag 部署，使用匹配 `*` 的版本号 tag，例如 `2.1.0-a4`。
@@ -375,7 +380,7 @@ gh api --method POST repos/spacemit-com/spacemit-ep/actions/workflows/release.ym
 Python 版本号来自 `VERSION_NUMBER`，例如 `2.1.0-a4` 对应 `2.1.0a4`。
 
 缺少凭据或上传失败时，已上传的 GitHub 附件会保留。两个包分别发布，修复后只重跑失败的发布任务。
-如果[同名同版本的包已存在](https://docs.gitlab.com/user/packages/pypi_repository/)，先核对已发布的文件。
+每次发布前复核 tag 和 GitHub 全部附件摘要，再查询[项目 PyPI 索引](https://docs.gitlab.com/api/packages/pypi/)。只有同名 wheel 的项目下载链接和 SHA-256 完全匹配时才跳过上传。冲突、重定向或无法确认的已有文件会使任务失败。
 要发布新的构建，请更新 `VERSION_NUMBER` 并使用新 tag。
 
 ### GitLab 构建与上传 Nexus

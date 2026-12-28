@@ -41,6 +41,8 @@
 .
 ├── VERSION_NUMBER
 ├── LICENSE
+├── THIRD-PARTY-NOTICES.md
+├── LICENSES/     # 带 ORT 的 SDK 另含 onnxruntime/LICENSE 和 onnxruntime/ThirdPartyNotices.txt
 ├── manifest.json
 ├── cc_env.sh     # 导出 SPACEMIT_EPC_DEVICE_CCPKG_DIR
 ├── bin/          # onnxruntime_ep_demo、onnx_test_runner；带 ORT 包另含 onnxruntime_perf_test
@@ -52,6 +54,8 @@
 ├── samples/      # C++ / Python 示例、CMakeLists.txt 和双语指南
 └── scripts/      # 示例构建脚本及目标平台 toolchain 文件
 ```
+
+两个 wheel 均在 `.dist-info` 下附带项目许可证，在各自的 Python 包目录保留 `THIRD-PARTY-NOTICES.md` 和 `LICENSES/`。wheel 不包含 ONNX Runtime。EP 依赖 `onnxruntime>=1.31.1`，可使用匹配平台的 `1.31.1+spacemit.a0`。独立 EPC 无需安装 ONNX Runtime。
 
 SDK、ccpkg 和两种 Python wheel 均不附带 SpeRT 头文件或库。请安装与平台匹配的 [spine-runtime 0.7.6](https://github.com/spacemit-com/spine-runtime/releases/tag/0.7.6)。
 Linux 预编译库需要 glibc 2.38 及 GLIBCXX_3.4.30 或更新版本。OpenHarmony 使用文件名带 `.ohos.` 的包。
