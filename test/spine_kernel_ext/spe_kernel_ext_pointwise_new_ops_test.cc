@@ -871,6 +871,18 @@ TEST(Pointwise2DScalar, NewOpsArtifactSelectionAndSymbolRetention) {
                      std::invalid_argument);
     }
 
+    for (const auto op : { spe_unary_op::Abs, spe_unary_op::Erf }) {
+        for (const auto dtype : { SpeKernelDType::kInt8, SpeKernelDType::kUInt8 }) {
+            const int dt = int(dtype);
+            EXPECT_EQ(SelectSpeUnary2DQuantizeNs(0, dt, dt, int(op)).arch, SpeKernelArch::kScalar);
+            EXPECT_EQ(SelectSpeUnary2DQuantizeNs(cap0_target, dt, dt, int(op)).arch, SpeKernelArch::kScalar);
+            EXPECT_EQ(SelectSpeUnary2DQuantizeNs(rvv_target, dt, dt, int(op)).arch, SpeKernelArch::kRvv);
+        }
+        EXPECT_THROW(
+            SelectSpeUnary2DQuantizeNs(rvv_target, int(SpeKernelDType::kInt8), int(SpeKernelDType::kUInt8), int(op)),
+            std::invalid_argument);
+    }
+
     // 10-type unary ops: Sign, Shrink (scalar + RVV).
     const std::array<SpeKernelDType, 10> ten_types{
         SpeKernelDType::kFloat32, SpeKernelDType::kFloat16, SpeKernelDType::kInt8,  SpeKernelDType::kUInt8,
@@ -1325,6 +1337,84 @@ TEST(Pointwise2DRvv, CeluAndTrigHalfAllEncodings_Full) {
     CheckAllHalfInputs<spe_unary_op::Tan>();
     CheckAllHalfInputs<spe_unary_op::Sinh>();
     CheckAllHalfInputs<spe_unary_op::Cosh>();
+}
+
+template <typename T, spe_unary_op Op> void CheckByteLookup() {
+    constexpr int lo = std::numeric_limits<T>::lowest(), hi = std::numeric_limits<T>::max();
+    const auto    fn = &ext::rvv::spe_unary_2d_quantize<T, T, Op>;
+
+    struct Encoding {
+        float in_scale;
+        int   in_zero;
+        float out_scale;
+        int   out_zero;
+    };
+
+    // Adding an odd zero point after rounding would change exact ties.
+    // At code 25 the second case distinguishes erff from its vector approximation.
+    const Encoding cases[] = {
+        { .125f,                                    lo + 9,   .25f,                                     lo + 3   },
+        { .03125f,                                  0,        0x1.ab9beep-3f,                           1        },
+        { .0625f,                                   0,        .4f,                                      1        },
+        { .03125f,                                  lo + 125, .0078125f,                                lo + 133 },
+        { .1f,                                      hi,       .01f,                                     hi       },
+        { 2.f,                                      lo,       1.e-30f,                                  lo       },
+        { 1.e-36f,                                  hi,       1.e-36f,                                  hi       },
+        { std::numeric_limits<float>::denorm_min(), lo,       std::numeric_limits<float>::denorm_min(), lo       }
+    };
+    constexpr int64_t rows = 3;
+    for (int64_t cols : { 1, 17, 255, 256, 257, 517 }) {
+        SCOPED_TRACE(cols);
+        const int64_t  ip = cols + 7;
+        std::vector<T> input(3 + rows * ip, T(41));
+        for (int64_t r = 0; r < rows; ++r) {
+            // Every 256 consecutive bytes visit every code, including signed -128.
+            for (int64_t c = 0; c < cols; ++c) {
+                input[3 + r * ip + c] = static_cast<T>(255 - 127 * r + 137 * c);
+            }
+        }
+        for (const auto & e : cases) {
+            SCOPED_TRACE(e.out_scale);
+            for (bool inplace : { false, true }) {
+                const int64_t offset = inplace ? 3 : 5, pitch = inplace ? ip : cols + 11;
+                auto          output   = inplace ? input : std::vector<T>(offset + rows * pitch, T(27));
+                auto          expected = output;
+                for (int64_t r = 0; r < rows; ++r) {
+                    for (int64_t c = 0; c < cols; ++c) {
+                        const double x    = (double(input[3 + r * ip + c]) - e.in_zero) * e.in_scale;
+                        const double y    = Op == spe_unary_op::Abs ? std::abs(x) : double(std::erff(float(x)));
+                        const float  code = std::nearbyintf(float(y / e.out_scale + e.out_zero));
+                        expected[offset + r * pitch + c] = static_cast<T>(std::clamp(code, float(lo), float(hi)));
+                    }
+                }
+                fn(inplace ? output.data() : input.data(), 3, ip, output.data(), offset, pitch, rows, cols, nullptr,
+                   e.in_scale, e.in_zero, e.out_scale, e.out_zero);
+                EXPECT_EQ(output, expected);
+            }
+        }
+    }
+    fn(nullptr, 0, 0, nullptr, 0, 0, 0, 256, nullptr, 1.f, 0, 1.f, 0);
+    const int saved = std::fegetround();
+    for (int mode : { FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO }) {
+        std::array<T, 256> input, expected, actual;
+        for (size_t i = 0; i < input.size(); ++i) {
+            input[i] = static_cast<T>(i);
+        }
+        EXPECT_EQ(std::fesetround(mode), 0);
+        ext::scalar::spe_unary_2d_quantize<T, T, Op>(input.data(), 0, 256, expected.data(), 0, 256, 1, 256, nullptr,
+                                                     .125f, lo + 9, .25f, lo + 3);
+        fn(input.data(), 0, 256, actual.data(), 0, 256, 1, 256, nullptr, .125f, lo + 9, .25f, lo + 3);
+        EXPECT_EQ(std::fegetround(), mode);
+        std::fesetround(saved);
+        EXPECT_EQ(actual, expected);
+    }
+}
+
+TEST(Pointwise2DRvv, QuantizedAbsErfAllCodesAndPitchedTails) {
+    CheckByteLookup<int8_t, spe_unary_op::Abs>();
+    CheckByteLookup<uint8_t, spe_unary_op::Abs>();
+    CheckByteLookup<int8_t, spe_unary_op::Erf>();
+    CheckByteLookup<uint8_t, spe_unary_op::Erf>();
 }
 
 TEST(Pointwise2DRvv, NewUnaryKernels) {

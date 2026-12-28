@@ -451,9 +451,9 @@ UnaryInt8_2DFunction SelectUnaryInt8_2D(uint64_t arch, U op) {
         case U::GeluErf:
             return SPINE_2D_KERNEL(spe_unary_2d_quantize, int8_t, int8_t, U::GeluErf);
         case U::Abs:
-            return &ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, U::Abs>;
+            return SPINE_2D_KERNEL(spe_unary_2d_quantize, int8_t, int8_t, U::Abs);
         case U::Erf:
-            return &ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, U::Erf>;
+            return SPINE_2D_KERNEL(spe_unary_2d_quantize, int8_t, int8_t, U::Erf);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unavailable Default INT8 unary 2D instance");
     }

@@ -3400,6 +3400,10 @@ SpeKernelNs SelectSpeUnary2DQuantizeNs(SpeKernelTarget arch, int in_dtype, int o
     }
     static constexpr std::array rvv_instances = {
         std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_unary_op::Abs)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_unary_op::Erf)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
                         static_cast<int>(spe_unary_op::Relu)),
         std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
                         static_cast<int>(spe_unary_op::LeakyRelu)),
@@ -3421,6 +3425,10 @@ SpeKernelNs SelectSpeUnary2DQuantizeNs(SpeKernelTarget arch, int in_dtype, int o
                         static_cast<int>(spe_unary_op::GeluTanh)),
         std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
                         static_cast<int>(spe_unary_op::GeluErf)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_unary_op::Abs)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_unary_op::Erf)),
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
                         static_cast<int>(spe_unary_op::Relu)),
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
@@ -4205,6 +4213,8 @@ void RetainPointwise2DKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Elu>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluTanh>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluErf>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Abs>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Erf>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Relu>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::LeakyRelu>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Tanh>>();
@@ -4217,6 +4227,8 @@ void RetainPointwise2DKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Elu>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluTanh>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluErf>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Abs>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Erf>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, float, spe_unary_op::Exp>>();
     RetainKernel<
         &mlir::speir::spekernel_ext::rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::PReLU>>();

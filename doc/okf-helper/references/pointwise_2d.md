@@ -152,7 +152,7 @@ Default 编译生成的存储规划可以在派发前证明这些逻辑区域互
 | 按位运算 | `spe_bitwise_unary_2d<T, Not>` 和 `spe_bitwise_binary_2d<T, And\|Or\|Xor>` 覆盖全部 8 种整数类型（`i8..u64`）；`spe_bitwise_binary_2d<T, ShiftLeft\|ShiftRight>` 覆盖 4 种无符号整数类型（`u8/u16/u32/u64`），支持完整二维广播与非交换 `xv` 广播，`shift >= bitwidth` 时输出 `0` | 同左（含无符号移位 `vv`/`vx`/`xv` 及移位溢出掩码保护） |
 | 二元运算 | f32 到 f32/f16、f16 到 f16/f32、i32 到 i32、i64 到 i64 支持 ADD/SUB/MUL/DIV/MUL_ADD/POW；f32/f16 同类型支持 PReLU、GegluErf、GegluTanh、Swiglu、ModTrunc；8 种整数同类型支持 ModFloor 与 ModTrunc | f32/f16 同类型支持十一种操作（含 PReLU、GegluErf、GegluTanh、Swiglu、ModTrunc），f32 到 f16 的 MUL，i32 和 i64 同类型的 ADD/SUB/MUL/DIV，以及 8 种整数同类型的 ModFloor/ModTrunc |
 | 多输入逐元素（N-ary） | `spe_nary_2d<T, Sum\|Mean>` 覆盖 `f32`/`f16`（FP16 以 FP32 累加）；`spe_nary_2d<T, Max\|Min>` 覆盖 10 种类型（`f32`/`f16` 与 8 种整数，浮点采用 PropagateNaN），支持每输入独立二维广播 | 同左（`Sum`/`Mean`/`Max`/`Min` 全部支持 RVV） |
-| 量化一元运算 | i8/u8 同类型的 Relu、LeakyRelu、Tanh、Sigmoid、Clip、HardSigmoid、Swish、HardSwish、Elu、GeluTanh、GeluErf、Abs、Erf，另有 i8 到 f32 的 Exp | 除 Abs/Erf 外同左 |
+| 量化一元运算 | i8/u8 同类型的 Relu、LeakyRelu、Tanh、Sigmoid、Clip、HardSigmoid、Swish、HardSwish、Elu、GeluTanh、GeluErf、Abs、Erf，另有 i8 到 f32 的 Exp | 同左 |
 | 量化二元运算 | i8 的 ADD/MUL/PReLU 和 u8 的 ADD/MUL，均为同类型 | 同左，支持所有合法广播方向 |
 | 类型转换 | 完整的 12×12 标量类型矩阵（`bool`、`i8/u8/i16/u16/i32/u32/i64/u64`、`f16/f32/f64`）。所有 `X -> bool` 均在缩窄前判断是否非零。浮点 `±0.0` 为假，非零值或 NaN 为真 | 完整的 12×12 标量类型矩阵。支持的组合使用 RVV 向量化，其余回退到标量循环 |
 | 量化 | f32 到 i8/u8/i16/i32，f16 到 i8/u8，缩放系数始终为 f32 | 同左 |
@@ -226,13 +226,20 @@ RVV 保留定点乘数和移位量选择及浮点回退路径。不额外保证�
 保留相互独立的字节行距、所有间隙字节以及输出与完整输入完全重合的能力。批次地址运算在使用前检查。
 其他向量宽度、较宽行、单行、广播、浮点回退和最后剩余的单行均沿用普通行循环。不使用索引访存，也不分配临时缓冲区。
 
-有符号量化一元运算在转为整数后使用 I32 饱和加法加上零点。这样即使归一化后的有限值超出 I32 范围，最终仍能正确饱和到 I8，包括输出缩放系数极小或输出零点非零的情况。浮点零点加法保留已有舍入顺序。
+同型 INT8/UINT8 的量化 `Abs` 和 `Erf` 对整块矩形共用一次 256 项查表，索引为输入的原始字节。
+`Abs` 先按零点和缩放系数解码，再取绝对值。`Erf` 将解码值舍入至 FP32 后计算误差函数。
+两者按双精度计算 `value / out_scale + out_zero_point`，再按 FP32 的 `nearbyintf` 规则取整并饱和至输出范围。
+`precision_mode` 不改变这两个操作的计算方式。运行时向量宽度不足 256 位、舍入模式非最近偶数、
+缩放系数非正规正数或零点超出对应类型范围时，沿用标量实现。
+Default 的原生量化入口选择 INT8 实例。UINT8 是扩展内核实例，不改变 Default 的 QDQ 准入。
+
+采用整数零点加法的有符号量化一元运算在转为整数后使用 I32 饱和加法加上零点。这样即使归一化后的有限值超出 I32 范围，最终仍能正确饱和到 I8，包括输出缩放系数极小或输出零点非零的情况。浮点零点加法保留已有舍入顺序。
 
 每次二维调用中，量化一元运算最多准备一次查找表。启用有符号 RVV Swish 查表路径要求精度模式为 1 且 `vlenb == 128`。
 行宽至少为 512 时仍沿用原查表路径。
 行宽更小时，若矩形区域包含至少八次常规算术向量迭代，即 `rows * ceil(columns / vlenb) >= 8`，也可查表。
 实现通过除法比较等价的行数阈值，无需将各维尺寸相乘。这一保守的 K3 切换阈值使小矩形仍走算术路径，多条窄行则可分摊一次建表成本。
-其他量化一元运算仍要求行宽达到 512 列才启用查表。查表寄存器在整个行循环中保持有效。其他迁移过来的编码准备也在行遍历前完成。
+同样使用自动查表策略的有符号 Sigmoid 和 Gelu 在自动模式下要求行宽达到 512 列才启用查表。查表寄存器在整个行循环中保持有效。其他迁移过来的编码准备也在行遍历前完成。
 依赖某行标量的参数会在该标量变化时重新计算。配置联合体的约定不变，包括普通 Swish 与量化标量 Swish 对 alpha 的不同访问方式。
 
 有符号 I8 到 I8 的量化 Clip 先用 F32 解码、限幅并乘输出缩放系数的倒数，再舍入到最近整数，等距取偶数，最后加输出零点并饱和，公式为 `sat(RNE(clamp((code-in_zp)*in_scale,min,max)*(1/out_scale))+out_zp)`。
