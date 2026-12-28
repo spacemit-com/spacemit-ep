@@ -121,25 +121,25 @@ template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
         case U::Erf:
             return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Erf);
         case U::Celu:
-            return &ext::scalar::spe_unary_2d<T, T, U::Celu>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Celu);
         case U::Softplus:
-            return &ext::scalar::spe_unary_2d<T, T, U::Softplus>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Softplus);
         case U::Softsign:
-            return &ext::scalar::spe_unary_2d<T, T, U::Softsign>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Softsign);
         case U::Tan:
-            return &ext::scalar::spe_unary_2d<T, T, U::Tan>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Tan);
         case U::Sinh:
-            return &ext::scalar::spe_unary_2d<T, T, U::Sinh>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Sinh);
         case U::Cosh:
-            return &ext::scalar::spe_unary_2d<T, T, U::Cosh>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Cosh);
         case U::Floor:
-            return &ext::scalar::spe_unary_2d<T, T, U::Floor>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Floor);
         case U::Ceil:
-            return &ext::scalar::spe_unary_2d<T, T, U::Ceil>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Ceil);
         case U::Expm1:
-            return &ext::scalar::spe_unary_2d<T, T, U::Expm1>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Expm1);
         case U::Log1p:
-            return &ext::scalar::spe_unary_2d<T, T, U::Log1p>;
+            return SPINE_2D_KERNEL(spe_unary_2d, T, T, U::Log1p);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unavailable Default unary 2D instance");
     }
@@ -151,13 +151,13 @@ template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
         if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
             switch (op) {
                 case B::ADD:
-                    return &ext::scalar::spe_binary_2d<T, T, T, B::ADD>;
+                    return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::ADD);
                 case B::SUB:
-                    return &ext::scalar::spe_binary_2d<T, T, T, B::SUB>;
+                    return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::SUB);
                 case B::MUL:
-                    return &ext::scalar::spe_binary_2d<T, T, T, B::MUL>;
+                    return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::MUL);
                 case B::DIV:
-                    return &ext::scalar::spe_binary_2d<T, T, T, B::DIV>;
+                    return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::DIV);
                 case B::POW:
                     return &ext::scalar::spe_binary_2d<T, T, T, B::POW>;
                 case B::ModFloor:
@@ -190,7 +190,7 @@ template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
             case B::POW:
                 return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::POW);
             case B::ModTrunc:
-                return &ext::scalar::spe_binary_2d<T, T, T, B::ModTrunc>;
+                return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::ModTrunc);
             case B::PReLU:
                 return SPINE_2D_KERNEL(spe_binary_2d, T, T, T, B::PReLU);
             case B::GegluErf:
@@ -451,9 +451,9 @@ UnaryInt8_2DFunction SelectUnaryInt8_2D(uint64_t arch, U op) {
         case U::GeluErf:
             return SPINE_2D_KERNEL(spe_unary_2d_quantize, int8_t, int8_t, U::GeluErf);
         case U::Abs:
-            return &ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, U::Abs>;
+            return SPINE_2D_KERNEL(spe_unary_2d_quantize, int8_t, int8_t, U::Abs);
         case U::Erf:
-            return &ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, U::Erf>;
+            return SPINE_2D_KERNEL(spe_unary_2d_quantize, int8_t, int8_t, U::Erf);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unavailable Default INT8 unary 2D instance");
     }

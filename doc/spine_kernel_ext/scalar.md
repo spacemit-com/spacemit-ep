@@ -36,6 +36,8 @@ QDQ 使用有符号 i8 边界和 f32 量化参数。
 ## 二维逐元素算子族
 
 各二维逐元素算子族分别实现迁移后的标量运算，使用字节偏移和独立的字节行距。二元算子支持两个轴上的广播。
+同型 INT32/INT64 的加减乘使用同宽无符号运算保留低位，避免 C++ 有符号溢出。
+整数除法先检查零除数，单独处理最小值除以 −1。四种运算均保留 INT64 在 2⁵³ 以外的有效位。
 具体实例、编码顺序、别名及兼容约束见[完整 OKF 约定](../okf-helper/references/pointwise_2d.md)。
 标量一元量化每个矩形只构建一次 LUT，普通二元算子仅在 MUL_ADD 时读取原输出。不使用公开的逐行派发封装。
 `spe_binary_2d` 新增同类型 FP32/FP16 的 `GegluErf`、`GegluTanh` 与 `Swiglu` 实例，均严格要求输入同形（拒绝广播），并在 FP32 域完成 `gelu(x) * gate` / `swish(x) * gate` 后窄化一次到输出类型。
@@ -125,7 +127,7 @@ data[C] 跨行复用，gamma[C] 和 beta[C] 存放每次调用只转换一次的
   参见 [Direct 特征打包约定](../okf-helper/references/nn.md#spe_direct_conv2d_pack)。
 
 为兼容 Default，二维标量实例包含 FP32/FP16 Celu 和 UINT8 到 FP16 的 Dequantize。
-Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后窄化一次。两者在 RVV 目标上均回退到标量实现。
+Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后窄化一次。U8 DQ 在 RVV 目标上仍使用标量实现。Celu 的 RVV 路径在 alpha 非正或非有限时回退到标量实现。
 精确选择规则见 pointwise_2d 的 OKF 参考。
 
 - `spe_poolnd_nc.cc` 对紧凑排列的有效采样点执行与秩无关的最大池化（F32/F16/I8）、平均池化（F32/F16）和量化平均池化（I8）。

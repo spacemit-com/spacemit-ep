@@ -423,6 +423,54 @@ TEST(OperatorBinaryInt64, SupportsAddSubMulDivBroadcastAndRejectsTileCompiler) {
     }
 }
 
+template <typename T> void CheckSignedBinary(DType dtype) {
+    const T              high = (T{ 1 } << (sizeof(T) == 8 ? 53 : 24)) + 1;
+    const Dims           shape{ 2, 5 };
+    const std::vector<T> values{ high, -high, -7, 7, 1, -1, 3, -3, high + 2, -high - 2 };
+    for (const std::string op : { "Add", "Sub", "Mul", "Div" }) {
+        SCOPED_TRACE(op);
+        GraphBuilder builder("signed_binary");
+        builder.AddInput("a", {}, dtype);
+        builder.AddInput("b", shape, dtype);
+        builder.AddOutput("y", shape, dtype);
+        auto & node  = builder.AddNode("op", op, { "a", "b" }, { "y" });
+        auto   graph = builder.Build();
+        EXPECT_TRUE(operator_impl::IsDefaultNodeSupported(node, *graph));
+        EXPECT_FALSE(backend::SpineTileCompilerCapability::Support(node));
+        const T         a = op == "Div" ? high : -3;
+        const TensorMap inputs{
+            { "a", MakeTypedTensor<T>(dtype, {},    { a })  },
+            { "b", MakeTypedTensor<T>(dtype, shape, values) }
+        };
+        const auto out    = RunGraph(std::move(graph), inputs, {}, 3, "binary");
+        const auto actual = ReadTypedTensor<T>(out.at("y"));
+        ASSERT_EQ(values.size(), actual.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            const T b        = values[i];
+            const T expected = op == "Add" ? a + b : op == "Sub" ? a - b : op == "Mul" ? a * b : a / b;
+            EXPECT_EQ(expected, actual[i]) << i;
+        }
+    }
+
+    GraphBuilder builder("signed_div_zero");
+    builder.AddInput("a", shape, dtype);
+    builder.AddInput("b", shape, dtype);
+    builder.AddOutput("y", shape, dtype);
+    builder.AddNode("div", "Div", { "a", "b" }, { "y" });
+    auto divisors   = values;
+    divisors.back() = 0;
+    const TensorMap inputs{
+        { "a", MakeTypedTensor<T>(dtype, shape, values)   },
+        { "b", MakeTypedTensor<T>(dtype, shape, divisors) }
+    };
+    EXPECT_THROW(RunGraph(builder.Build(), inputs, {}, 3, "binary"), std::exception);
+}
+
+TEST(OperatorBinaryInteger, FullWidthLeftScalarAndZeroDivisor) {
+    CheckSignedBinary<int32_t>(core::dtype::kInt32);
+    CheckSignedBinary<int64_t>(core::dtype::kInt64);
+}
+
 TEST(OperatorBinaryGlu, StandaloneSchemaAndGeometry) {
     using namespace core::dtype;
     for (const std::string op : { "SwiGLU", "GeGLU" }) {

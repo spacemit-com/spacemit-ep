@@ -8,12 +8,38 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
 
 namespace mlir::speir::spekernel_ext::scalar {
 using namespace mlir::speir::spekernel;
+
+namespace {
+// Avoid double rounding above 2^53 and signed overflow. The low N bits
+// match the same-width RVV operations, including multiplication.
+template <spe_binary_op Op, typename T> T IntegerOp(T a, T b) {
+    if constexpr (Op == spe_binary_op::DIV) {
+        // Zero divisors were rejected for the entire rectangle.
+        return a == std::numeric_limits<T>::min() && b == T{ -1 } ? a : a / b;
+    } else {
+        using U = std::make_unsigned_t<T>;
+        U bits;
+        if constexpr (Op == spe_binary_op::ADD) {
+            bits = U(a) + U(b);
+        } else if constexpr (Op == spe_binary_op::SUB) {
+            bits = U(a) - U(b);
+        } else {
+            static_assert(Op == spe_binary_op::MUL);
+            bits = U(a) * U(b);
+        }
+        T result;
+        std::memcpy(&result, &bits, sizeof(result));
+        return result;
+    }
+}
+}  // namespace
 
 template <typename lhs_type, typename rhs_type, typename out_type, spekernel::spe_binary_op op>
 void spe_binary_2d(void *  lhs,
@@ -46,18 +72,21 @@ void spe_binary_2d(void *  lhs,
     if (pointwise_detail::Empty(rows, cols)) {
         return;
     }
-    if constexpr ((op == spe_binary_op::ModFloor || op == spe_binary_op::ModTrunc) &&
-                  std::is_same_v<lhs_type, rhs_type> && std::is_same_v<lhs_type, out_type> &&
-                  std::is_integral_v<lhs_type>) {
+    constexpr bool integer =
+        std::is_integral_v<lhs_type> && std::is_same_v<lhs_type, rhs_type> && std::is_same_v<lhs_type, out_type>;
+    constexpr bool modulo = op == spe_binary_op::ModFloor || op == spe_binary_op::ModTrunc;
+    if constexpr (integer && (modulo || op == spe_binary_op::DIV)) {
         const int64_t rhs_rows = (x2 == 1) ? 1 : rows;
         for (int64_t r = 0; r < rhs_rows; ++r) {
             const auto * rhs_ptr = pointwise_detail::Row<rhs_type>(rhs, rhs_offset, rhs_stride, r);
             for (int64_t c = 0; c < x3; ++c) {
                 if (rhs_ptr[c] == rhs_type{ 0 }) {
-                    throw std::invalid_argument("Integer modulo by zero");
+                    throw std::invalid_argument(modulo ? "Integer modulo by zero" : "Integer division by zero");
                 }
             }
         }
+    }
+    if constexpr (integer && modulo) {
         for (int64_t row = 0; row < rows; ++row) {
             const auto * lhs_ptr = pointwise_detail::Row<lhs_type>(lhs, lhs_offset, lhs_stride, x0 == 1 ? 0 : row);
             const auto * rhs_ptr = pointwise_detail::Row<rhs_type>(rhs, rhs_offset, rhs_stride, x2 == 1 ? 0 : row);
@@ -117,6 +146,13 @@ void spe_binary_2d(void *  lhs,
                     act = x * (1.0f / (1.0f + std::exp(-x)));
                 }
                 out_ptr[i] = static_cast<out_type>(act * gate);
+            }
+            continue;
+        }
+        if constexpr (integer && (op == spe_binary_op::ADD || op == spe_binary_op::SUB || op == spe_binary_op::MUL ||
+                                  op == spe_binary_op::DIV)) {
+            for (int64_t i = 0; i < cols; ++i) {
+                out_ptr[i] = IntegerOp<op>(lhs_ptr[x1 == 1 ? 0 : i], rhs_ptr[x3 == 1 ? 0 : i]);
             }
             continue;
         }
