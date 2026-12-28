@@ -33,7 +33,7 @@ setup(
     author="SpacemiT",
     license="MIT",
     packages=["spacemit_epc"],
-    package_data={"spacemit_epc": libraries},
+    package_data={"spacemit_epc": libraries + ["THIRD-PARTY-NOTICES.md", "LICENSES/*.txt"]},
     python_requires=">=3.9",
     install_requires=["numpy>=1.21"],
     cmdclass={"bdist_wheel": PlatformWheel},

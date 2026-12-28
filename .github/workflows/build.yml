@@ -5,8 +5,14 @@ on:
     branches: [main]
   push:
     branches: [main]
-  release:
-    types: [published]
+  workflow_call:
+    outputs:
+      x86_64:
+        description: x86_64 test step outcome
+        value: ${{ jobs.test-x86_64.outputs.outcome }}
+      k3:
+        description: K3 test step outcome
+        value: ${{ jobs.test-k3.outputs.outcome }}
   schedule:
     - cron: '17 19 * * 0'
   workflow_dispatch:
@@ -91,6 +97,9 @@ jobs:
   test-x86_64:
     name: Unit Tests (x86_64)
     needs: build
+    outputs:
+      outcome: ${{ steps.tests.outcome }}
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
@@ -102,6 +111,7 @@ jobs:
           path: pkg
 
       - name: Verify archive and run x86_64 unit tests
+        id: tests
         shell: bash
         run: |
           set -euo pipefail
@@ -127,12 +137,16 @@ jobs:
   test-k3:
     name: Unit Tests (K3 riscv64)
     needs: build
+    outputs:
+      outcome: ${{ steps.tests.outcome }}
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: [self-hosted, linux, riscv64, spacemit-k3]
     timeout-minutes: 30
     permissions:
       actions: read
     steps:
       - name: Download riscv64 build artifact and run K3 unit tests
+        id: tests
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

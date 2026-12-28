@@ -15,6 +15,10 @@
 | [示例指南](samples/README_CN.md) · [English](samples/README.md) | ONNX 推理、EPC 推理、YOLO 图像检测 |
 | [ONNX 测试工具](tools/onnx_test_runner/README.md) · [EPC 工具](tools/README.md) | 模型编译、精度对比和数据集格式 |
 
+## 模型与基准测试 / Models & Benchmarks
+
+[基准测试仓库](https://github.com/spacemit-com/spacemit-ep-benchmark)提供测试方法和配置。[模型与用例速查表](https://github.com/spacemit-com/spacemit-ep-benchmark/blob/main/cases/README.md)列出模型来源、输入规格及用例入口。[结果看板](https://spacemit-com.github.io/spacemit-ep-benchmark/)中的数据仅对应实测模型、精度、硬件、后端、代码提交（commit）和测试环境，不能据此推断所有模型的支持范围或性能。
+
 ## 开发与贡献
 
 | 文档 | 内容 |

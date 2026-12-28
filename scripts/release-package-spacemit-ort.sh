@@ -111,6 +111,7 @@ rm -rf "${PKG_DIR}"
 mkdir -p "${PKG_DIR}"/{bin,include,lib,scripts,tools}
 
 cp "${EP_ROOT}/VERSION_NUMBER" "${EP_ROOT}/LICENSE" "${PKG_DIR}/"
+cp -r "${EP_ROOT}/THIRD-PARTY-NOTICES.md" "${EP_ROOT}/LICENSES" "${PKG_DIR}/"
 cp "${EP_ROOT}/doc/Release_README.md" "${PKG_DIR}/README.md"
 cat > "${PKG_DIR}/manifest.json" <<MANIFEST
 {
@@ -134,6 +135,25 @@ done
 
 # ── 2. Optionally overlay ONNX Runtime install tree ──
 if [[ ${BUNDLE_ORT} -eq 1 ]]; then
+    # The pinned binary SDKs omit notices. Only use the source-tag fallback
+    # for known libraries, never silently apply it to a custom SDK.
+    notices="${ORT_NOTICES_DIR:-$ORT_INSTALL_DIR}"
+    if [[ -z "${ORT_NOTICES_DIR:-}" && ! -e "$notices/LICENSE" && ! -e "$notices/ThirdPartyNotices.txt" ]]; then
+        notices="${EP_ROOT}/thirdparty/onnxruntime"
+        digest=$(sha256sum "${ORT_INSTALL_DIR}/lib/libonnxruntime.so")
+        if ! grep -q "^${digest%% *}  " "$notices/libonnxruntime.sha256"; then
+            echo "Unknown ORT SDK. Set ORT_NOTICES_DIR to its matching notice directory." >&2
+            exit 1
+        fi
+    fi
+    mkdir -p "${PKG_DIR}/LICENSES/onnxruntime"
+    for file in LICENSE ThirdPartyNotices.txt; do
+        if [[ ! -s "$notices/$file" ]]; then
+            echo "Missing $notices/$file. Set ORT_NOTICES_DIR to the matching notice directory." >&2
+            exit 1
+        fi
+        cp "$notices/$file" "${PKG_DIR}/LICENSES/onnxruntime/"
+    done
     mkdir -p "${PKG_DIR}/include/onnxruntime"
     cp -a "${ORT_INCLUDE_DIR}/." "${PKG_DIR}/include/onnxruntime/"
     cp -a "${ORT_INSTALL_DIR}/lib/." "${PKG_DIR}/lib/"

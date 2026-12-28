@@ -16,6 +16,7 @@
   <p>
     <a href="#architecture">Architecture</a> ·
     <a href="#supported-models">Supported Models</a> ·
+    <a href="#models--benchmarks">Models &amp; Benchmarks</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#documentation">Documentation</a> ·
     <a href="#contributing">Contributing</a>
@@ -56,6 +57,12 @@ The frontend adapter layer imports model graphs into a shared graph representati
 - **Precision** includes FP32, FP16, and INT8 QDQ that satisfies operator constraints. For operator, type, and shape applicability, see the [ONNX operator support table](doc/supported_operators.md).
 - **Shapes**: Default Eager supports static models and dynamic shapes that satisfy operator conditions. EPC AOT requires model input and output shapes to be fixed at compile time and the whole graph to be compilable by TileCompiler.
 - **Model examples** include ResNet-18 for image classification and the [YOLO detection sample using an EPC bundle](doc/samples/README.md#epc_yolo_testpy). For measurement and publication rules of model benchmarks, see the [Model Benchmark Protocol](doc/tile_compiler/model_benchmark.md).
+
+## Models & Benchmarks
+
+See the [benchmark repository](https://github.com/spacemit-com/spacemit-ep-benchmark) for the test methodology. Use the [model and case index](https://github.com/spacemit-com/spacemit-ep-benchmark/blob/main/cases/README.md) to find model sources, input shapes and test cases, then check the [dashboard](https://spacemit-com.github.io/spacemit-ep-benchmark/) for measurements.
+
+Each result applies only to the model, precision, hardware, backend, commit and environment tested. A listing does not guarantee coverage of every configuration or predict performance or compatibility for other models.
 
 ## Quick Start
 

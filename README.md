@@ -16,6 +16,7 @@
   <p>
     <a href="#架构">架构</a> ·
     <a href="#支持的模型">模型支持</a> ·
+    <a href="#模型与基准测试">模型与基准测试</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#文档列表">文档</a> ·
     <a href="#参与贡献">参与贡献</a>
@@ -58,6 +59,12 @@ SpacemiT-ExecutionProvider 为 SpacemiT K1、K3 设备提供模型推理加速�
 - **精度**包括 FP32、FP16 和符合算子约束的 INT8 QDQ。算子、类型和形状的适用条件见 [ONNX 算子支持表](doc/supported_operators.md)。
 - **形状**方面，Default Eager 支持静态模型和符合算子条件的动态形状。EPC AOT 要求模型的输入和输出形状在编译时确定，且 TileCompiler 能编译整图。
 - **模型示例**包括图像分类的 ResNet-18 和[使用 EPC bundle 的 YOLO 检测示例](doc/samples/README_CN.md#epc_yolo_testpy)。模型基准的测量与发布规范见[模型基准协议](doc/tile_compiler/model_benchmark.md)。
+
+## 模型与基准测试
+
+在[基准测试仓库](https://github.com/spacemit-com/spacemit-ep-benchmark)查看测试方法，用[模型与用例速查表](https://github.com/spacemit-com/spacemit-ep-benchmark/blob/main/cases/README.md)查找模型来源、输入规格和用例，再到[结果看板](https://spacemit-com.github.io/spacemit-ep-benchmark/)查看实测数据。
+
+每条结果仅适用于当次测试的模型、精度、硬件、后端、代码提交（commit）和测试环境。用例收录不代表所有配置均已验证，也不保证其他模型的性能或兼容性。
 
 ## 快速开始
 
