@@ -330,6 +330,38 @@ std::string FormatBinaryCaseName(const ::testing::TestParamInfo<BinaryCase> & in
 INSTANTIATE_TEST_SUITE_P(Fast, OperatorBinary, ::testing::ValuesIn(BinaryFastCases()), FormatBinaryCaseName);
 INSTANTIATE_TEST_SUITE_P(Full, OperatorBinary, ::testing::ValuesIn(BinaryFullCases()), FormatBinaryCaseName);
 
+TEST(OperatorBinaryFp16, BroadcastDivisionMatchesUnsplitRowsAcrossWorkers) {
+    // For 5/3, rounding the reciprocal before multiplying differs by one FP16 ULP
+    // from direct division. An elementwise tolerance would hide a split row.
+    const auto dtype = core::dtype::kFloat16;
+    auto       run   = [&](const Dims & shape, const Dims & rhs_shape, int workers) {
+        GraphBuilder graph("half_div");
+        graph.AddInput("a", shape, dtype);
+        graph.AddInput("b", rhs_shape, dtype);
+        graph.AddOutput("y", shape, dtype);
+        graph.AddNode("divide", "Div", { "a", "b" }, { "y" });
+        TensorMap inputs{
+                    { "a", MakeTensor(dtype, shape,     std::vector<double>(core::ShapeSize(shape),     5.0)) },
+                    { "b", MakeTensor(dtype, rhs_shape, std::vector<double>(core::ShapeSize(rhs_shape), 3.0)) }
+        };
+        return RunGraph(graph.Build(), inputs, {}, workers, "binary").at("y").bytes;
+    };
+    for (const Dims & shape : {
+             Dims{ 500, 2   },
+             Dims{ 3,   3   },
+             Dims{ 7,   5   },
+             Dims{ 1,   257 }
+    }) {
+        SCOPED_TRACE(::testing::PrintToString(shape));
+        const Dims rhs{ shape[0], 1 };
+        const auto reference = run(shape, rhs, 1);
+        EXPECT_EQ(run(shape, rhs, 4), reference);
+        EXPECT_EQ(run(shape, rhs, 8), reference);
+    }
+    const Dims same{ 500, 2 };
+    EXPECT_EQ(run(same, same, 8), MakeTensor(dtype, same, std::vector<double>(1000, 5.0 / 3.0)).bytes);
+}
+
 TEST(OperatorBinaryQdq, PreservesCancellationAndSaturationOutsideNativeScaleRange) {
     const Dims      shape{ 2, 5, 19 };
     constexpr float output_scale = 0x1p-24f;

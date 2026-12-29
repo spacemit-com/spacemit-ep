@@ -13,6 +13,7 @@ class SpineBinaryDispatch final : public ComputeDispatch {
   public:
     SpineBinaryDispatch(const std::string & kind, DLDataType dtype, const NativeKernelOptions & options) :
         dtype_(dtype),
+        fp16_divide_(dtype == core::dtype::kFloat16 && kind == "pd_op.divide"),
         function_(detail::SelectBinary2D(options.arch, dtype_, detail::BinaryOperation(kind))),
         staging_(dtype_,
                  options,
@@ -44,8 +45,10 @@ class SpineBinaryDispatch final : public ComputeDispatch {
         UNUSED_PARAMETER(workspace);
         void * output = detail::BufferData(outputs[0]);
         detail::ValidateWorker(worker_id, worker_num, workers_);
-        int64_t begin = detail::PartitionStart(schedule_.Count(), worker_id, worker_num),
-                end   = detail::PartitionStart(schedule_.Count(), worker_id + 1, worker_num);
+        // RVV FP16 row division multiplies by a rounded reciprocal. Keep that
+        // path even at worker boundaries, where a single lane would use vv division.
+        auto       begin = schedule_.WorkerStart(worker_id, worker_num, fp16_divide_);
+        const auto end   = schedule_.WorkerStart(worker_id + 1, worker_num, fp16_divide_);
         if (begin == end) {
             return;
         }
@@ -86,6 +89,7 @@ class SpineBinaryDispatch final : public ComputeDispatch {
     }
 
     const DLDataType               dtype_;
+    const bool                     fp16_divide_;
     const detail::Binary2DFunction function_;
 
     TensorLayout                    lhs_layout_, rhs_layout_, output_layout_;
