@@ -1570,6 +1570,292 @@ auto spe_im2col_pack_kslice_2d(in_type                data_im,
     }
 }
 
+template <typename in_type, typename out_type>
+auto spe_im2col_pack_kslice_3d(in_type                data_im,
+                               std::array<int64_t, 3> i_stride_bytes,
+                               out_type               packed_a,
+                               std::array<int64_t, 2> packed_a_stride,
+                               std::array<int64_t, 3> i_size,
+                               std::array<int64_t, 3> o_size,
+                               int64_t                m_start,
+                               int64_t                m_count,
+                               std::array<int64_t, 3> kernel,
+                               std::array<int64_t, 3> strides,
+                               std::array<int64_t, 3> dilations,
+                               std::array<int64_t, 3> pads,
+                               int64_t                icg,
+                               int64_t                k_begin,
+                               int64_t                k_count,
+                               const void * pad) -> std::enable_if_t<spekernel::is_pack_storage<in_type, out_type>> {
+    constexpr size_t elem_bytes = sizeof(typename in_type::raw_elem_t);
+    using RawElem =
+        std::conditional_t<elem_bytes == 1, uint8_t, std::conditional_t<elem_bytes == 2, uint16_t, uint32_t>>;
+    constexpr int64_t mb_i     = static_cast<int64_t>(out_type::tile_r);
+    constexpr int64_t kb_i     = static_cast<int64_t>(out_type::tile_c);
+    constexpr int64_t kb_bytes = kb_i * static_cast<int64_t>(elem_bytes);
+
+    const int64_t oh  = o_size[1];
+    const int64_t ow  = o_size[2];
+    const int64_t ohw = oh * ow;
+    const int64_t kd  = kernel[0];
+    const int64_t kh  = kernel[1];
+    const int64_t kw  = kernel[2];
+    const int64_t khw = kh * kw;
+    if (m_count <= 0 || k_count <= 0 || oh <= 0 || ow <= 0 || icg <= 0 || kd <= 0 || kh <= 0 || kw <= 0) {
+        return;
+    }
+
+    RawElem pad_val = 0;
+    if (pad) {
+        std::memcpy(&pad_val, pad, elem_bytes);
+    }
+
+    const int64_t id                    = i_size[0];
+    const int64_t ih                    = i_size[1];
+    const int64_t iw                    = i_size[2];
+    const int64_t id_stride             = i_stride_bytes[0];
+    const int64_t ih_stride             = i_stride_bytes[1];
+    const int64_t iw_stride             = i_stride_bytes[2];
+    const int64_t sd                    = strides[0];
+    const int64_t sh                    = strides[1];
+    const int64_t sw                    = strides[2];
+    const int64_t dd                    = dilations[0];
+    const int64_t dh                    = dilations[1];
+    const int64_t dw                    = dilations[2];
+    const int64_t pad_f                 = pads[0];
+    const int64_t pad_t                 = pads[1];
+    const int64_t pad_l                 = pads[2];
+    const int64_t packed_a_row_stride   = packed_a_stride[0];
+    const int64_t packed_a_block_stride = packed_a_stride[1];
+    const int64_t kc_chunk              = (k_count + kb_i - 1) / kb_i;
+    const int64_t mc_count              = (m_count + mb_i - 1) / mb_i;
+    const bool    empty_in              = !data_im.data() || id <= 0 || ih <= 0 || iw <= 0;
+    const auto *  im_bytes              = reinterpret_cast<const uint8_t *>(data_im.data());
+    auto *        dst_root              = reinterpret_cast<uint8_t *>(packed_a.data());
+
+    const bool   single_reg_kb = (__riscv_vsetvl_e8m1(static_cast<size_t>(kb_bytes)) == static_cast<size_t>(kb_bytes));
+    const size_t vl_kb         = static_cast<size_t>(kb_bytes);
+    const vuint8m1_t v_pad_kb  = [&]() -> vuint8m1_t {
+        if constexpr (elem_bytes == 1) {
+            return __riscv_vmv_v_x_u8m1(pad_val, vl_kb);
+        } else if constexpr (elem_bytes == 2) {
+            const size_t vl_e = __riscv_vsetvl_e16m1(static_cast<size_t>(kb_i));
+            return __riscv_vreinterpret_v_u16m1_u8m1(__riscv_vmv_v_x_u16m1(pad_val, vl_e));
+        } else {
+            static_assert(elem_bytes == 4);
+            const size_t vl_e = __riscv_vsetvl_e32m1(static_cast<size_t>(kb_i));
+            return __riscv_vreinterpret_v_u32m1_u8m1(__riscv_vmv_v_x_u32m1(pad_val, vl_e));
+        }
+    }();
+
+    auto copy_blocks_unit = [&](const uint8_t * src_row, uint8_t * dst_row, int64_t n_blks) {
+        if (single_reg_kb) {
+            int64_t b = 0;
+            for (; b + 4 <= n_blks; b += 4) {
+                const uint8_t *  s  = src_row + b * kb_bytes;
+                const vuint8m1_t v0 = __riscv_vle8_v_u8m1(s + 0 * kb_bytes, vl_kb);
+                const vuint8m1_t v1 = __riscv_vle8_v_u8m1(s + 1 * kb_bytes, vl_kb);
+                const vuint8m1_t v2 = __riscv_vle8_v_u8m1(s + 2 * kb_bytes, vl_kb);
+                const vuint8m1_t v3 = __riscv_vle8_v_u8m1(s + 3 * kb_bytes, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + (b + 0) * packed_a_block_stride, v0, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + (b + 1) * packed_a_block_stride, v1, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + (b + 2) * packed_a_block_stride, v2, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + (b + 3) * packed_a_block_stride, v3, vl_kb);
+            }
+            for (; b < n_blks; ++b) {
+                const vuint8m1_t v = __riscv_vle8_v_u8m1(src_row + b * kb_bytes, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + b * packed_a_block_stride, v, vl_kb);
+            }
+            return;
+        }
+        const auto * s_t = reinterpret_cast<const RawElem *>(src_row);
+        for (int64_t b = 0; b < n_blks; ++b) {
+            CopyVec<RawElem>(s_t + b * kb_i, reinterpret_cast<RawElem *>(dst_row + b * packed_a_block_stride), kb_i);
+        }
+    };
+
+    auto pad_blocks_unit = [&](uint8_t * dst_row, int64_t n_blks) {
+        if (single_reg_kb) {
+            for (int64_t b = 0; b < n_blks; ++b) {
+                __riscv_vse8_v_u8m1(dst_row + b * packed_a_block_stride, v_pad_kb, vl_kb);
+            }
+            return;
+        }
+        for (int64_t b = 0; b < n_blks; ++b) {
+            FillVec<RawElem>(reinterpret_cast<RawElem *>(dst_row + b * packed_a_block_stride), kb_i, pad_val);
+        }
+    };
+
+    for (int64_t mc = 0; mc < mc_count; ++mc) {
+        const int64_t row_base   = mc * mb_i;
+        const int64_t panel_rows = std::min<int64_t>(mb_i, m_count - row_base);
+        const int64_t pos0       = m_start + row_base;
+        const int64_t od_start   = pos0 / ohw;
+        const int64_t rem0       = pos0 % ohw;
+        const int64_t oh_start   = rem0 / ow;
+        const int64_t ow_start   = rem0 % ow;
+        const bool    same_od_oh = (ow_start + panel_rows <= ow);
+        auto *        dst_mc     = dst_root + mc * packed_a_row_stride;
+
+        for (int64_t ki = 0; ki < kc_chunk;) {
+            const int64_t k_off     = ki * kb_i;
+            const int64_t k_valid   = std::min<int64_t>(kb_i, k_count - k_off);
+            const int64_t k_abs     = k_begin + k_off;
+            const int64_t tap0      = k_abs / icg;
+            const int64_t c0        = k_abs % icg;
+            const bool    single_kb = !empty_in && k_valid == kb_i && (c0 + kb_i <= icg);
+
+            if (single_kb) {
+                const int64_t n_blks   = std::min<int64_t>(icg - c0, k_count - k_off) / kb_i;
+                const int64_t kdi      = tap0 / khw;
+                const int64_t rem_k    = tap0 % khw;
+                const int64_t khi      = rem_k / kw;
+                const int64_t kwi      = rem_k % kw;
+                const int64_t dd_kd    = kdi * dd - pad_f;
+                const int64_t dh_kh    = khi * dh - pad_t;
+                const int64_t dw_kw    = kwi * dw - pad_l;
+                const int64_t c_off    = c0 * static_cast<int64_t>(elem_bytes);
+                auto *        dst_base = dst_mc + ki * packed_a_block_stride;
+
+                const int64_t id0      = od_start * sd + dd_kd;
+                const int64_t ih0      = oh_start * sh + dh_kh;
+                const int64_t iw_first = ow_start * sw + dw_kw;
+                const int64_t iw_last  = (ow_start + panel_rows - 1) * sw + dw_kw;
+
+                if (same_od_oh && (kdi >= kd || id0 < 0 || id0 >= id || ih0 < 0 || ih0 >= ih)) {
+                    for (int64_t b = 0; b < n_blks; ++b) {
+                        auto * dst_blk = reinterpret_cast<RawElem *>(dst_base + b * packed_a_block_stride);
+                        FillVec<RawElem>(dst_blk, mb_i * kb_i, pad_val);
+                    }
+                    ki += n_blks;
+                    continue;
+                }
+
+                if (same_od_oh && single_reg_kb && kdi < kd && id0 >= 0 && id0 < id && ih0 >= 0 && ih0 < ih &&
+                    iw_first >= 0 && iw_last < iw) {
+                    const uint8_t * src_row0 =
+                        im_bytes + id0 * id_stride + ih0 * ih_stride + iw_first * iw_stride + c_off;
+                    const int64_t row_step = sw * iw_stride;
+                    int64_t       b        = 0;
+                    for (; b + 4 <= n_blks; b += 4) {
+                        const uint8_t * s_r = src_row0 + b * kb_bytes;
+                        uint8_t *       d0  = dst_base + (b + 0) * packed_a_block_stride;
+                        uint8_t *       d1  = dst_base + (b + 1) * packed_a_block_stride;
+                        uint8_t *       d2  = dst_base + (b + 2) * packed_a_block_stride;
+                        uint8_t *       d3  = dst_base + (b + 3) * packed_a_block_stride;
+                        for (int64_t r = 0; r < panel_rows; ++r) {
+                            const vuint8m1_t v0 = __riscv_vle8_v_u8m1(s_r + 0 * kb_bytes, vl_kb);
+                            const vuint8m1_t v1 = __riscv_vle8_v_u8m1(s_r + 1 * kb_bytes, vl_kb);
+                            const vuint8m1_t v2 = __riscv_vle8_v_u8m1(s_r + 2 * kb_bytes, vl_kb);
+                            const vuint8m1_t v3 = __riscv_vle8_v_u8m1(s_r + 3 * kb_bytes, vl_kb);
+                            __riscv_vse8_v_u8m1(d0 + r * kb_bytes, v0, vl_kb);
+                            __riscv_vse8_v_u8m1(d1 + r * kb_bytes, v1, vl_kb);
+                            __riscv_vse8_v_u8m1(d2 + r * kb_bytes, v2, vl_kb);
+                            __riscv_vse8_v_u8m1(d3 + r * kb_bytes, v3, vl_kb);
+                            s_r += row_step;
+                        }
+                    }
+                    for (; b < n_blks; ++b) {
+                        const uint8_t * s_r = src_row0 + b * kb_bytes;
+                        uint8_t *       d0  = dst_base + b * packed_a_block_stride;
+                        for (int64_t r = 0; r < panel_rows; ++r) {
+                            __riscv_vse8_v_u8m1(d0 + r * kb_bytes, __riscv_vle8_v_u8m1(s_r, vl_kb), vl_kb);
+                            s_r += row_step;
+                        }
+                    }
+                } else {
+                    int64_t od_r = od_start;
+                    int64_t oh_r = oh_start;
+                    int64_t ow_r = ow_start;
+                    for (int64_t r = 0; r < panel_rows; ++r) {
+                        const int64_t id_i    = od_r * sd + dd_kd;
+                        const int64_t ih_i    = oh_r * sh + dh_kh;
+                        const int64_t iw_i    = ow_r * sw + dw_kw;
+                        uint8_t *     dst_row = dst_base + r * kb_bytes;
+                        if (kdi < kd && id_i >= 0 && id_i < id && ih_i >= 0 && ih_i < ih && iw_i >= 0 && iw_i < iw) {
+                            copy_blocks_unit(im_bytes + id_i * id_stride + ih_i * ih_stride + iw_i * iw_stride + c_off,
+                                             dst_row, n_blks);
+                        } else {
+                            pad_blocks_unit(dst_row, n_blks);
+                        }
+                        if (++ow_r == ow) {
+                            ow_r = 0;
+                            if (++oh_r == oh) {
+                                oh_r = 0;
+                                ++od_r;
+                            }
+                        }
+                    }
+                }
+                if (panel_rows < mb_i) {
+                    for (int64_t b = 0; b < n_blks; ++b) {
+                        auto * dst_blk = reinterpret_cast<RawElem *>(dst_base + b * packed_a_block_stride);
+                        FillVec<RawElem>(dst_blk + panel_rows * kb_i, (mb_i - panel_rows) * kb_i, pad_val);
+                    }
+                }
+                ki += n_blks;
+            } else {
+                auto * dst_blk = reinterpret_cast<RawElem *>(dst_mc + ki * packed_a_block_stride);
+                if (empty_in) {
+                    FillVec<RawElem>(dst_blk, mb_i * kb_i, pad_val);
+                    ++ki;
+                    continue;
+                }
+                int64_t kk_done = 0;
+                while (kk_done < k_valid) {
+                    const int64_t k_cur = k_abs + kk_done;
+                    const int64_t tap   = k_cur / icg;
+                    const int64_t c     = k_cur % icg;
+                    const int64_t run   = std::min<int64_t>(k_valid - kk_done, icg - c);
+                    const int64_t kdi   = tap / khw;
+                    const int64_t rem_k = tap % khw;
+                    const int64_t khi   = rem_k / kw;
+                    const int64_t kwi   = rem_k % kw;
+                    const int64_t dd_kd = kdi * dd - pad_f;
+                    const int64_t dh_kh = khi * dh - pad_t;
+                    const int64_t dw_kw = kwi * dw - pad_l;
+                    const int64_t c_off = c * static_cast<int64_t>(elem_bytes);
+
+                    int64_t od_r = od_start;
+                    int64_t oh_r = oh_start;
+                    int64_t ow_r = ow_start;
+                    for (int64_t r = 0; r < panel_rows; ++r) {
+                        const int64_t id_i = od_r * sd + dd_kd;
+                        const int64_t ih_i = oh_r * sh + dh_kh;
+                        const int64_t iw_i = ow_r * sw + dw_kw;
+                        RawElem *     out  = dst_blk + r * kb_i + kk_done;
+                        if (kdi < kd && id_i >= 0 && id_i < id && ih_i >= 0 && ih_i < ih && iw_i >= 0 && iw_i < iw) {
+                            CopyVec<RawElem>(
+                                reinterpret_cast<const RawElem *>(im_bytes + id_i * id_stride + ih_i * ih_stride +
+                                                                  iw_i * iw_stride + c_off),
+                                out, run);
+                        } else {
+                            FillVec<RawElem>(out, run, pad_val);
+                        }
+                        if (++ow_r == ow) {
+                            ow_r = 0;
+                            if (++oh_r == oh) {
+                                oh_r = 0;
+                                ++od_r;
+                            }
+                        }
+                    }
+                    kk_done += run;
+                }
+                if (k_valid < kb_i) {
+                    for (int64_t r = 0; r < panel_rows; ++r) {
+                        FillVec<RawElem>(dst_blk + r * kb_i + k_valid, kb_i - k_valid, pad_val);
+                    }
+                }
+                if (panel_rows < mb_i) {
+                    FillVec<RawElem>(dst_blk + panel_rows * kb_i, (mb_i - panel_rows) * kb_i, pad_val);
+                }
+                ++ki;
+            }
+        }
+    }
+}
+
 #define INSTANTIATE_RVV_MMT4D_KCHUNK(T, MB, NB, KB)                                                                  \
     template void spe_mmt4d_kchunk_acc<ConstPackedPtr<T, Tile2D<MB, KB>>, ConstPackedPtr<T, Tile2D_T<NB, KB>>,       \
                                        PackedPtr<float, Tile2D<MB, NB>>>(                                            \
@@ -1622,5 +1908,24 @@ INSTANTIATE_RVV_IM2COL_PACK_KSLICE(1, 8, 8)
 INSTANTIATE_RVV_IM2COL_PACK_KSLICE(1, 16, 8)
 INSTANTIATE_RVV_IM2COL_PACK_KSLICE(1, 16, 16)
 #undef INSTANTIATE_RVV_IM2COL_PACK_KSLICE
+
+#define INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(BYTES, MB, KB)                                                     \
+    template void spe_im2col_pack_kslice_3d<ConstPackedPtr<std::array<std::byte, BYTES>, Tile2D<1, 1>>,          \
+                                            PackedPtr<std::array<std::byte, BYTES>, Tile2D<MB, KB>>>(            \
+        ConstPackedPtr<std::array<std::byte, BYTES>, Tile2D<1, 1>>, std::array<int64_t, 3>,                      \
+        PackedPtr<std::array<std::byte, BYTES>, Tile2D<MB, KB>>, std::array<int64_t, 2>, std::array<int64_t, 3>, \
+        std::array<int64_t, 3>, int64_t, int64_t, std::array<int64_t, 3>, std::array<int64_t, 3>,                \
+        std::array<int64_t, 3>, std::array<int64_t, 3>, int64_t, int64_t, int64_t, const void *);
+
+INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(4, 4, 8)
+INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(4, 8, 8)
+INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(4, 16, 8)
+INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(2, 4, 8)
+INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(2, 8, 8)
+INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(2, 16, 8)
+INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(1, 8, 8)
+INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(1, 16, 8)
+INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D(1, 16, 16)
+#undef INSTANTIATE_RVV_IM2COL_PACK_KSLICE_3D
 
 }  // namespace mlir::speir::spekernel_ext::rvv

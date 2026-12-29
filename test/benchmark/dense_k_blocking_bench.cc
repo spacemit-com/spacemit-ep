@@ -120,8 +120,10 @@ PreparedCase PrepareExecutor(std::unique_ptr<framework::SpineGraph> graph,
                              const TensorMap &                      inputs,
                              const TensorMap &                      inits,
                              int64_t                                threads,
-                             bool                                   enable_k_blocking) {
+                             bool                                   enable_k_blocking,
+                             bool                                   enable_tiled_split_k = true) {
     operator_impl::detail::SetDenseKBlockingEnabledForTest(enable_k_blocking);
+    operator_impl::detail::SetTiledSplitKEnabledForTest(enable_tiled_split_k);
     AttachInitializers(*graph, inits);
 
     backend::SpineExecutorConfiguration cfg;
@@ -298,13 +300,87 @@ void RunPairedBench(const char * name,
 
     std::printf(
         "%-34s | %-22s | th=%ld | Base=%7.3fms(iqr=%5.3f,%5.1fG,ws=%6zuK) | Auto=%7.3fms(iqr=%5.3f,%5.1fG,ws=%6zuK) "
-        "| %5.2fx | %s(m%ld,n%ld,k%ld,%ldx%ldx%ld%s) | diff=%.4g\n",
+        "| %5.2fx | %s(m%ld,n%ld,k%ld,%ldx%ldx%ld,mac=%ldx%ld%s) | diff=%.4g\n",
         name, opt.dispatch_name.c_str(), static_cast<long>(threads), bs.median_ms, bs.iqr_ms, base_g,
         base.workspace_bytes / 1024, as.median_ms, as.iqr_ms, auto_g, opt.workspace_bytes / 1024, speedup,
         KModeStr(opt.sched.k_mode), static_cast<long>(opt.sched.m_tile), static_cast<long>(opt.sched.n_tile),
         static_cast<long>(opt.sched.k_tile), static_cast<long>(opt.sched.m_threads),
         static_cast<long>(opt.sched.n_threads), static_cast<long>(opt.sched.split_k),
-        opt.sched.fused_im2col_kslice ? ",F2D" : "", diff);
+        static_cast<long>(opt.sched.m_macro), static_cast<long>(opt.sched.n_macro),
+        opt.sched.fused_im2col_kslice ? ",FKS" : "", diff);
+    std::fflush(stdout);
+}
+
+template <typename BuilderFn>
+void RunTiledSplitKExperiment(const char * name,
+                              int64_t      threads,
+                              double       flops,
+                              DLDataType   out_dt,
+                              int          warmup,
+                              int          iters,
+                              BuilderFn && make_case) {
+    auto [g_base, in_base, init_base] = make_case();
+    auto [g_single, in_s, init_s]     = make_case();
+    auto [g_tiled, in_t, init_t]      = make_case();
+
+    auto base   = PrepareExecutor(std::move(g_base), in_base, init_base, threads, false, false);
+    auto single = PrepareExecutor(std::move(g_single), in_s, init_s, threads, true, false);
+    auto tiled  = PrepareExecutor(std::move(g_tiled), in_t, init_t, threads, true, true);
+
+    for (int i = 0; i < warmup; ++i) {
+        SPINE_EXPECT(base.executor->Predict().ok(), "base Predict failed");
+        SPINE_EXPECT(single.executor->Predict().ok(), "single Predict failed");
+        SPINE_EXPECT(tiled.executor->Predict().ok(), "tiled Predict failed");
+    }
+    const double diff_s = MaxAbsDiff(base.out_storage.front(), single.out_storage.front(), out_dt);
+    const double diff_t = MaxAbsDiff(base.out_storage.front(), tiled.out_storage.front(), out_dt);
+    const double thr    = AccuracyThreshold(out_dt);
+    if (!std::isfinite(diff_s) || diff_s > thr || !std::isfinite(diff_t) || diff_t > thr) {
+        ++g_accuracy_failures;
+        std::fprintf(stderr, "ACCURACY FAIL (TiledExp): %-30s | diff_s=%.6g diff_t=%.6g\n", name, diff_s, diff_t);
+        std::fflush(stderr);
+        return;
+    }
+
+    std::vector<double> base_ms, single_ms, tiled_ms;
+    base_ms.reserve(static_cast<size_t>(iters));
+    single_ms.reserve(static_cast<size_t>(iters));
+    tiled_ms.reserve(static_cast<size_t>(iters));
+    for (int i = 0; i < iters; ++i) {
+        const int order = i % 3;
+        auto      run   = [](PreparedCase & p) {
+            const auto t0 = std::chrono::steady_clock::now();
+            SPINE_EXPECT(p.executor->Predict().ok(), "Predict failed");
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+        if (order == 0) {
+            base_ms.push_back(run(base));
+            single_ms.push_back(run(single));
+            tiled_ms.push_back(run(tiled));
+        } else if (order == 1) {
+            single_ms.push_back(run(single));
+            tiled_ms.push_back(run(tiled));
+            base_ms.push_back(run(base));
+        } else {
+            tiled_ms.push_back(run(tiled));
+            base_ms.push_back(run(base));
+            single_ms.push_back(run(single));
+        }
+    }
+    const auto bs = Summarize(base_ms), ss = Summarize(single_ms), ts = Summarize(tiled_ms);
+    (void) flops;
+    std::printf(
+        "[TILED] %-28s | th=%ld | Base=%7.3fms(ws=%5zuK) | NoTile=%7.3fms[%s(%ldx%ldx%ld),ws=%5zuK] "
+        "| Tiled=%7.3fms[%s(%ldx%ldx%ld,mac=%ldx%ld),ws=%5zuK] | vsBase=%5.2fx vsNoTile=%5.2fx\n",
+        name, static_cast<long>(threads), bs.median_ms, base.workspace_bytes / 1024, ss.median_ms,
+        KModeStr(single.sched.k_mode), static_cast<long>(single.sched.m_threads),
+        static_cast<long>(single.sched.n_threads), static_cast<long>(single.sched.split_k),
+        single.workspace_bytes / 1024, ts.median_ms, KModeStr(tiled.sched.k_mode),
+        static_cast<long>(tiled.sched.m_threads), static_cast<long>(tiled.sched.n_threads),
+        static_cast<long>(tiled.sched.split_k), static_cast<long>(tiled.sched.m_macro),
+        static_cast<long>(tiled.sched.n_macro), tiled.workspace_bytes / 1024,
+        bs.median_ms / std::max(1e-9, ts.median_ms), ss.median_ms / std::max(1e-9, ts.median_ms));
     std::fflush(stdout);
 }
 
@@ -428,6 +504,122 @@ auto MakeConvI8(int64_t H, int64_t W, int64_t IC, int64_t OC, int64_t K, int64_t
     };
 }
 
+template <typename T> auto MakeConv1dFloat(DLDataType dt, int64_t W, int64_t IC, int64_t OC, int64_t KW, int64_t dil) {
+    return [=]() {
+        const int64_t pad = ((KW - 1) * dil) / 2;
+        GraphBuilder  b("conv1d_f");
+        TensorMap     inputs, inits;
+        b.AddInput("x", { 1, W, IC }, dt);
+        b.AddInitializer("w", { OC, IC, KW }, dt);
+        b.AddInitializer("bias", { OC }, dt);
+        b.AddOutput("y", { 1, W, OC }, dt);
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "bias" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", Dims{ KW });
+        conv.AddAttribute("dilations", Dims{ dil });
+        conv.AddAttribute("pads", Dims{ pad, pad });
+        inputs.emplace("x", FillPattern<T>(dt, { 1, W, IC }, 0.03125, 15, 7, 11));
+        inits.emplace("w", FillPattern<T>(dt, { OC, IC, KW }, 0.015625, 13, 6, 12));
+        inits.emplace("bias", FillPattern<T>(dt, { OC }, 0.125, 9, 4, 13));
+        return std::make_tuple(b.Build(), std::move(inputs), std::move(inits));
+    };
+}
+
+auto MakeConv1dI8(int64_t W, int64_t IC, int64_t OC, int64_t KW, int64_t stride, int64_t dil) {
+    return [=]() {
+        const int64_t pad = ((KW - 1) * dil) / 2;
+        const int64_t ow  = (W + 2 * pad - dil * (KW - 1) - 1) / stride + 1;
+        GraphBuilder  b("conv1d_i8");
+        TensorMap     inputs, inits;
+        b.AddInput("xq", { 1, W, IC }, core::dtype::kInt8);
+        b.AddInitializer("xs", {}, core::dtype::kFloat32);
+        b.AddInitializer("xz", {}, core::dtype::kInt8);
+        b.AddInitializer("wq", { OC, IC, KW }, core::dtype::kInt8);
+        b.AddInitializer("ws", {}, core::dtype::kFloat32);
+        b.AddInitializer("wz", {}, core::dtype::kInt8);
+        b.AddInitializer("ys", {}, core::dtype::kFloat32);
+        b.AddInitializer("yz", {}, core::dtype::kInt8);
+        b.AddTensor("x", { 1, W, IC }, core::dtype::kFloat32);
+        b.AddTensor("w", { OC, IC, KW }, core::dtype::kFloat32);
+        b.AddTensor("y", { 1, ow, OC }, core::dtype::kFloat32);
+        b.AddOutput("yq", { 1, ow, OC }, core::dtype::kInt8);
+        b.AddNode("dqx", "DequantizeLinear", { "xq", "xs", "xz" }, { "x" });
+        b.AddNode("dqw", "DequantizeLinear", { "wq", "ws", "wz" }, { "w" });
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", Dims{ KW });
+        conv.AddAttribute("strides", Dims{ stride });
+        conv.AddAttribute("dilations", Dims{ dil });
+        conv.AddAttribute("pads", Dims{ pad, pad });
+        b.AddNode("qy", "QuantizeLinear", { "y", "ys", "yz" }, { "yq" });
+        inputs.emplace("xq", FillPattern<int8_t>(core::dtype::kInt8, { 1, W, IC }, 1.0, 15, 7, 14));
+        inits.emplace("xs", MakeScalarF32(0.05f));
+        inits.emplace("xz", MakeScalarI8(2));
+        inits.emplace("wq", FillPattern<int8_t>(core::dtype::kInt8, { OC, IC, KW }, 1.0, 13, 6, 15));
+        inits.emplace("ws", MakeScalarF32(0.04f));
+        inits.emplace("wz", MakeScalarI8(0));
+        inits.emplace("ys", MakeScalarF32(0.5f));
+        inits.emplace("yz", MakeScalarI8(-4));
+        return std::make_tuple(b.Build(), std::move(inputs), std::move(inits));
+    };
+}
+
+auto MakeConv3dF16(int64_t D, int64_t H, int64_t W, int64_t IC, int64_t OC, int64_t K) {
+    return [=]() {
+        const int64_t pad = K / 2;
+        GraphBuilder  b("conv3d_f16");
+        TensorMap     inputs, inits;
+        b.AddInput("x", { 1, D, H, W, IC }, core::dtype::kFloat16);
+        b.AddInitializer("w", { OC, IC, K, K, K }, core::dtype::kFloat16);
+        b.AddInitializer("bias", { OC }, core::dtype::kFloat16);
+        b.AddOutput("y", { 1, D, H, W, OC }, core::dtype::kFloat16);
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "bias" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", Dims{ K, K, K });
+        conv.AddAttribute("pads", Dims{ pad, pad, pad, pad, pad, pad });
+        inputs.emplace("x", FillPattern<_spe_fp16_>(core::dtype::kFloat16, { 1, D, H, W, IC }, 0.03125, 15, 7, 16));
+        inits.emplace("w", FillPattern<_spe_fp16_>(core::dtype::kFloat16, { OC, IC, K, K, K }, 0.015625, 13, 6, 17));
+        inits.emplace("bias", FillPattern<_spe_fp16_>(core::dtype::kFloat16, { OC }, 0.125, 9, 4, 18));
+        return std::make_tuple(b.Build(), std::move(inputs), std::move(inits));
+    };
+}
+
+auto MakeConv3dI8(int64_t D, int64_t H, int64_t W, int64_t IC, int64_t OC, int64_t K) {
+    return [=]() {
+        const int64_t pad = K / 2;
+        GraphBuilder  b("conv3d_i8");
+        TensorMap     inputs, inits;
+        b.AddInput("xq", { 1, D, H, W, IC }, core::dtype::kInt8);
+        b.AddInitializer("xs", {}, core::dtype::kFloat32);
+        b.AddInitializer("xz", {}, core::dtype::kInt8);
+        b.AddInitializer("wq", { OC, IC, K, K, K }, core::dtype::kInt8);
+        b.AddInitializer("ws", {}, core::dtype::kFloat32);
+        b.AddInitializer("wz", {}, core::dtype::kInt8);
+        b.AddInitializer("ys", {}, core::dtype::kFloat32);
+        b.AddInitializer("yz", {}, core::dtype::kInt8);
+        b.AddTensor("x", { 1, D, H, W, IC }, core::dtype::kFloat32);
+        b.AddTensor("w", { OC, IC, K, K, K }, core::dtype::kFloat32);
+        b.AddTensor("y", { 1, D, H, W, OC }, core::dtype::kFloat32);
+        b.AddOutput("yq", { 1, D, H, W, OC }, core::dtype::kInt8);
+        b.AddNode("dqx", "DequantizeLinear", { "xq", "xs", "xz" }, { "x" });
+        b.AddNode("dqw", "DequantizeLinear", { "wq", "ws", "wz" }, { "w" });
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", Dims{ K, K, K });
+        conv.AddAttribute("pads", Dims{ pad, pad, pad, pad, pad, pad });
+        b.AddNode("qy", "QuantizeLinear", { "y", "ys", "yz" }, { "yq" });
+        inputs.emplace("xq", FillPattern<int8_t>(core::dtype::kInt8, { 1, D, H, W, IC }, 1.0, 15, 7, 19));
+        inits.emplace("xs", MakeScalarF32(0.05f));
+        inits.emplace("xz", MakeScalarI8(2));
+        inits.emplace("wq", FillPattern<int8_t>(core::dtype::kInt8, { OC, IC, K, K, K }, 1.0, 13, 6, 20));
+        inits.emplace("ws", MakeScalarF32(0.04f));
+        inits.emplace("wz", MakeScalarI8(0));
+        inits.emplace("ys", MakeScalarF32(0.5f));
+        inits.emplace("yz", MakeScalarI8(-4));
+        return std::make_tuple(b.Build(), std::move(inputs), std::move(inits));
+    };
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -503,5 +695,67 @@ int main(int argc, char ** argv) {
                    warmup, iters, MakeConvF16(14, 14, 256, 256, 5, 1));
     RunPairedBench("Conv3x3d2 I8 14x14 IC512 OC256", threads, 2.0 * 14 * 14 * 512 * 256 * 9, core::dtype::kInt8, warmup,
                    iters, MakeConvI8(14, 14, 512, 256, 3, 2));
+
+    // 6. Tiled Double-Buffered Split-K A/B Experiment (Base vs Single-Shot/SeqK vs Tiled Double-Buffered Split-K)
+    std::printf("\n--- Tiled Double-Buffered Split-K Experiment ---\n");
+    RunTiledSplitKExperiment("ConstMM F16 M48 N992 K8192", threads, 2.0 * 48 * 992 * 8192, core::dtype::kFloat16,
+                             warmup, iters, MakeConstGemmF16(48, 992, 8192));
+    RunTiledSplitKExperiment("ConstMM F16 M48 N1504 K8192", threads, 2.0 * 48 * 1504 * 8192, core::dtype::kFloat16,
+                             warmup, iters, MakeConstGemmF16(48, 1504, 8192));
+    RunTiledSplitKExperiment("ConstMM F16 M48 N2976 K16384", threads, 2.0 * 48 * 2976 * 16384, core::dtype::kFloat16,
+                             warmup, iters, MakeConstGemmF16(48, 2976, 16384));
+    RunTiledSplitKExperiment("ConstMM F16 M32 N1504 K8192", threads, 2.0 * 32 * 1504 * 8192, core::dtype::kFloat16,
+                             warmup, iters, MakeConstGemmF16(32, 1504, 8192));
+    RunTiledSplitKExperiment("ConstMM F16 M16 N2048 K16384", threads, 2.0 * 16 * 2048 * 16384, core::dtype::kFloat16,
+                             warmup, iters, MakeConstGemmF16(16, 2048, 16384));
+    RunTiledSplitKExperiment("ConstMM F16 M112 N480 K8192", threads, 2.0 * 112 * 480 * 8192, core::dtype::kFloat16,
+                             warmup, iters, MakeConstGemmF16(112, 480, 8192));
+    RunTiledSplitKExperiment("ConstMM F16 M112 N992 K8192", threads, 2.0 * 112 * 992 * 8192, core::dtype::kFloat16,
+                             warmup, iters, MakeConstGemmF16(112, 992, 8192));
+    RunTiledSplitKExperiment("ConstMM F16 M112 N1248 K16384", threads, 2.0 * 112 * 1248 * 16384, core::dtype::kFloat16,
+                             warmup, iters, MakeConstGemmF16(112, 1248, 16384));
+    RunTiledSplitKExperiment("ConstMM F16 M16 N1024 K8192", threads, 2.0 * 16 * 1024 * 8192, core::dtype::kFloat16,
+                             warmup, iters, MakeConstGemmF16(16, 1024, 8192));
+    RunTiledSplitKExperiment("ConstMM I8 M48 N992 K16384", threads, 2.0 * 48 * 992 * 16384, core::dtype::kInt8, warmup,
+                             iters, MakeConstGemmI8(48, 992, 16384));
+    RunTiledSplitKExperiment("ConstMM I8 M24 N992 K8192", threads, 2.0 * 24 * 992 * 8192, core::dtype::kInt8, warmup,
+                             iters, MakeConstGemmI8(24, 992, 8192));
+    RunTiledSplitKExperiment("ConstMM I8 M24 N1504 K8192", threads, 2.0 * 24 * 1504 * 8192, core::dtype::kInt8, warmup,
+                             iters, MakeConstGemmI8(24, 1504, 8192));
+    RunTiledSplitKExperiment("RuntimeMM F16 M48 N992 K8192", threads, 2.0 * 48 * 992 * 8192, core::dtype::kFloat16,
+                             warmup, iters, MakeRuntimeMatMulF16(48, 992, 8192));
+
+    // 7. 1D Conv (MMT4D FP32/FP16/INT8 + DirectConv1D 1x{3,5,7,11} INT8) & 3D Conv (MMT4D FP16/INT8)
+    std::printf("\n--- 1D Conv (MMT4D & Direct) & 3D Conv (MMT4D) ---\n");
+    RunPairedBench("Conv1D F32 W256 IC512 OC256 k3", threads, 2.0 * 256 * 512 * 256 * 3, core::dtype::kFloat32, warmup,
+                   iters, MakeConv1dFloat<float>(core::dtype::kFloat32, 256, 512, 256, 3, 1));
+    RunPairedBench("Conv1D F16 W256 IC1024 OC512 k5", threads, 2.0 * 256 * 1024 * 512 * 5, core::dtype::kFloat16,
+                   warmup, iters, MakeConv1dFloat<_spe_fp16_>(core::dtype::kFloat16, 256, 1024, 512, 5, 1));
+    RunPairedBench("Conv1D F16 W128 IC512 OC256 k7", threads, 2.0 * 128 * 512 * 256 * 7, core::dtype::kFloat16, warmup,
+                   iters, MakeConv1dFloat<_spe_fp16_>(core::dtype::kFloat16, 128, 512, 256, 7, 1));
+    RunPairedBench("Conv1D I8 W256 IC1024 OC512 k3s1", threads, 2.0 * 256 * 1024 * 512 * 3, core::dtype::kInt8, warmup,
+                   iters, MakeConv1dI8(256, 1024, 512, 3, 1, 1));
+    RunPairedBench("Conv1D I8 W256 IC1024 OC512 k5s1", threads, 2.0 * 256 * 1024 * 512 * 5, core::dtype::kInt8, warmup,
+                   iters, MakeConv1dI8(256, 1024, 512, 5, 1, 1));
+    RunPairedBench("Conv1D I8 W128 IC1024 OC256 k7s1", threads, 2.0 * 128 * 1024 * 256 * 7, core::dtype::kInt8, warmup,
+                   iters, MakeConv1dI8(128, 1024, 256, 7, 1, 1));
+    RunPairedBench("Conv1D I8 W128 IC1024 OC256 k11s1", threads, 2.0 * 128 * 1024 * 256 * 11, core::dtype::kInt8,
+                   warmup, iters, MakeConv1dI8(128, 1024, 256, 11, 1, 1));
+    RunPairedBench("Conv1D I8 W128 IC2048 OC256 k7s1", threads, 2.0 * 128 * 2048 * 256 * 7, core::dtype::kInt8, warmup,
+                   iters, MakeConv1dI8(128, 2048, 256, 7, 1, 1));
+    RunPairedBench("Conv1D I8 W128 IC2048 OC256 k11s1", threads, 2.0 * 128 * 2048 * 256 * 11, core::dtype::kInt8,
+                   warmup, iters, MakeConv1dI8(128, 2048, 256, 11, 1, 1));
+    RunPairedBench("Conv1D I8 W64 IC2048 OC64 k5s1", threads, 2.0 * 64 * 2048 * 64 * 5, core::dtype::kInt8, warmup,
+                   iters, MakeConv1dI8(64, 2048, 64, 5, 1, 1));
+    RunPairedBench("Conv1D I8 W256 IC1024 OC256 k3s2", threads, 2.0 * 128 * 1024 * 256 * 3, core::dtype::kInt8, warmup,
+                   iters, MakeConv1dI8(256, 1024, 256, 3, 2, 1));
+    RunPairedBench("Conv3D F16 4x8x8 IC192 OC128 k3", threads, 2.0 * 256 * 192 * 128 * 27, core::dtype::kFloat16,
+                   warmup, iters, MakeConv3dF16(4, 8, 8, 192, 128, 3));
+    RunPairedBench("Conv3D F16 8x8x8 IC128 OC128 k3", threads, 2.0 * 512 * 128 * 128 * 27, core::dtype::kFloat16,
+                   warmup, iters, MakeConv3dF16(8, 8, 8, 128, 128, 3));
+    RunPairedBench("Conv3D I8 4x8x8 IC256 OC128 k3", threads, 2.0 * 256 * 256 * 128 * 27, core::dtype::kInt8, warmup,
+                   iters, MakeConv3dI8(4, 8, 8, 256, 128, 3));
+    RunPairedBench("Conv3D I8 8x8x8 IC128 OC128 k3", threads, 2.0 * 512 * 128 * 128 * 27, core::dtype::kInt8, warmup,
+                   iters, MakeConv3dI8(8, 8, 8, 128, 128, 3));
     return g_accuracy_failures == 0 ? 0 : 1;
 }

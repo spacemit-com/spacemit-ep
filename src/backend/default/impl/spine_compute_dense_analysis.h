@@ -19,6 +19,9 @@ struct MatMulTileConfig {
     int64_t    split_k{ 1 };
     DenseKMode k_mode{ DenseKMode::None };
     bool       prefer_nm{ false };
+    // Optional macro-block bounds for double-buffered tiled Split-K (0 = full M/N).
+    int64_t    m_macro{ 0 };
+    int64_t    n_macro{ 0 };
 };
 
 struct DenseAnalysisOptions {
@@ -35,6 +38,9 @@ struct DenseAnalysisOptions {
     // Unified K-blocking (SeqK) and Split-K competition knobs.
     bool                                            allow_seq_k{ false };
     bool                                            allow_split_k{ false };
+    // Enable outer (M_macro, N_macro) double-buffered tiled Split-K so reduction
+    // partials stay L2-resident and bounded in workspace memory.
+    bool                                            allow_tiled_split_k{ false };
     // True when Conv-MMT4D fuses 2D im2col + K-slice packing under SeqK/SplitK,
     // eliminating the full-matrix OutLoop im2col DDR workspace and traffic.
     bool                                            fused_im2col_kslice{ false };

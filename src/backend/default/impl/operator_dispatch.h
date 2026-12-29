@@ -32,6 +32,8 @@ struct DenseScheduleDebugInfo {
     int64_t n_threads{ 1 };
     int64_t split_k{ 1 };
     bool    fused_im2col_kslice{ false };
+    int64_t m_macro{ 0 };
+    int64_t n_macro{ 0 };
 };
 
 class ComputeDispatch {

@@ -197,6 +197,27 @@ using spe_im2col_pack_kslice_2d_fn = void (*)(const void *           data_im,
                                               int64_t                k_count,
                                               const void *           pad);
 
+// Fused 3D NDHWC im2col + K-slice LHS pack directly into [mc, kc_chunk, mb, kb].
+// `data_im` points to the current (volume, group) origin (may be null when any
+// input spatial extent is 0). `i_stride_bytes` ({d, h, w}) and `packed_a_stride`
+// ({row_stride, block_stride}) are in bytes. `k_begin` must be a multiple of kb.
+using spe_im2col_pack_kslice_3d_fn = void (*)(const void *           data_im,
+                                              std::array<int64_t, 3> i_stride_bytes,
+                                              void *                 packed_a,
+                                              std::array<int64_t, 2> packed_a_stride,
+                                              std::array<int64_t, 3> i_size,
+                                              std::array<int64_t, 3> o_size,
+                                              int64_t                m_start,
+                                              int64_t                m_count,
+                                              std::array<int64_t, 3> kernel,
+                                              std::array<int64_t, 3> strides,
+                                              std::array<int64_t, 3> dilations,
+                                              std::array<int64_t, 3> pads,
+                                              int64_t                icg,
+                                              int64_t                k_begin,
+                                              int64_t                k_count,
+                                              const void *           pad);
+
 struct spe_mmt4d_kchunk_acc_artifact {
     spe_mmt4d_kchunk_acc_fn fn{ nullptr };
     int64_t                 acc_tile_bytes{ 0 };
@@ -218,6 +239,11 @@ struct spe_dense_epilogue_finalize_artifact {
 
 struct spe_im2col_pack_kslice_2d_artifact {
     spe_im2col_pack_kslice_2d_fn fn{ nullptr };
+    uint8_t                      arch{ 0 };
+};
+
+struct spe_im2col_pack_kslice_3d_artifact {
+    spe_im2col_pack_kslice_3d_fn fn{ nullptr };
     uint8_t                      arch{ 0 };
 };
 
@@ -296,6 +322,27 @@ inline void spe_im2col_pack_kslice_2d_entry(const void *           data_im,
            m_start, m_count, kh, kw, sh, sw, dh, dw, pad_t, pad_l, icg, k_begin, k_count, pad);
 }
 
+template <typename in_type, typename out_type, auto kernel>
+inline void spe_im2col_pack_kslice_3d_entry(const void *           data_im,
+                                            std::array<int64_t, 3> i_stride_bytes,
+                                            void *                 packed_a,
+                                            std::array<int64_t, 2> packed_a_stride,
+                                            std::array<int64_t, 3> i_size,
+                                            std::array<int64_t, 3> o_size,
+                                            int64_t                m_start,
+                                            int64_t                m_count,
+                                            std::array<int64_t, 3> kshape,
+                                            std::array<int64_t, 3> strides,
+                                            std::array<int64_t, 3> dilations,
+                                            std::array<int64_t, 3> pads,
+                                            int64_t                icg,
+                                            int64_t                k_begin,
+                                            int64_t                k_count,
+                                            const void *           pad) {
+    kernel(in_type::from_raw(data_im), i_stride_bytes, out_type::from_raw(packed_a), packed_a_stride, i_size, o_size,
+           m_start, m_count, kshape, strides, dilations, pads, icg, k_begin, k_count, pad);
+}
+
 // Runtime artifact getters keyed by canonical PackedPtr view types.
 spe_mmt4d_kchunk_acc_artifact get_spe_mmt4d_kchunk_acc_function(uint64_t arch, std::type_index operands);
 
@@ -334,6 +381,16 @@ template <typename in_type, typename out_type>
 inline spe_im2col_pack_kslice_2d_artifact get_spe_im2col_pack_kslice_2d_function(uint64_t arch) {
     if constexpr (spekernel::is_dense_pack_input<in_type, out_type>) {
         return get_spe_im2col_pack_kslice_2d_function(arch, typeid(spekernel::spe_pack_storage_t<out_type>));
+    }
+    return {};
+}
+
+spe_im2col_pack_kslice_3d_artifact get_spe_im2col_pack_kslice_3d_function(uint64_t arch, std::type_index layout);
+
+template <typename in_type, typename out_type>
+inline spe_im2col_pack_kslice_3d_artifact get_spe_im2col_pack_kslice_3d_function(uint64_t arch) {
+    if constexpr (spekernel::is_dense_pack_input<in_type, out_type>) {
+        return get_spe_im2col_pack_kslice_3d_function(arch, typeid(spekernel::spe_pack_storage_t<out_type>));
     }
     return {};
 }
@@ -2365,6 +2422,49 @@ inline std::enable_if_t<!spekernel::is_pack_storage<in_type, out_type>> spe_im2c
                               sw, dh, dw, pad_t, pad_l, icg, k_begin, k_count, pad);
 }
 
+template <typename in_type, typename out_type>
+std::enable_if_t<spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_3d(
+    in_type                data_im,
+    std::array<int64_t, 3> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 3> i_size,
+    std::array<int64_t, 3> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    std::array<int64_t, 3> kernel,
+    std::array<int64_t, 3> strides,
+    std::array<int64_t, 3> dilations,
+    std::array<int64_t, 3> pads,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad);
+
+template <typename in_type, typename out_type>
+inline std::enable_if_t<!spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_3d(
+    in_type                data_im,
+    std::array<int64_t, 3> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 3> i_size,
+    std::array<int64_t, 3> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    std::array<int64_t, 3> kernel,
+    std::array<int64_t, 3> strides,
+    std::array<int64_t, 3> dilations,
+    std::array<int64_t, 3> pads,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad) {
+    static_assert(spekernel::is_row_major_tile<out_type> && !spekernel::has_col_major_outer<out_type>);
+    auto [src, dst] = spekernel::pack_storage_views(data_im, packed_a);
+    spe_im2col_pack_kslice_3d(src, i_stride_bytes, dst, packed_a_stride, i_size, o_size, m_start, m_count, kernel,
+                              strides, dilations, pads, icg, k_begin, k_count, pad);
+}
+
 // Contiguous f32 scale preparation. Input/output encoding scales are scalars;
 // weight_scale_count is 1 (broadcast) or channels. All pointers are positioned
 // bases. The output has channels elements and must not overlap the inputs.
@@ -2565,6 +2665,49 @@ inline std::enable_if_t<!spekernel::is_pack_storage<in_type, out_type>> spe_im2c
     auto [src, dst] = spekernel::pack_storage_views(data_im, packed_a);
     spe_im2col_pack_kslice_2d(src, i_stride_bytes, dst, packed_a_stride, i_size, o_size, m_start, m_count, kh, kw, sh,
                               sw, dh, dw, pad_t, pad_l, icg, k_begin, k_count, pad);
+}
+
+template <typename in_type, typename out_type>
+std::enable_if_t<spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_3d(
+    in_type                data_im,
+    std::array<int64_t, 3> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 3> i_size,
+    std::array<int64_t, 3> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    std::array<int64_t, 3> kernel,
+    std::array<int64_t, 3> strides,
+    std::array<int64_t, 3> dilations,
+    std::array<int64_t, 3> pads,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad);
+
+template <typename in_type, typename out_type>
+inline std::enable_if_t<!spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_3d(
+    in_type                data_im,
+    std::array<int64_t, 3> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 3> i_size,
+    std::array<int64_t, 3> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    std::array<int64_t, 3> kernel,
+    std::array<int64_t, 3> strides,
+    std::array<int64_t, 3> dilations,
+    std::array<int64_t, 3> pads,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad) {
+    static_assert(spekernel::is_row_major_tile<out_type> && !spekernel::has_col_major_outer<out_type>);
+    auto [src, dst] = spekernel::pack_storage_views(data_im, packed_a);
+    spe_im2col_pack_kslice_3d(src, i_stride_bytes, dst, packed_a_stride, i_size, o_size, m_start, m_count, kernel,
+                              strides, dilations, pads, icg, k_begin, k_count, pad);
 }
 
 }  // namespace mlir::speir::spekernel_ext::rvv

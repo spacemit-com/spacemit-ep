@@ -27,6 +27,12 @@ std::atomic<int> & DenseKBlockingOverride() {
     return state;
 }
 
+std::atomic<int> & TiledSplitKOverride() {
+    // -1 = unset (read SPINE_DISABLE_TILED_SPLITK once), 0 = disabled, 1 = enabled.
+    static std::atomic<int> state{ -1 };
+    return state;
+}
+
 struct DenseScheduleCacheKey {
     int64_t  m, n, k, groups, element_bytes, const_meta_bytes;
     int64_t  mb, nb, kb;
@@ -98,6 +104,20 @@ void SetDenseKBlockingEnabledForTest(bool enabled) {
     DenseKBlockingOverride().store(enabled ? 1 : 0, std::memory_order_relaxed);
 }
 
+bool IsTiledSplitKEnabled() {
+    int v = TiledSplitKOverride().load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * env = std::getenv("SPINE_DISABLE_TILED_SPLITK");
+        v                = (env && env[0] != '\0' && env[0] != '0') ? 0 : 1;
+        TiledSplitKOverride().store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+void SetTiledSplitKEnabledForTest(bool enabled) {
+    TiledSplitKOverride().store(enabled ? 1 : 0, std::memory_order_relaxed);
+}
+
 // Migrated from SetMMT4DTile and CopyEpilogueToTCM. On dedicated hardware TCM
 // targets (A100/A60), B has priority over A and A100's epilogue reservation is
 // honored by placement as well as scoring; on cacheable scratch targets (X100),
@@ -165,11 +185,16 @@ int64_t DensePackedACacheBytes(int64_t a_tile_bytes, int64_t m_loops, int64_t n_
     return a_tile_bytes * m_loops;
 }
 
-DenseWorkerRange GetDenseWorkerRange(const DenseSchedule & p, int64_t worker) {
+DenseWorkerRange GetDenseMacroWorkerRange(const DenseSchedule & p,
+                                          int64_t               worker,
+                                          int64_t               m0,
+                                          int64_t               m1,
+                                          int64_t               n0,
+                                          int64_t               n1) {
     ValidateWorker(worker, p.workers, p.workers);
     DenseWorkerRange r;
     r.group_step = p.group_teams;
-    if (worker >= p.group_teams * p.team_workers || p.m == 0) {
+    if (worker >= p.group_teams * p.team_workers || m0 >= m1 || n0 >= n1) {
         r.group_begin = p.groups;
         return r;
     }
@@ -181,17 +206,18 @@ DenseWorkerRange GetDenseWorkerRange(const DenseSchedule & p, int64_t worker) {
         r.group_begin = p.groups;
         return r;
     }
-    // Map m_threads tightly so neighboring workers in the same CPU cluster share B slices in L2.
     const int64_t mn_id = local_worker % mn_threads;
     const int64_t k_tid = local_worker / mn_threads;
     const int64_t m_tid = mn_id % p.m_threads;
     const int64_t n_tid = mn_id / p.m_threads;
-    const int64_t per_m = Multiply(CeilDivide(CeilDivide(p.m, p.mb), p.m_threads), p.mb);
-    const int64_t per_n = Multiply(CeilDivide(CeilDivide(p.n, p.nb), p.n_threads), p.nb);
-    r.m_begin           = std::min(Multiply(m_tid, per_m), p.m);
-    r.m_end             = std::min(Add(r.m_begin, per_m), p.m);
-    r.n_begin           = std::min(Multiply(n_tid, per_n), p.n);
-    r.n_end             = std::min(Add(r.n_begin, per_n), p.n);
+    const int64_t m_len = m1 - m0;
+    const int64_t n_len = n1 - n0;
+    const int64_t per_m = Multiply(CeilDivide(CeilDivide(m_len, p.mb), p.m_threads), p.mb);
+    const int64_t per_n = Multiply(CeilDivide(CeilDivide(n_len, p.nb), p.n_threads), p.nb);
+    r.m_begin           = std::min(Add(m0, Multiply(m_tid, per_m)), m1);
+    r.m_end             = std::min(Add(r.m_begin, per_m), m1);
+    r.n_begin           = std::min(Add(n0, Multiply(n_tid, per_n)), n1);
+    r.n_end             = std::min(Add(r.n_begin, per_n), n1);
     r.k_tid             = k_tid;
     if (split_k > 1 && p.kb > 0) {
         const int64_t k_blocks  = CeilDivide(p.k, p.kb);
@@ -204,6 +230,10 @@ DenseWorkerRange GetDenseWorkerRange(const DenseSchedule & p, int64_t worker) {
         r.k_end   = p.k;
     }
     return r;
+}
+
+DenseWorkerRange GetDenseWorkerRange(const DenseSchedule & p, int64_t worker) {
+    return GetDenseMacroWorkerRange(p, worker, 0, p.m, 0, p.n);
 }
 
 DenseSchedule MakeDenseSchedule(int64_t                     m,
@@ -260,10 +290,11 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
         return p;
     }
 
-    const bool    k_enabled = IsDenseKBlockingEnabled() && k_chunk.acc_tile_bytes > 0;
+    const bool    k_enabled     = IsDenseKBlockingEnabled() && k_chunk.acc_tile_bytes > 0;
+    const bool    tiled_split_k = k_enabled && k_chunk.allow_tiled_split_k && IsTiledSplitKEnabled();
     // Cache schedules for repeated identical dense geometries (e.g. Transformer
     // blocks) when metadata_size is provably tile-independent.
-    const int64_t m0        = p.bias_bytes;
+    const int64_t m0            = p.bias_bytes;
     const bool    const_meta =
         (m0 == metadata_bytes(m, n) && m0 == metadata_bytes(config.mb, n) && m0 == metadata_bytes(m, config.nb));
     DenseScheduleCacheKey cache_key{};
@@ -272,7 +303,7 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
             (with_im2col ? 1u : 0u) | (config.perm_inner ? 2u : 0u) | (allow_shared_packed_a ? 4u : 0u) |
             (allow_a_cache ? 8u : 0u) | (k_enabled ? 16u : 0u) | (k_chunk.allow_seq_k ? 32u : 0u) |
             (k_chunk.allow_split_k ? 64u : 0u) | (k_chunk.fused_im2col_kslice ? 128u : 0u) |
-            (k_chunk.need_b_scratch ? 256u : 0u));
+            (k_chunk.need_b_scratch ? 256u : 0u) | (tiled_split_k ? 512u : 0u));
         cache_key = { m,
                       n,
                       k,
@@ -303,6 +334,7 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
     analysis_options.with_im2col             = with_im2col;
     analysis_options.allow_seq_k             = k_enabled && k_chunk.allow_seq_k;
     analysis_options.allow_split_k           = k_enabled && k_chunk.allow_split_k && groups == 1 && p.team_workers > 1;
+    analysis_options.allow_tiled_split_k     = analysis_options.allow_split_k && tiled_split_k;
     analysis_options.fused_im2col_kslice     = k_enabled && k_chunk.fused_im2col_kslice;
     analysis_options.acc_tile_bytes          = k_chunk.acc_tile_bytes;
     analysis_options.acc_tiles_per_m_block   = 1;
@@ -364,10 +396,19 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
     if (p.k_mode == DenseKMode::SplitK) {
         const int64_t total_mc  = CeilDivide(m, config.mb);
         const int64_t total_nc  = CeilDivide(n, config.nb);
-        p.partials_split_stride = Align(Multiply(Multiply(total_mc, total_nc), p.acc_tile_bytes));
-        p.partials_bytes        = Multiply(p.split_k, p.partials_split_stride);
+        p.m_macro               = tile.m_macro > 0 && tile.m_macro < m ? tile.m_macro : m;
+        p.n_macro               = tile.n_macro > 0 && tile.n_macro < n ? tile.n_macro : n;
+        const int64_t macro_mc  = std::min(total_mc, CeilDivide(p.m_macro, config.mb));
+        const int64_t macro_nc  = std::min(total_nc, CeilDivide(p.n_macro, config.nb));
+        const int64_t n_macros  = Multiply(CeilDivide(total_mc, macro_mc), CeilDivide(total_nc, macro_nc));
+        p.partials_split_stride = Align(Multiply(Multiply(macro_mc, macro_nc), p.acc_tile_bytes));
+        p.partials_buf_stride   = Multiply(p.split_k, p.partials_split_stride);
+        p.partials_bytes        = Multiply(n_macros > 1 ? int64_t{ 2 } : int64_t{ 1 }, p.partials_buf_stride);
     } else {
+        p.m_macro               = 0;
+        p.n_macro               = 0;
         p.partials_split_stride = 0;
+        p.partials_buf_stride   = 0;
         p.partials_bytes        = 0;
     }
 

@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 //
-// IME1 INT8 K-chunked accumulation (MMT4D m8n16k8 and DirectConv2D 3x3 s1
-// m8n16k8) and zero-stack in-register INT32 epilogue finalization (PackedPtr
-// ABI, VLEN256). Both MMT4D and DirectConv2D use the standard folded
-// TileLayout<R<2>, C<4>, R<4>, C<4>> accumulator view (512 B per 8x16
-// micro-tile matching v16..v31) and reuse the upstream IME1 macros directly.
+// IME1 INT8 K-chunked accumulation (MMT4D m8n16k8, DirectConv2D 3x3 s1
+// m8n16k8, and DirectConv1D 1x{3,5,7,11} s1 m8n16k8) and zero-stack
+// in-register INT32 epilogue finalization (PackedPtr ABI, VLEN256). All paths
+// share the standard folded TileLayout<R<2>, C<4>, R<4>, C<4>> accumulator
+// view (512 B per 8x16 micro-tile matching v16..v31) and reuse upstream macros.
 
 #include "spe_kernel_ext.h"
 
@@ -512,6 +512,102 @@ inline void FinalizeI8ToI32(const void * acc,
           IME1_CLOBBER_VREGS);
 }
 
+#define IME1_DIRECT1XN_ACC_BODY(FEAT_SETUP, PRELOAD, M1, M2, E2, T1)        \
+    "vsetvli              t0, zero, e8, m1, tu, mu         \n\t"            \
+    "addi                 s1, %[W], 0                      \n\t"            \
+    "addi                 s2, %[W], 4*8                    \n\t"            \
+    "addi                 s3, %[W], 4*8*2                  \n\t"            \
+    "addi                 s4, %[W], 4*8*3                  \n\t" FEAT_SETUP \
+    "srli                 t2, %[KC], 1                     \n\t"            \
+    "blez                 t2, .Lkc1_tail%=                 \n\t" PRELOAD    \
+    "addi                 t2, t2, -1                       \n\t"            \
+    "blez                 t2, .Lkc2_tail%=                 \n\t"            \
+    ".Lkc2_main%=:                                         \n\t" M1 M2      \
+    "addi                 t2, t2, -1                       \n\t"            \
+    "bgtz                 t2, .Lkc2_main%=                 \n\t"            \
+    ".Lkc2_tail%=:                                         \n\t" M1 E2      \
+    ".Lkc1_tail%=:                                         \n\t"            \
+    "andi                 t2, %[KC], 1                     \n\t"            \
+    "blez                 t2, .Lstore%=                    \n\t" PRELOAD T1 \
+    ".Lstore%=:                                            \n\t"            \
+    "vsetvli              t0, zero, e32, m8, tu, mu        \n\t"            \
+    "vse32.v              v16, (%[ACC])                    \n\t"            \
+    "addi                 t1, %[ACC], 256                  \n\t"            \
+    "vse32.v              v24, (t1)                        \n\t"
+
+#define IME1_DIRECT1XN_FEAT_3_5                              \
+    "addi                 a1, %[A], 0                  \n\t" \
+    "addi                 a2, %[A], 4*8                \n\t" \
+    "add                  a3, %[A], %[ATS]             \n\t"
+
+#define IME1_DIRECT1XN_FEAT_7                                \
+    "addi                 a1, %[A], 0                  \n\t" \
+    "add                  a2, %[A], %[ATS]             \n\t"
+
+#define IME1_DIRECT1XN_FEAT_11                               \
+    "addi                 a1, %[A], 0                  \n\t" \
+    "add                  a2, %[A], %[ATS]             \n\t" \
+    "add                  a3, a2, %[ATS]               \n\t"
+
+#define DEFINE_IME1_DIRECT1XN_MICRO(KW, FEAT_SETUP, PRELOAD, M1, M2, E2, T1)                                        \
+    inline void DirectConv1x##KW##I8KChunkAccMicro(size_t kc, const void * a, const void * w, size_t a_tile_stride, \
+                                                   void * acc, bool init_zero) {                                    \
+        if (init_zero) {                                                                                            \
+            __asm__ volatile(                                                                                       \
+                "vsetvli              t0, zero, e32, m8, tu, mu        \n\t"                                        \
+                "vxor.vv              v16, v16, v16                    \n\t"                                        \
+                "vxor.vv              v24, v24, v24                    \n\t" IME1_DIRECT1XN_ACC_BODY(               \
+                    FEAT_SETUP, PRELOAD, M1, M2, E2, T1)                                                            \
+                :                                                                                                   \
+                : [A] "r"(a), [W] "r"(w), [KC] "r"(kc), [ATS] "r"(a_tile_stride), [ACC] "r"(acc)                    \
+                : "memory", "cc", "t0", "t1", "t2", "a1", "a2", "a3", "s1", "s2", "s3", "s4", IME1_CLOBBER_VREGS);  \
+        } else {                                                                                                    \
+            __asm__ volatile(                                                                                       \
+                "vsetvli              t0, zero, e32, m8, tu, mu        \n\t"                                        \
+                "vle32.v              v16, (%[ACC])                    \n\t"                                        \
+                "addi                 t1, %[ACC], 256                  \n\t"                                        \
+                "vle32.v              v24, (t1)                        \n\t" IME1_DIRECT1XN_ACC_BODY(               \
+                    FEAT_SETUP, PRELOAD, M1, M2, E2, T1)                                                            \
+                :                                                                                                   \
+                : [A] "r"(a), [W] "r"(w), [KC] "r"(kc), [ATS] "r"(a_tile_stride), [ACC] "r"(acc)                    \
+                : "memory", "cc", "t0", "t1", "t2", "a1", "a2", "a3", "s1", "s2", "s3", "s4", IME1_CLOBBER_VREGS);  \
+        }                                                                                                           \
+    }
+
+DEFINE_IME1_DIRECT1XN_MICRO(3,
+                            IME1_DIRECT1XN_FEAT_3_5,
+                            CONV1x3_8x16c8_PRELOAD,
+                            CONV1x3_8x16c8s3_M1,
+                            CONV1x3_8x16c8s3_M2,
+                            CONV1x3_8x16c8s3_E2,
+                            CONV1x3_8x16c8s3_T1)
+DEFINE_IME1_DIRECT1XN_MICRO(5,
+                            IME1_DIRECT1XN_FEAT_3_5,
+                            CONV1x5_8x16c8_PRELOAD,
+                            CONV1x5_8x16c8s3_M1,
+                            CONV1x5_8x16c8s3_M2,
+                            CONV1x5_8x16c8s3_E2,
+                            CONV1x5_8x16c8s3_T1)
+DEFINE_IME1_DIRECT1XN_MICRO(7,
+                            IME1_DIRECT1XN_FEAT_7,
+                            CONV1x7_8x16c8_PRELOAD,
+                            CONV1x7_8x16c8s3_M1,
+                            CONV1x7_8x16c8s3_M2,
+                            CONV1x7_8x16c8s3_E2,
+                            CONV1x7_8x16c8s3_T1)
+DEFINE_IME1_DIRECT1XN_MICRO(11,
+                            IME1_DIRECT1XN_FEAT_11,
+                            CONV1x11_8x16c8_PRELOAD,
+                            CONV1x11_8x16c8s3_M1,
+                            CONV1x11_8x16c8s3_M2,
+                            CONV1x11_8x16c8s3_E2,
+                            CONV1x11_8x16c8s3_T1)
+
+#undef DEFINE_IME1_DIRECT1XN_MICRO
+#undef IME1_DIRECT1XN_FEAT_11
+#undef IME1_DIRECT1XN_FEAT_7
+#undef IME1_DIRECT1XN_FEAT_3_5
+#undef IME1_DIRECT1XN_ACC_BODY
 #undef IME1_I8_ADD_COLSUM
 #undef IME1_I8_LOAD_REDUCE_AND_UNPACK
 #undef IME1_DIRECT3X3_I8_M8N16K8_ACC_BODY
@@ -596,6 +692,44 @@ void spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
         }
     }
 }
+
+#define DEFINE_IME1_DIRECT_CONV_1XN_KCHUNK_ACC(KW)                                                                     \
+    template <>                                                                                                        \
+    void spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,     \
+                                      PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<4>, C<4>>>, 1, KW, 1, 1>(            \
+        ConstPackedPtr<int8_t, Tile2D<8, 8>> feature, std::array<int64_t, 3> feature_stride,                           \
+        ConstPackedPtr<int8_t, Tile2D<16, 8>> weight, std::array<int64_t, 4> weight_stride,                            \
+        PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<4>, C<4>>> acc, std::array<int64_t, 3> acc_tile_stride, int64_t h, \
+        int64_t w, int64_t n, int64_t kc, bool init_zero) {                                                            \
+        if (h <= 0 || w <= 0 || n <= 0 || kc <= 0) {                                                                   \
+            return;                                                                                                    \
+        }                                                                                                              \
+        constexpr int64_t mr          = 8;                                                                             \
+        constexpr int64_t nr          = 16;                                                                            \
+        const auto *      feature_ptr = reinterpret_cast<const uint8_t *>(feature.data());                             \
+        const auto *      weight_ptr  = reinterpret_cast<const uint8_t *>(weight.data());                              \
+        auto *            acc_ptr     = reinterpret_cast<uint8_t *>(acc.data());                                       \
+        const size_t      ats         = static_cast<size_t>(feature_stride[1]);                                        \
+        const int64_t     w_stride    = weight_stride[0];                                                              \
+        for (int64_t hi = 0; hi < h; ++hi) {                                                                           \
+            const auto * feat_h = feature_ptr + hi * feature_stride[0];                                                \
+            auto *       acc_h  = acc_ptr + hi * acc_tile_stride[0];                                                   \
+            for (int64_t mi = 0, mc = 0; mi < w; mi += mr, ++mc) {                                                     \
+                const auto * a_ptr  = feat_h + mc * feature_stride[1];                                                 \
+                auto *       acc_mc = acc_h + mc * acc_tile_stride[1];                                                 \
+                for (int64_t ni = 0, nc = 0; ni < n; ni += nr, ++nc) {                                                 \
+                    DirectConv1x##KW##I8KChunkAccMicro(static_cast<size_t>(kc), a_ptr, weight_ptr + nc * w_stride,     \
+                                                       ats, acc_mc + nc * acc_tile_stride[2], init_zero);              \
+                }                                                                                                      \
+            }                                                                                                          \
+        }                                                                                                              \
+    }
+
+DEFINE_IME1_DIRECT_CONV_1XN_KCHUNK_ACC(3)
+DEFINE_IME1_DIRECT_CONV_1XN_KCHUNK_ACC(5)
+DEFINE_IME1_DIRECT_CONV_1XN_KCHUNK_ACC(7)
+DEFINE_IME1_DIRECT_CONV_1XN_KCHUNK_ACC(11)
+#undef DEFINE_IME1_DIRECT_CONV_1XN_KCHUNK_ACC
 
 template <typename acc_type, typename out_type, size_t epilogue_type>
 void spe_dense_epilogue_finalize(acc_type                               acc_base,

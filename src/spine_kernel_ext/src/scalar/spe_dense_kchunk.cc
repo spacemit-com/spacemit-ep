@@ -573,6 +573,143 @@ auto spe_im2col_pack_kslice_2d(in_type                data_im,
     }
 }
 
+template <typename in_type, typename out_type>
+auto spe_im2col_pack_kslice_3d(in_type                data_im,
+                               std::array<int64_t, 3> i_stride_bytes,
+                               out_type               packed_a,
+                               std::array<int64_t, 2> packed_a_stride,
+                               std::array<int64_t, 3> i_size,
+                               std::array<int64_t, 3> o_size,
+                               int64_t                m_start,
+                               int64_t                m_count,
+                               std::array<int64_t, 3> kernel,
+                               std::array<int64_t, 3> strides,
+                               std::array<int64_t, 3> dilations,
+                               std::array<int64_t, 3> pads,
+                               int64_t                icg,
+                               int64_t                k_begin,
+                               int64_t                k_count,
+                               const void * pad) -> std::enable_if_t<spekernel::is_pack_storage<in_type, out_type>> {
+    constexpr size_t elem_bytes = sizeof(typename in_type::raw_elem_t);
+    using RawElem =
+        std::conditional_t<elem_bytes == 1, uint8_t, std::conditional_t<elem_bytes == 2, uint16_t, uint32_t>>;
+    constexpr int64_t mb_i = static_cast<int64_t>(out_type::tile_r);
+    constexpr int64_t kb_i = static_cast<int64_t>(out_type::tile_c);
+
+    const int64_t oh  = o_size[1];
+    const int64_t ow  = o_size[2];
+    const int64_t ohw = oh * ow;
+    const int64_t kd  = kernel[0];
+    const int64_t kh  = kernel[1];
+    const int64_t kw  = kernel[2];
+    const int64_t khw = kh * kw;
+    if (m_count <= 0 || k_count <= 0 || oh <= 0 || ow <= 0 || icg <= 0 || kd <= 0 || kh <= 0 || kw <= 0) {
+        return;
+    }
+    RawElem pad_val = 0;
+    if (pad) {
+        std::memcpy(&pad_val, pad, elem_bytes);
+    }
+    const int64_t id        = i_size[0];
+    const int64_t ih        = i_size[1];
+    const int64_t iw        = i_size[2];
+    const int64_t id_stride = i_stride_bytes[0];
+    const int64_t ih_stride = i_stride_bytes[1];
+    const int64_t iw_stride = i_stride_bytes[2];
+    const int64_t kc_chunk  = (k_count + kb_i - 1) / kb_i;
+    const int64_t mc_count  = (m_count + mb_i - 1) / mb_i;
+    const bool    empty_in  = !data_im.data() || id <= 0 || ih <= 0 || iw <= 0;
+    const auto *  im_bytes  = reinterpret_cast<const uint8_t *>(data_im.data());
+    auto *        dst_root  = reinterpret_cast<uint8_t *>(packed_a.data());
+
+    std::array<int64_t, out_type::tile_r> od_coords{};
+    std::array<int64_t, out_type::tile_r> oh_coords{};
+    std::array<int64_t, out_type::tile_r> ow_coords{};
+
+    for (int64_t mc = 0; mc < mc_count; ++mc) {
+        const int64_t row_base   = mc * mb_i;
+        const int64_t panel_rows = std::min<int64_t>(mb_i, m_count - row_base);
+        for (int64_t r = 0; r < panel_rows; ++r) {
+            const int64_t pos = m_start + row_base + r;
+            const int64_t odi = pos / ohw;
+            const int64_t rem = pos % ohw;
+            od_coords[r]      = odi * strides[0] - pads[0];
+            oh_coords[r]      = (rem / ow) * strides[1] - pads[1];
+            ow_coords[r]      = (rem % ow) * strides[2] - pads[2];
+        }
+        auto * dst_mc = dst_root + mc * packed_a_stride[0];
+
+        for (int64_t ki = 0; ki < kc_chunk; ++ki) {
+            auto *        dst_blk   = reinterpret_cast<RawElem *>(dst_mc + ki * packed_a_stride[1]);
+            const int64_t k_off     = ki * kb_i;
+            const int64_t k_valid   = std::min<int64_t>(kb_i, k_count - k_off);
+            const int64_t k_abs     = k_begin + k_off;
+            const int64_t tap0      = k_abs / icg;
+            const int64_t c0        = k_abs % icg;
+            const bool    single_kb = !empty_in && k_valid == kb_i && (c0 + kb_i <= icg);
+
+            if (single_kb) {
+                const int64_t kdi   = tap0 / khw;
+                const int64_t rem   = tap0 % khw;
+                const int64_t khi   = rem / kw;
+                const int64_t kwi   = rem % kw;
+                const int64_t dd_kd = kdi * dilations[0];
+                const int64_t dh_kh = khi * dilations[1];
+                const int64_t dw_kw = kwi * dilations[2];
+                const int64_t c_off = c0 * static_cast<int64_t>(elem_bytes);
+                for (int64_t r = 0; r < panel_rows; ++r) {
+                    const int64_t id_i = od_coords[r] + dd_kd;
+                    const int64_t ih_i = oh_coords[r] + dh_kh;
+                    const int64_t iw_i = ow_coords[r] + dw_kw;
+                    RawElem *     out  = dst_blk + r * kb_i;
+                    if (kdi < kd && id_i >= 0 && id_i < id && ih_i >= 0 && ih_i < ih && iw_i >= 0 && iw_i < iw) {
+                        std::memcpy(out, im_bytes + id_i * id_stride + ih_i * ih_stride + iw_i * iw_stride + c_off,
+                                    static_cast<size_t>(kb_i) * elem_bytes);
+                    } else {
+                        std::fill_n(out, kb_i, pad_val);
+                    }
+                }
+            } else {
+                for (int64_t r = 0; r < panel_rows; ++r) {
+                    RawElem * out     = dst_blk + r * kb_i;
+                    int64_t   kk_done = 0;
+                    if (!empty_in) {
+                        while (kk_done < k_valid) {
+                            const int64_t k_cur = k_abs + kk_done;
+                            const int64_t tap   = k_cur / icg;
+                            const int64_t c     = k_cur % icg;
+                            const int64_t run   = std::min<int64_t>(k_valid - kk_done, icg - c);
+                            const int64_t kdi   = tap / khw;
+                            const int64_t rem   = tap % khw;
+                            const int64_t khi   = rem / kw;
+                            const int64_t kwi   = rem % kw;
+                            const int64_t id_i  = od_coords[r] + kdi * dilations[0];
+                            const int64_t ih_i  = oh_coords[r] + khi * dilations[1];
+                            const int64_t iw_i  = ow_coords[r] + kwi * dilations[2];
+                            if (kdi < kd && id_i >= 0 && id_i < id && ih_i >= 0 && ih_i < ih && iw_i >= 0 &&
+                                iw_i < iw) {
+                                std::memcpy(out + kk_done,
+                                            im_bytes + id_i * id_stride + ih_i * ih_stride + iw_i * iw_stride +
+                                                c * static_cast<int64_t>(elem_bytes),
+                                            static_cast<size_t>(run) * elem_bytes);
+                            } else {
+                                std::fill_n(out + kk_done, run, pad_val);
+                            }
+                            kk_done += run;
+                        }
+                    }
+                    if (kk_done < kb_i) {
+                        std::fill_n(out + kk_done, kb_i - kk_done, pad_val);
+                    }
+                }
+            }
+            if (panel_rows < mb_i) {
+                std::fill_n(dst_blk + panel_rows * kb_i, (mb_i - panel_rows) * kb_i, pad_val);
+            }
+        }
+    }
+}
+
 // Explicit template instantiations for scalar reference kernels.
 #define INSTANTIATE_SCALAR_MMT4D_KCHUNK(T, ACC_T, MB, NB, KB, RHS_KIND)                                              \
     template void spe_mmt4d_kchunk_acc<ConstPackedPtr<T, Tile2D<MB, KB>>, ConstPackedPtr<T, RHS_KIND<NB, KB>>,       \
@@ -594,16 +731,24 @@ INSTANTIATE_SCALAR_MMT4D_KCHUNK(int8_t, int32_t, 16, 8, 8, Tile2D)
 INSTANTIATE_SCALAR_MMT4D_KCHUNK(int8_t, int32_t, 16, 32, 16, Tile2D)
 #undef INSTANTIATE_SCALAR_MMT4D_KCHUNK
 
-#define INSTANTIATE_SCALAR_DIRECT_KCHUNK(T, ACC_T, MB, NB, KB)                                                       \
+#define INSTANTIATE_SCALAR_DIRECT_KCHUNK(T, ACC_T, MB, NB, KB, KH, KW)                                               \
     template void spe_direct_conv2d_kchunk_acc<ConstPackedPtr<T, Tile2D<MB, KB>>, ConstPackedPtr<T, Tile2D<NB, KB>>, \
-                                               PackedPtr<ACC_T, Tile2D<MB, NB>>, 3, 3, 1, 1>(                        \
+                                               PackedPtr<ACC_T, Tile2D<MB, NB>>, KH, KW, 1, 1>(                      \
         ConstPackedPtr<T, Tile2D<MB, KB>>, std::array<int64_t, 3>, ConstPackedPtr<T, Tile2D<NB, KB>>,                \
         std::array<int64_t, 4>, PackedPtr<ACC_T, Tile2D<MB, NB>>, std::array<int64_t, 3>, int64_t, int64_t, int64_t, \
         int64_t, bool);
 
-INSTANTIATE_SCALAR_DIRECT_KCHUNK(_spe_fp16_, float, 16, 32, 8)
-INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 16, 32, 16)
-INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 8, 16, 8)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(_spe_fp16_, float, 16, 32, 8, 3, 3)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 16, 32, 16, 3, 3)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 8, 16, 8, 3, 3)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 16, 32, 16, 1, 3)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 16, 32, 16, 1, 5)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 16, 32, 16, 1, 7)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 16, 32, 16, 1, 11)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 8, 16, 8, 1, 3)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 8, 16, 8, 1, 5)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 8, 16, 8, 1, 7)
+INSTANTIATE_SCALAR_DIRECT_KCHUNK(int8_t, int32_t, 8, 16, 8, 1, 11)
 #undef INSTANTIATE_SCALAR_DIRECT_KCHUNK
 
 #define INSTANTIATE_SCALAR_FINALIZE(ACC_T, OUT_T, MB, NB, EP)                                               \
@@ -662,5 +807,24 @@ INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE(1, 8, 8)
 INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE(1, 16, 8)
 INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE(1, 16, 16)
 #undef INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE
+
+#define INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(BYTES, MB, KB)                                                  \
+    template void spe_im2col_pack_kslice_3d<ConstPackedPtr<std::array<std::byte, BYTES>, Tile2D<1, 1>>,          \
+                                            PackedPtr<std::array<std::byte, BYTES>, Tile2D<MB, KB>>>(            \
+        ConstPackedPtr<std::array<std::byte, BYTES>, Tile2D<1, 1>>, std::array<int64_t, 3>,                      \
+        PackedPtr<std::array<std::byte, BYTES>, Tile2D<MB, KB>>, std::array<int64_t, 2>, std::array<int64_t, 3>, \
+        std::array<int64_t, 3>, int64_t, int64_t, std::array<int64_t, 3>, std::array<int64_t, 3>,                \
+        std::array<int64_t, 3>, std::array<int64_t, 3>, int64_t, int64_t, int64_t, const void *);
+
+INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(4, 4, 8)
+INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(4, 8, 8)
+INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(4, 16, 8)
+INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(2, 4, 8)
+INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(2, 8, 8)
+INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(2, 16, 8)
+INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(1, 8, 8)
+INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(1, 16, 8)
+INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D(1, 16, 16)
+#undef INSTANTIATE_SCALAR_IM2COL_PACK_KSLICE_3D
 
 }  // namespace mlir::speir::spekernel_ext::scalar

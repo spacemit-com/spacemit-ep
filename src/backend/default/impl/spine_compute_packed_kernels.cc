@@ -466,7 +466,7 @@ DenseKChunkKernels SelectMmt4dKChunkKernels(uint64_t   arch,
                                             int64_t    kb,
                                             bool       perm_inner,
                                             size_t     epilogue,
-                                            bool       with_im2col_2d,
+                                            int        im2col_spatial_rank,
                                             bool       residual_add) {
     DenseKChunkKernels out{};
     const int          in_dt  = ToSpeKernelDType(input_type);
@@ -515,12 +515,20 @@ DenseKChunkKernels SelectMmt4dKChunkKernels(uint64_t   arch,
         return out;
     }
 
-    if (with_im2col_2d) {
+    if (im2col_spatial_rank == 1 || im2col_spatial_rank == 2) {
         const auto im2col_art = ske::get_spe_im2col_pack_kslice_2d_function(arch, PackTileLayout(input_type, mb, kb));
         if (!im2col_art.fn) {
             return out;
         }
         out.im2col_pack = im2col_art.fn;
+    } else if (im2col_spatial_rank == 3) {
+        const auto im2col_art = ske::get_spe_im2col_pack_kslice_3d_function(arch, PackTileLayout(input_type, mb, kb));
+        if (!im2col_art.fn) {
+            return out;
+        }
+        out.im2col_pack_3d = im2col_art.fn;
+    } else if (im2col_spatial_rank != 0) {
+        return out;
     }
 
     out.mmt4d_acc      = acc_art.fn;
@@ -542,7 +550,9 @@ DenseKChunkKernels SelectDirectConv2dKChunkKernels(uint64_t   arch,
                                                    int64_t    sw,
                                                    size_t     epilogue) {
     DenseKChunkKernels out{};
-    if (kh != 3 || kw != 3 || sh != 1 || sw != 1) {
+    const bool         is_3x3 = (kh == 3 && kw == 3);
+    const bool         is_1xn = (kh == 1 && (kw == 3 || kw == 5 || kw == 7 || kw == 11));
+    if ((!is_3x3 && !is_1xn) || sh != 1 || sw != 1) {
         return out;
     }
     const int in_dt  = ToSpeKernelDType(input_type);
@@ -552,20 +562,20 @@ DenseKChunkKernels SelectDirectConv2dKChunkKernels(uint64_t   arch,
         return out;
     }
 
-    ske::spe_direct_conv2d_kchunk_acc_artifact acc_art{};
-    if (input_type == core::dtype::kFloat16 && mb == 16 && nb == 32 && kb == 8) {
-        acc_art =
-            ske::get_spe_direct_conv2d_kchunk_acc_function<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
-                                                           ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>, 3, 3, 1, 1>(arch);
+    std::type_index operands = typeid(void);
+    if (input_type == core::dtype::kFloat16 && mb == 16 && nb == 32 && kb == 8 && is_3x3) {
+        operands =
+            typeid(std::tuple<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>>);
     } else if (input_type == core::dtype::kInt8 && mb == 16 && nb == 32 && kb == 16) {
-        acc_art =
-            ske::get_spe_direct_conv2d_kchunk_acc_function<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
-                                                           ConstPackedPtr<int8_t, Tile2D<32, 16>>, 3, 3, 1, 1>(arch);
+        operands = typeid(std::tuple<ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>>);
     } else if (input_type == core::dtype::kInt8 && mb == 8 && nb == 16 && kb == 8) {
-        acc_art =
-            ske::get_spe_direct_conv2d_kchunk_acc_function<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                           ConstPackedPtr<int8_t, Tile2D<16, 8>>, 3, 3, 1, 1>(arch);
+        operands = typeid(std::tuple<ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>>);
     }
+    if (operands == typeid(void)) {
+        return out;
+    }
+    const auto acc_art = ske::get_spe_direct_conv2d_kchunk_acc_function(
+        arch, operands, { static_cast<int>(kh), static_cast<int>(kw) }, { static_cast<int>(sh), static_cast<int>(sw) });
     if (!acc_art.fn) {
         return out;
     }

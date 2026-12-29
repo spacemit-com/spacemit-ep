@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 //
-// IME2 INT8 K-chunked accumulation (MMT4D m16n32k16 and DirectConv2D 3x3 s1
-// m16n32k16) and zero-stack in-register INT32 epilogue finalization
-// (PackedPtr ABI). Both MMT4D and DirectConv2D use the standard folded
-// TileLayout<R<2>, C<4>, R<8>, C<8>> accumulator view (2048 B per 16x32
-// micro-tile matching v16..v31) and reuse the upstream IME2 macros directly.
+// IME2 INT8 K-chunked accumulation (MMT4D m16n32k16, DirectConv2D 3x3 s1
+// m16n32k16, and DirectConv1D 1x{3,5,7,11} s1 m16n32k16) and zero-stack
+// in-register INT32 epilogue finalization (PackedPtr ABI). All paths share the
+// standard folded TileLayout<R<2>, C<4>, R<8>, C<8>> accumulator view (2048 B
+// per 16x32 micro-tile matching v16..v31) and reuse upstream IME2 macros.
 
 #include "spe_kernel_ext.h"
 
@@ -637,6 +637,128 @@ inline void FinalizeI8ToI32(const void * acc,
 }
 
 #undef IME2_I8_LOAD_REDUCE_AND_CORRECTIONS
+
+#define IME2_1XN_DOT_PREFETCH(OP)                                                                       \
+    OP "        v16, v0, v8, i8              \n\t" OP                                                   \
+       "        v24, v2, v8, i8              \n\t"                                                      \
+       "vle8.v     v10, (%[b])                  \n\t"                                                   \
+       "addi       %[b], %[b], 128              \n\t" OP "        v18, v0, v9, i8              \n\t" OP \
+       "        v26, v2, v9, i8              \n\t"                                                      \
+       "vle8.v     v11, (%[b])                  \n\t"                                                   \
+       "addi       %[b], %[b], 128              \n\t"                                                   \
+       "vle8.v     v8, (%[b])                   \n\t"                                                   \
+       "addi       %[b], %[b], 128              \n\t" OP "        v20, v0, v10, i8             \n\t" OP \
+       "        v28, v2, v10, i8             \n\t"                                                      \
+       "vle8.v     v9, (%[b])                   \n\t"                                                   \
+       "addi       %[b], %[b], 128              \n\t" OP "        v22, v0, v11, i8             \n\t" OP \
+       "        v30, v2, v11, i8             \n\t"
+
+#define IME2_1XN_DOT_FINAL(OP)                                                                          \
+    OP "        v16, v0, v8, i8              \n\t" OP                                                   \
+       "        v24, v2, v8, i8              \n\t"                                                      \
+       "vle8.v     v10, (%[b])                  \n\t"                                                   \
+       "addi       %[b], %[b], 128              \n\t" OP "        v18, v0, v9, i8              \n\t" OP \
+       "        v26, v2, v9, i8              \n\t"                                                      \
+       "vle8.v     v11, (%[b])                  \n\t"                                                   \
+       "addi       %[b], %[b], 128              \n\t" OP "        v20, v0, v10, i8             \n\t" OP \
+       "        v28, v2, v10, i8             \n\t" OP "        v22, v0, v11, i8             \n\t" OP    \
+       "        v30, v2, v11, i8             \n\t"
+
+#define IME2_1XN_SHIFT                               \
+    "vslidedown.vx v0, v0, t3                  \n\t" \
+    "vslideup.vx   v0, v1, t3                  \n\t" \
+    "vslidedown.vx v1, v1, t3                  \n\t" \
+    "vslideup.vx   v1, v3, t3                  \n\t" \
+    "vmv.v.v       v2, v1                      \n\t"
+
+#define IME2_1XN_FOUR                    \
+    IME2_1XN_DOT_PREFETCH("smt.vmadot")  \
+    IME2_1XN_DOT_PREFETCH("smt.vmadot1") \
+    IME2_1XN_DOT_PREFETCH("smt.vmadot2") \
+    IME2_1XN_DOT_PREFETCH("smt.vmadot3")
+
+#define IME2_1XN_KLOOP_AND_STORE \
+    "vsetvli    t0, zero, e8, m1, ta, ma       \n\t" \
+    "li         t3, 64                         \n\t" \
+    "1:                                        \n\t" \
+    "add        t2, %[a_base], %[a_ts]         \n\t" \
+    "vle8.v     v0, (%[a_base])                \n\t" \
+    "addi       t1, %[a_base], 128             \n\t" \
+    "vle8.v     v1, (t1)                       \n\t" \
+    "vle8.v     v8, (%[b])                     \n\t" \
+    "addi       %[b], %[b], 128                \n\t" \
+    "vle8.v     v9, (%[b])                     \n\t" \
+    "addi       %[b], %[b], 128                \n\t" \
+    "vmv.v.v    v2, v1                         \n\t" \
+    "vle8.v     v3, (t2)                       \n\t" \
+    ".if        %c[kw] > 3                     \n\t" \
+    IME2_1XN_FOUR                                    \
+    IME2_1XN_SHIFT                                   \
+    ".endif                                    \n\t" \
+    ".if        %c[kw] == 5                    \n\t" \
+    IME2_1XN_DOT_FINAL("smt.vmadot")                 \
+    ".else                                     \n\t" \
+    ".if        %c[kw] >= 7                    \n\t" \
+    "addi       t1, t2, 64                     \n\t" \
+    "vle8.v     v3, (t1)                       \n\t" \
+    ".endif                                    \n\t" \
+    ".if        %c[kw] == 11                   \n\t" \
+    IME2_1XN_FOUR                                    \
+    IME2_1XN_SHIFT                                   \
+    "addi       t1, t2, 128                    \n\t" \
+    "vle8.v     v3, (t1)                       \n\t" \
+    ".endif                                    \n\t" \
+    IME2_1XN_DOT_PREFETCH("smt.vmadot")              \
+    IME2_1XN_DOT_PREFETCH("smt.vmadot1")             \
+    IME2_1XN_DOT_FINAL("smt.vmadot2")                \
+    ".endif                                    \n\t" \
+    "addi       %[a_base], %[a_base], 256      \n\t" \
+    "addi       %[kc], %[kc], -1               \n\t" \
+    "bnez       %[kc], 1b                      \n\t" \
+    "vsetvli    t0, zero, e32, m8, tu, mu      \n\t" \
+    "vse32.v    v16, (%[acc])                  \n\t" \
+    "addi       t1, %[acc], 1024               \n\t" \
+    "vse32.v    v24, (t1)                      \n\t"
+
+template <size_t KW>
+inline void DirectConv1xNI8KChunkAccMicro(size_t       kc,
+                                          const void * a_base,
+                                          const void * b,
+                                          int64_t      a_tile_stride,
+                                          void *       acc,
+                                          bool         init_zero) {
+    static_assert(KW == 3 || KW == 5 || KW == 7 || KW == 11);
+    if (init_zero) {
+        __asm__ volatile(
+            // clang-format off
+            "vsetvli    t0, zero, e32, m8, tu, mu      \n\t"
+            "vxor.vv    v16, v16, v16                  \n\t"
+            "vxor.vv    v24, v24, v24                  \n\t"
+            IME2_1XN_KLOOP_AND_STORE
+            // clang-format on
+            : [a_base] "+&r"(a_base), [b] "+&r"(b), [kc] "+&r"(kc)
+            : [kw] "i"(KW), [a_ts] "r"(a_tile_stride), [acc] "r"(acc)
+            : "memory", "cc", "t0", "t1", "t2", "t3", IME2_CLOBBER_VREGS);
+    } else {
+        __asm__ volatile(
+            // clang-format off
+            "vsetvli    t0, zero, e32, m8, tu, mu      \n\t"
+            "vle32.v    v16, (%[acc])                  \n\t"
+            "addi       t1, %[acc], 1024               \n\t"
+            "vle32.v    v24, (t1)                      \n\t"
+            IME2_1XN_KLOOP_AND_STORE
+            // clang-format on
+            : [a_base] "+&r"(a_base), [b] "+&r"(b), [kc] "+&r"(kc)
+            : [kw] "i"(KW), [a_ts] "r"(a_tile_stride), [acc] "r"(acc)
+            : "memory", "cc", "t0", "t1", "t2", "t3", IME2_CLOBBER_VREGS);
+    }
+}
+
+#undef IME2_1XN_KLOOP_AND_STORE
+#undef IME2_1XN_FOUR
+#undef IME2_1XN_SHIFT
+#undef IME2_1XN_DOT_FINAL
+#undef IME2_1XN_DOT_PREFETCH
 #undef IME2_CLOBBER_VREGS
 
 }  // namespace
@@ -718,6 +840,44 @@ void spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
         }
     }
 }
+
+#define DEFINE_IME2_DIRECT_CONV_1XN_KCHUNK_ACC(KW)                                                                     \
+    template <>                                                                                                        \
+    void spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,  \
+                                      PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>>, 1, KW, 1, 1>(            \
+        ConstPackedPtr<int8_t, Tile2D<16, 16>> feature, std::array<int64_t, 3> feature_stride,                         \
+        ConstPackedPtr<int8_t, Tile2D<32, 16>> weight, std::array<int64_t, 4> weight_stride,                           \
+        PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<8>, C<8>>> acc, std::array<int64_t, 3> acc_tile_stride, int64_t h, \
+        int64_t w, int64_t n, int64_t kc, bool init_zero) {                                                            \
+        if (h <= 0 || w <= 0 || n <= 0 || kc <= 0) {                                                                   \
+            return;                                                                                                    \
+        }                                                                                                              \
+        constexpr int64_t mr          = 16;                                                                            \
+        constexpr int64_t nr          = 32;                                                                            \
+        const auto *      feature_ptr = reinterpret_cast<const uint8_t *>(feature.data());                             \
+        const auto *      weight_ptr  = reinterpret_cast<const uint8_t *>(weight.data());                              \
+        auto *            acc_ptr     = reinterpret_cast<uint8_t *>(acc.data());                                       \
+        const int64_t     a_ts        = feature_stride[1];                                                             \
+        const int64_t     w_stride    = weight_stride[0];                                                              \
+        for (int64_t hi = 0; hi < h; ++hi) {                                                                           \
+            const auto * feat_h = feature_ptr + hi * feature_stride[0];                                                \
+            auto *       acc_h  = acc_ptr + hi * acc_tile_stride[0];                                                   \
+            for (int64_t mi = 0, mc = 0; mi < w; mi += mr, ++mc) {                                                     \
+                const auto * a_ptr  = feat_h + mc * a_ts;                                                              \
+                auto *       acc_mc = acc_h + mc * acc_tile_stride[1];                                                 \
+                for (int64_t ni = 0, nc = 0; ni < n; ni += nr, ++nc) {                                                 \
+                    DirectConv1xNI8KChunkAccMicro<KW>(static_cast<size_t>(kc), a_ptr, weight_ptr + nc * w_stride,      \
+                                                      a_ts, acc_mc + nc * acc_tile_stride[2], init_zero);              \
+                }                                                                                                      \
+            }                                                                                                          \
+        }                                                                                                              \
+    }
+
+DEFINE_IME2_DIRECT_CONV_1XN_KCHUNK_ACC(3)
+DEFINE_IME2_DIRECT_CONV_1XN_KCHUNK_ACC(5)
+DEFINE_IME2_DIRECT_CONV_1XN_KCHUNK_ACC(7)
+DEFINE_IME2_DIRECT_CONV_1XN_KCHUNK_ACC(11)
+#undef DEFINE_IME2_DIRECT_CONV_1XN_KCHUNK_ACC
 
 template <typename acc_type, typename out_type, size_t epilogue_type>
 void spe_dense_epilogue_finalize(acc_type                               acc_base,

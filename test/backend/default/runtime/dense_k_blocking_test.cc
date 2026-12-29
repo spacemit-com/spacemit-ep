@@ -36,6 +36,7 @@ using operator_impl::detail::PackAliasSafe;
 using operator_impl::detail::PackAliasStageBytes;
 using operator_impl::detail::PlaceDenseStorageWithAcc;
 using operator_impl::detail::SetDenseKBlockingEnabledForTest;
+using operator_impl::detail::SetTiledSplitKEnabledForTest;
 
 struct ScopedKBlockingToggle {
     explicit ScopedKBlockingToggle(bool enabled) : prev_(operator_impl::detail::IsDenseKBlockingEnabled()) {
@@ -43,6 +44,16 @@ struct ScopedKBlockingToggle {
     }
 
     ~ScopedKBlockingToggle() { SetDenseKBlockingEnabledForTest(prev_); }
+
+    bool prev_;
+};
+
+struct ScopedTiledSplitKToggle {
+    explicit ScopedTiledSplitKToggle(bool enabled) : prev_(operator_impl::detail::IsTiledSplitKEnabled()) {
+        SetTiledSplitKEnabledForTest(enabled);
+    }
+
+    ~ScopedTiledSplitKToggle() { SetTiledSplitKEnabledForTest(prev_); }
 
     bool prev_;
 };
@@ -1657,6 +1668,506 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
             };
             ExpectTensorNear(got_y, kFloat16, { M, N }, Values(baseline.at("y")), 3e-2, 1e-2);
         }
+    }
+}
+
+TEST(DenseKBlocking, TiledDoubleBufferedSplitKMatchesForcedNoneAndRespectsL2Cap) {
+    using namespace core::dtype;
+    namespace detail = operator_impl::detail;
+
+    // 1. Roofline verification: when full-output Split-K partials exceed cluster L2 usable capacity,
+    //    `allow_tiled_split_k = true` chooses macro-blocked double-buffered SplitK with
+    //    `2 * partials_buf <= l2_usable` and `(m_macro < M || n_macro < N)` on both K3 A100 and K1 A60.
+    {
+        struct TiledRooflineCase {
+            SpineCoreArchID arch;
+            int64_t         tcm_bytes;
+            int64_t         mb, nb, kb, acc_tile_bytes;
+            int64_t         M, N, K, threads, elem_bytes, partials_budget;
+        };
+
+        const std::vector<TiledRooflineCase> cases = {
+            // K3 A100 t4 FP16 (7x15=105 tiles, full=840KiB > 768KiB L2 cap -> 3 balanced N-macros, phys=560KiB<=L2)
+            { SpineCoreArchID::CoreArchA100, 384 * 1024, 16, 32, 8, 2048, 112, 480,  8192,  4, 2, 768 * 1024      },
+            // K1 A60 t4 INT8 (6x62=372 tiles, full=744KiB >> 384KiB L2 -> tiled SplitK, +8% on K1 silicon)
+            { SpineCoreArchID::CoreArchA60,  128 * 1024, 8,  16, 8, 512,  48,  992,  16384, 4, 1, 4 * 1024 * 1024 },
+            // K1 A60 t4 FP16 (6x94=564 tiles, full=1128KiB >> 384KiB L2 -> tiled SplitK, +8% on K1 silicon)
+            { SpineCoreArchID::CoreArchA60,  128 * 1024, 8,  16, 4, 512,  48,  1504, 8192,  4, 2, 4 * 1024 * 1024 },
+        };
+        for (size_t idx = 0; idx < cases.size(); ++idx) {
+            const auto & tc   = cases[idx];
+            auto         a_sz = [=](int64_t mt, int64_t kt) {
+                return detail::Align(mt * detail::CeilDivide(kt, tc.kb) * tc.kb * tc.elem_bytes);
+            };
+            auto b_sz = [=](int64_t nt, int64_t kt) {
+                return detail::Align(detail::CeilDivide(nt, tc.nb) * tc.nb * detail::CeilDivide(kt, tc.kb) * tc.kb *
+                                     tc.elem_bytes);
+            };
+            auto meta = [=](int64_t, int64_t) {
+                return detail::Align(tc.N * 4);
+            };
+
+            DenseAnalysisOptions opts;
+            opts.element_bytes           = tc.elem_bytes;
+            opts.allow_2d_grid           = true;
+            opts.allow_shared_packed_a   = true;
+            opts.allow_a_cache           = true;
+            opts.allow_seq_k             = true;
+            opts.allow_split_k           = true;
+            opts.allow_tiled_split_k     = true;
+            opts.acc_tile_bytes          = tc.acc_tile_bytes;
+            opts.split_k_partials_budget = tc.partials_budget;
+            opts.k_align                 = tc.kb;
+            MatMulTileAnalysis analysis(tc.M, tc.N, tc.K, tc.threads, a_sz, b_sz, tc.tcm_bytes, tc.arch, meta, {},
+                                        opts);
+            MatMulTileConfig   cfg{ tc.mb, tc.nb, tc.kb, 1, 1, 1, DenseKMode::None, false };
+            analysis.BestTileConfig(cfg);
+            EXPECT_EQ(cfg.k_mode, DenseKMode::SplitK) << "case " << idx;
+            EXPECT_GE(cfg.split_k, 2) << "case " << idx;
+            EXPECT_TRUE(cfg.m_macro < tc.M || cfg.n_macro < tc.N)
+                << "case " << idx << ": expected macro-tiled SplitK, got m_macro=" << cfg.m_macro
+                << " n_macro=" << cfg.n_macro;
+            const int64_t macro_buf = detail::CeilDivide(cfg.m_macro, tc.mb) * detail::CeilDivide(cfg.n_macro, tc.nb) *
+                                      tc.acc_tile_bytes * cfg.split_k;
+            const int64_t l2_usable = (::spacemit::core::GetTargetHardwareProfile(tc.arch).cluster_l2_bytes * 3) / 4;
+            EXPECT_LE(2 * macro_buf, l2_usable) << "case " << idx;
+
+            // With `allow_tiled_split_k = false`, single-shot SplitK retains full (M, N) macro bounds.
+            opts.allow_tiled_split_k = false;
+            MatMulTileAnalysis no_tile_an(tc.M, tc.N, tc.K, tc.threads, a_sz, b_sz, tc.tcm_bytes, tc.arch, meta, {},
+                                          opts);
+            MatMulTileConfig   no_tile_cfg{ tc.mb, tc.nb, tc.kb, 1, 1, 1, DenseKMode::None, false };
+            no_tile_an.BestTileConfig(no_tile_cfg);
+            if (no_tile_cfg.k_mode == DenseKMode::SplitK) {
+                EXPECT_EQ(no_tile_cfg.m_macro, tc.M) << "case " << idx;
+                EXPECT_EQ(no_tile_cfg.n_macro, tc.N) << "case " << idx;
+            }
+        }
+    }
+
+    // 2. End-to-end ConstantMatMul FP16 (M=112, N=992, K=8192, t=4) — triggers multi-macro double-buffered
+    //    Split-K on K3 A100 & K1 A60; verifies exact match vs forced None across repeated concurrent runs.
+    {
+        constexpr int64_t M = 112, N = 992, K = 8192;
+        auto              make_f16 = [&]() {
+            GraphBuilder b("tiled_splitk_f16");
+            TensorMap    inits;
+            b.AddInput("x", { M, K }, kFloat16);
+            AddInitializer(b, inits, "w", kFloat16, { K, N }, DeterministicValues(K * N, 0.015625, 17, 8, 91));
+            AddInitializer(b, inits, "bias", kFloat16, { N }, DeterministicValues(N, 0.125, 11, 5, 92));
+            b.AddOutput("y", { M, N }, kFloat16);
+            b.AddNode("gemm", "Gemm", { "x", "w", "bias" }, { "y" });
+            return std::make_pair(b.Build(), std::move(inits));
+        };
+        const TensorMap frame{
+            { "x", MakeTensor(kFloat16, { M, K }, DeterministicValues(M * K, 0.015625, 15, 7, 93)) }
+        };
+        GraphRunOutput baseline, untiled, tiled;
+        {
+            ScopedKBlockingToggle off(false);
+            auto [g, inits] = make_f16();
+            baseline        = RunAndInspect(std::move(g), frame, inits, 4, "matmul_mmt4d_constant");
+            EXPECT_EQ(baseline.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+        }
+        {
+            ScopedKBlockingToggle   on(true);
+            ScopedTiledSplitKToggle no_tile(false);
+            auto [g, inits] = make_f16();
+            untiled         = RunAndInspect(std::move(g), frame, inits, 4, "matmul_mmt4d_constant");
+        }
+        {
+            ScopedKBlockingToggle   on(true);
+            ScopedTiledSplitKToggle yes_tile(true);
+            for (int iter = 0; iter < 3; ++iter) {
+                auto [g, inits] = make_f16();
+                tiled           = RunAndInspect(std::move(g), frame, inits, 4, "matmul_mmt4d_constant");
+                EXPECT_NE(tiled.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+                if (tiled.schedule.k_mode == static_cast<uint8_t>(DenseKMode::SplitK)) {
+                    EXPECT_TRUE(tiled.schedule.m_macro < M || tiled.schedule.n_macro < N)
+                        << "m_macro=" << tiled.schedule.m_macro << " n_macro=" << tiled.schedule.n_macro;
+                }
+                ExpectTensorNear(tiled.outputs.at("y"), kFloat16, { M, N }, Values(baseline.outputs.at("y")), 6e-2,
+                                 1e-2);
+            }
+        }
+        ExpectTensorNear(untiled.outputs.at("y"), kFloat16, { M, N }, Values(baseline.outputs.at("y")), 6e-2, 1e-2);
+    }
+
+    // 3. End-to-end ConstantMatMul INT8 (M=1008, N=64, K=16384, t=8) — bit-exact match vs forced None!
+    {
+        constexpr int64_t M = 1008, N = 64, K = 16384;
+        auto              make_i8 = [&]() {
+            GraphBuilder b("tiled_splitk_i8");
+            TensorMap    inits;
+            b.AddInput("xq", { M, K }, kInt8);
+            AddInitializer(b, inits, "xs", kFloat32, {}, { 0.05 });
+            AddInitializer(b, inits, "xz", kInt8, {}, { 3.0 });
+            AddInitializer(b, inits, "wq", kInt8, { K, N }, DeterministicValues(K * N, 1.0, 13, 6, 94));
+            AddInitializer(b, inits, "ws", kFloat32, {}, { 0.04 });
+            AddInitializer(b, inits, "wz", kInt8, {}, { 0.0 });
+            AddInitializer(b, inits, "ys", kFloat32, {}, { 0.5 });
+            AddInitializer(b, inits, "yz", kInt8, {}, { -4.0 });
+            b.AddTensor("x", { M, K }, kFloat32);
+            b.AddTensor("w", { K, N }, kFloat32);
+            b.AddTensor("y", { M, N }, kFloat32);
+            b.AddOutput("yq", { M, N }, kInt8);
+            b.AddNode("dqx", "DequantizeLinear", { "xq", "xs", "xz" }, { "x" });
+            b.AddNode("dqw", "DequantizeLinear", { "wq", "ws", "wz" }, { "w" });
+            b.AddNode("mm", "MatMul", { "x", "w" }, { "y" });
+            b.AddNode("qy", "QuantizeLinear", { "y", "ys", "yz" }, { "yq" });
+            return std::make_pair(b.Build(), std::move(inits));
+        };
+        const TensorMap frame{
+            { "xq", MakeTensor(kInt8, { M, K }, DeterministicValues(M * K, 1.0, 15, 7, 95)) }
+        };
+        GraphRunOutput baseline, tiled;
+        {
+            ScopedKBlockingToggle off(false);
+            auto [g, inits] = make_i8();
+            baseline        = RunAndInspect(std::move(g), frame, inits, 8, "matmul_mmt4d_constant_int8");
+        }
+        {
+            ScopedKBlockingToggle   on(true);
+            ScopedTiledSplitKToggle yes_tile(true);
+            auto [g, inits] = make_i8();
+            tiled           = RunAndInspect(std::move(g), frame, inits, 8, "matmul_mmt4d_constant_int8");
+            EXPECT_NE(tiled.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+        }
+        ExpectTensorNear(tiled.outputs.at("yq"), kInt8, { M, N }, Values(baseline.outputs.at("yq")), 0.0);
+    }
+
+    // 4. End-to-end RuntimeMatMul FP16 (M=48, N=992, K=8192, t=4) under Tiled SplitK (N-tiling).
+    {
+        constexpr int64_t M = 48, N = 992, K = 8192;
+        auto              make_rt = [&]() {
+            GraphBuilder b("tiled_splitk_rt_f16");
+            TensorMap    inits;
+            b.AddInput("a", { M, K }, kFloat16);
+            b.AddInput("b", { K, N }, kFloat16);
+            b.AddOutput("y", { M, N }, kFloat16);
+            b.AddNode("mm", "MatMul", { "a", "b" }, { "y" });
+            return std::make_pair(b.Build(), std::move(inits));
+        };
+        const TensorMap frame{
+            { "a", MakeTensor(kFloat16, { M, K }, DeterministicValues(M * K, 0.015625, 17, 8, 96)) },
+            { "b", MakeTensor(kFloat16, { K, N }, DeterministicValues(K * N, 0.015625, 15, 7, 97)) },
+        };
+        GraphRunOutput baseline, tiled;
+        {
+            ScopedKBlockingToggle off(false);
+            auto [g, inits] = make_rt();
+            baseline        = RunAndInspect(std::move(g), frame, inits, 4, "matmul_mmt4d");
+        }
+        {
+            ScopedKBlockingToggle   on(true);
+            ScopedTiledSplitKToggle yes_tile(true);
+            auto [g, inits] = make_rt();
+            tiled           = RunAndInspect(std::move(g), frame, inits, 4, "matmul_mmt4d");
+            EXPECT_NE(tiled.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+        }
+        ExpectTensorNear(tiled.outputs.at("y"), kFloat16, { M, N }, Values(baseline.outputs.at("y")), 6e-2, 1e-2);
+    }
+}
+
+TEST(DenseKBlocking, Conv1dMmt4dAndDirectKBlockingCoverAllDtypesAndGeometries) {
+    using namespace core::dtype;
+    const auto backend = spert::backend_info(spert::default_backend());
+    const bool k3      = SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA100 && backend.vlen == 128;
+    const bool k1      = (SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA60 ||
+                     SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchX100) &&
+                    backend.vlen == 32;
+
+    // 1. Conv1D MMT4D FP32 & FP16 (with_im2col == true, kw=3/5, stride, dilation, pad, groups=2, AND icg < kb -> None).
+    struct Float1dCase {
+        DLDataType dtype;
+        int64_t    w, ic, oc, kw, stride, dil, pad, groups;
+        bool       expect_kblock;
+    };
+
+    const std::vector<Float1dCase> float_cases = {
+        { kFloat32, 24,  512,  48,  3, 1, 1, 1, 1, true  },
+        { kFloat16, 256, 1024, 192, 5, 2, 2, 4, 1, true  },
+        { kFloat16, 256, 2048, 384, 3, 1, 1, 1, 2, true  },
+        { kFloat16, 24,  4,    32,  3, 1, 1, 1, 1, false }, // icg=4 < kb=8 MUST stay None!
+    };
+    for (size_t idx = 0; idx < float_cases.size(); ++idx) {
+        const auto &  tc     = float_cases[idx];
+        const int64_t ow     = (tc.w + 2 * tc.pad - tc.dil * (tc.kw - 1) - 1) / tc.stride + 1;
+        const int64_t icg    = tc.ic / tc.groups;
+        auto          make_g = [&]() {
+            GraphBuilder b("conv1d_f");
+            TensorMap    inits;
+            b.AddInput("x", { 1, tc.w, tc.ic }, tc.dtype);
+            AddInitializer(b, inits, "w", tc.dtype, { tc.oc, icg, tc.kw },
+                                    DeterministicValues(static_cast<size_t>(tc.oc * icg * tc.kw), 0.03125, 15, 7,
+                                                        100 + static_cast<int>(idx)));
+            AddInitializer(b, inits, "bias", tc.dtype, { tc.oc },
+                                    DeterministicValues(static_cast<size_t>(tc.oc), 0.125, 9, 4, 110 + static_cast<int>(idx)));
+            b.AddOutput("y", { 1, ow, tc.oc }, tc.dtype);
+            auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "bias" }, { "y" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("kernel_shape", Dims{ tc.kw });
+            conv.AddAttribute("strides", Dims{ tc.stride });
+            conv.AddAttribute("dilations", Dims{ tc.dil });
+            conv.AddAttribute("pads", Dims{ tc.pad, tc.pad });
+            conv.AddAttribute("group", static_cast<int>(tc.groups));
+            return std::make_pair(b.Build(), std::move(inits));
+        };
+        const TensorMap frame{
+            { "x", MakeTensor(tc.dtype, { 1, tc.w, tc.ic },
+             DeterministicValues(static_cast<size_t>(tc.w * tc.ic), 0.03125, 17, 8,
+             120 + static_cast<int>(idx))) }
+        };
+        GraphRunOutput base, opt;
+        {
+            ScopedKBlockingToggle off(false);
+            auto [g, inits] = make_g();
+            base            = RunAndInspect(std::move(g), frame, inits, 4, "conv_nd_mmt4d");
+            EXPECT_EQ(base.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+        }
+        {
+            ScopedKBlockingToggle on(true);
+            auto [g, inits] = make_g();
+            opt             = RunAndInspect(std::move(g), frame, inits, 4, "conv_nd_mmt4d");
+            if (tc.expect_kblock) {
+                EXPECT_NE(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "float1d case " << idx;
+                EXPECT_TRUE(opt.schedule.fused_im2col_kslice) << "float1d case " << idx;
+            } else {
+                EXPECT_EQ(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "small icg must stay None";
+            }
+        }
+        const double atol = (tc.dtype == kFloat16) ? 6e-2 : 1e-3;
+        const double rtol = (tc.dtype == kFloat16) ? 1e-2 : 1e-4;
+        ExpectTensorNear(opt.outputs.at("y"), tc.dtype, { 1, ow, tc.oc }, Values(base.outputs.at("y")), atol, rtol);
+    }
+
+    // 2. Conv1D INT8: covers BOTH `conv1d_direct_int8` (1x{3,5,7,11} s1 on K3/K1, d=1 & d=2, requant + dequant f32/f16)
+    //    AND `conv_nd_mmt4d_int8` (s=2 / kw=9 / icg < kb -> None).
+    struct Int81dCase {
+        int64_t    w, ic, oc, kw, stride, dil, pad;
+        DLDataType out_dt;
+        bool       expect_kblock;
+    };
+
+    const std::vector<Int81dCase> i8_cases = {
+        { 19,  1024, 64,  3,  1, 1, 1, kInt8,    true  }, // Direct1D 1x3 s1 requant
+        { 17,  1024, 64,  5,  1, 1, 2, kFloat32, true  }, // Direct1D 1x5 s1 dequant->f32
+        { 21,  1024, 64,  7,  1, 1, 3, kFloat16, true  }, // Direct1D 1x7 s1 dequant->f16
+        { 23,  1024, 64,  11, 1, 1, 5, kInt8,    true  }, // Direct1D 1x11 s1 requant
+        { 256, 4096, 128, 5,  1, 2, 4, kInt8,    true  }, // Direct1D (K3, SeqIC) / MMT4D (K1/host) d=2 requant
+        { 20,  512,  64,  3,  2, 1, 1, kInt8,    true  }, // MMT4D 1D s=2 requant
+        { 16,  4,    32,  3,  2, 1, 1, kInt8,    false }, // icg=4 < kb MUST stay None!
+    };
+    for (size_t idx = 0; idx < i8_cases.size(); ++idx) {
+        const auto &  tc       = i8_cases[idx];
+        const int64_t ow       = (tc.w + 2 * tc.pad - tc.dil * (tc.kw - 1) - 1) / tc.stride + 1;
+        const bool    fixed_kw = (tc.kw == 3 || tc.kw == 5 || tc.kw == 7 || tc.kw == 11);
+        const bool    direct   = fixed_kw && tc.stride == 1 && (k3 || (k1 && tc.dil == 1));
+        const char *  disp     = direct ? "conv1d_direct_int8" : "conv_nd_mmt4d_int8";
+        auto          make_g   = [&]() {
+            GraphBuilder b("conv1d_i8");
+            TensorMap    inits;
+            const bool   is_dq = (tc.out_dt != kInt8);
+            const Dims   xsh{ 1, tc.w, tc.ic }, ysh{ 1, ow, tc.oc }, wsh{ tc.oc, tc.ic, tc.kw };
+            b.AddInput("xq", xsh, kInt8);
+            AddInitializer(b, inits, "xs", kFloat32, {}, { 0.0625 });
+            AddInitializer(b, inits, "xz", kInt8, {}, { 3.0 });
+            AddInitializer(b, inits, "wq", kInt8, wsh,
+                                      DeterministicValues(static_cast<size_t>(tc.oc * tc.ic * tc.kw), 1.0, 11, 5,
+                                                          130 + static_cast<int>(idx)));
+            AddInitializer(b, inits, "ws", kFloat32, {}, { 0.03125 });
+            AddInitializer(b, inits, "wz", kInt8, {}, { 0.0 });
+            AddInitializer(b, inits, "bias", kFloat32, { tc.oc },
+                                      DeterministicValues(static_cast<size_t>(tc.oc), 0.125, 9, 4, 140 + static_cast<int>(idx)));
+            b.AddTensor("x", xsh, kFloat32);
+            b.AddTensor("w", wsh, kFloat32);
+            b.AddNode("dqx", "DequantizeLinear", { "xq", "xs", "xz" }, { "x" });
+            b.AddNode("dqw", "DequantizeLinear", { "wq", "ws", "wz" }, { "w" });
+            if (is_dq) {
+                if (tc.out_dt == kFloat16) {
+                    b.AddTensor("y32", ysh, kFloat32);
+                    b.AddOutput("y", ysh, kFloat16);
+                    auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "bias" }, { "y32" });
+                    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+                    conv.AddAttribute("kernel_shape", Dims{ tc.kw });
+                    conv.AddAttribute("strides", Dims{ tc.stride });
+                    conv.AddAttribute("dilations", Dims{ tc.dil });
+                    conv.AddAttribute("pads", Dims{ tc.pad, tc.pad });
+                    auto & cast = b.AddNode("cast", "Cast", { "y32" }, { "y" });
+                    cast.AddAttribute("to", static_cast<int>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
+                } else {
+                    b.AddOutput("y", ysh, kFloat32);
+                    auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "bias" }, { "y" });
+                    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+                    conv.AddAttribute("kernel_shape", Dims{ tc.kw });
+                    conv.AddAttribute("strides", Dims{ tc.stride });
+                    conv.AddAttribute("dilations", Dims{ tc.dil });
+                    conv.AddAttribute("pads", Dims{ tc.pad, tc.pad });
+                }
+            } else {
+                AddInitializer(b, inits, "ys", kFloat32, {}, { 0.5 });
+                AddInitializer(b, inits, "yz", kInt8, {}, { -5.0 });
+                b.AddTensor("y32", ysh, kFloat32);
+                b.AddOutput("y", ysh, kInt8);
+                auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "bias" }, { "y32" });
+                conv.OpDomain() = framework::kMSInternalNHWCDomain;
+                conv.AddAttribute("kernel_shape", Dims{ tc.kw });
+                conv.AddAttribute("strides", Dims{ tc.stride });
+                conv.AddAttribute("dilations", Dims{ tc.dil });
+                conv.AddAttribute("pads", Dims{ tc.pad, tc.pad });
+                b.AddNode("qy", "QuantizeLinear", { "y32", "ys", "yz" }, { "y" });
+            }
+            return std::make_pair(b.Build(), std::move(inits));
+        };
+        const TensorMap frame{
+            { "xq", MakeTensor(kInt8, { 1, tc.w, tc.ic },
+             DeterministicValues(static_cast<size_t>(tc.w * tc.ic), 1.0, 15, 7,
+             150 + static_cast<int>(idx))) }
+        };
+        GraphRunOutput base, opt;
+        {
+            ScopedKBlockingToggle off(false);
+            auto [g, inits] = make_g();
+            base            = RunAndInspect(std::move(g), frame, inits, 4, disp);
+            EXPECT_EQ(base.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+        }
+        {
+            ScopedKBlockingToggle on(true);
+            auto [g, inits] = make_g();
+            opt             = RunAndInspect(std::move(g), frame, inits, 4, disp);
+            if (tc.expect_kblock) {
+                EXPECT_NE(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None))
+                    << "i8 1D case " << idx << " (" << disp << ")";
+            } else {
+                EXPECT_EQ(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "small icg must stay None";
+            }
+        }
+        ExpectTensorNear(opt.outputs.at("y"), tc.out_dt, { 1, ow, tc.oc }, Values(base.outputs.at("y")), 0.0);
+    }
+}
+
+TEST(DenseKBlocking, Conv3dMmt4dFusedKSliceMatchesForcedNoneAndKeepsSmallIcgNone) {
+    using namespace core::dtype;
+
+    // 1. 3D Conv FP16 (3x3x3, pad=1, large K=27*128=3456) & FP32 (1x3x3, stride=(1,2,2), dil=(1,2,2)) & small icg<kb.
+    struct Conv3dFloatCase {
+        DLDataType dtype;
+        Dims       in_spatial, kernel, strides, dils, pads;
+        int64_t    ic, oc, groups;
+        bool       expect_kblock;
+    };
+
+    const std::vector<Conv3dFloatCase> f3d_cases = {
+        { kFloat16, { 4, 8, 8 }, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, 192, 192, 1, true  },
+        { kFloat32, { 2, 6, 6 }, { 1, 3, 3 }, { 1, 2, 2 }, { 1, 2, 2 }, { 0, 2, 2, 0, 2, 2 }, 256, 64,  1, true  },
+        { kFloat16, { 4, 8, 8 }, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, 384, 384, 2, true  },
+        { kFloat16, { 4, 5, 5 }, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, 3,   32,  1, false },
+    };
+    for (size_t idx = 0; idx < f3d_cases.size(); ++idx) {
+        const auto & tc = f3d_cases[idx];
+        Dims         out_sp(3);
+        for (int d = 0; d < 3; ++d) {
+            out_sp[d] =
+                (tc.in_spatial[d] + tc.pads[d] + tc.pads[d + 3] - tc.dils[d] * (tc.kernel[d] - 1) - 1) / tc.strides[d] +
+                1;
+        }
+        const int64_t icg = tc.ic / tc.groups;
+        const Dims    xsh{ 1, tc.in_spatial[0], tc.in_spatial[1], tc.in_spatial[2], tc.ic };
+        const Dims    ysh{ 1, out_sp[0], out_sp[1], out_sp[2], tc.oc };
+        const Dims    wsh{ tc.oc, icg, tc.kernel[0], tc.kernel[1], tc.kernel[2] };
+        const size_t  w_elems = static_cast<size_t>(tc.oc * icg * tc.kernel[0] * tc.kernel[1] * tc.kernel[2]);
+        const size_t  x_elems = static_cast<size_t>(tc.in_spatial[0] * tc.in_spatial[1] * tc.in_spatial[2] * tc.ic);
+        auto          make_g  = [&]() {
+            GraphBuilder b("conv3d_f");
+            TensorMap    inits;
+            b.AddInput("x", xsh, tc.dtype);
+            AddInitializer(b, inits, "w", tc.dtype, wsh,
+                                     DeterministicValues(w_elems, 0.015625, 13, 6, 200 + static_cast<int>(idx)));
+            AddInitializer(b, inits, "bias", tc.dtype, { tc.oc },
+                                     DeterministicValues(static_cast<size_t>(tc.oc), 0.125, 9, 4, 210 + static_cast<int>(idx)));
+            b.AddOutput("y", ysh, tc.dtype);
+            auto & conv     = b.AddNode("conv", "Conv", { "x", "w", "bias" }, { "y" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("kernel_shape", tc.kernel);
+            conv.AddAttribute("strides", tc.strides);
+            conv.AddAttribute("dilations", tc.dils);
+            conv.AddAttribute("pads", tc.pads);
+            conv.AddAttribute("group", static_cast<int>(tc.groups));
+            return std::make_pair(b.Build(), std::move(inits));
+        };
+        const TensorMap frame{
+            { "x",
+             MakeTensor(tc.dtype, xsh, DeterministicValues(x_elems, 0.03125, 15, 7, 220 + static_cast<int>(idx))) }
+        };
+        GraphRunOutput base, opt;
+        {
+            ScopedKBlockingToggle off(false);
+            auto [g, inits] = make_g();
+            base            = RunAndInspect(std::move(g), frame, inits, 4, "conv_nd_mmt4d");
+            EXPECT_EQ(base.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+        }
+        {
+            ScopedKBlockingToggle on(true);
+            auto [g, inits] = make_g();
+            opt             = RunAndInspect(std::move(g), frame, inits, 4, "conv_nd_mmt4d");
+            if (tc.expect_kblock) {
+                EXPECT_NE(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "conv3d case " << idx;
+                EXPECT_TRUE(opt.schedule.fused_im2col_kslice) << "conv3d case " << idx;
+            } else {
+                EXPECT_EQ(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "icg<kb must stay None";
+            }
+        }
+        const double atol = (tc.dtype == kFloat16) ? 6e-2 : 1e-3;
+        const double rtol = (tc.dtype == kFloat16) ? 1e-2 : 1e-4;
+        ExpectTensorNear(opt.outputs.at("y"), tc.dtype, ysh, Values(base.outputs.at("y")), atol, rtol);
+    }
+
+    // 2. 3D Conv INT8 requant (3x3x3, IC=384, OC=192 -> K=10368, im2col=2.53 MiB > L2, bit-exact parity vs forced None).
+    {
+        constexpr int64_t D = 4, H = 8, W = 8, IC = 384, OC = 192;
+        const Dims        xsh{ 1, D, H, W, IC }, ysh{ 1, D, H, W, OC }, wsh{ OC, IC, 3, 3, 3 };
+        auto              make_i8 = [&]() {
+            GraphBuilder b("conv3d_i8");
+            TensorMap    inits;
+            b.AddInput("xq", xsh, kInt8);
+            AddInitializer(b, inits, "xs", kFloat32, {}, { 0.05 });
+            AddInitializer(b, inits, "xz", kInt8, {}, { 2.0 });
+            AddInitializer(b, inits, "wq", kInt8, wsh,
+                                        DeterministicValues(static_cast<size_t>(OC * IC * 27), 1.0, 11, 5, 230));
+            AddInitializer(b, inits, "ws", kFloat32, {}, { 0.04 });
+            AddInitializer(b, inits, "wz", kInt8, {}, { 0.0 });
+            AddInitializer(b, inits, "ys", kFloat32, {}, { 0.5 });
+            AddInitializer(b, inits, "yz", kInt8, {}, { -3.0 });
+            b.AddTensor("x", xsh, kFloat32);
+            b.AddTensor("w", wsh, kFloat32);
+            b.AddTensor("y", ysh, kFloat32);
+            b.AddOutput("yq", ysh, kInt8);
+            b.AddNode("dqx", "DequantizeLinear", { "xq", "xs", "xz" }, { "x" });
+            b.AddNode("dqw", "DequantizeLinear", { "wq", "ws", "wz" }, { "w" });
+            auto & conv     = b.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("kernel_shape", Dims{ 3, 3, 3 });
+            conv.AddAttribute("pads", Dims{ 1, 1, 1, 1, 1, 1 });
+            b.AddNode("qy", "QuantizeLinear", { "y", "ys", "yz" }, { "yq" });
+            return std::make_pair(b.Build(), std::move(inits));
+        };
+        const TensorMap frame{
+            { "xq", MakeTensor(kInt8, xsh, DeterministicValues(static_cast<size_t>(D * H * W * IC), 1.0, 15, 7, 231)) }
+        };
+        GraphRunOutput base, opt;
+        {
+            ScopedKBlockingToggle off(false);
+            auto [g, inits] = make_i8();
+            base            = RunAndInspect(std::move(g), frame, inits, 4, "conv_nd_mmt4d_int8");
+        }
+        {
+            ScopedKBlockingToggle on(true);
+            auto [g, inits] = make_i8();
+            opt             = RunAndInspect(std::move(g), frame, inits, 4, "conv_nd_mmt4d_int8");
+            EXPECT_NE(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+            EXPECT_TRUE(opt.schedule.fused_im2col_kslice);
+        }
+        ExpectTensorNear(opt.outputs.at("yq"), kInt8, ysh, Values(base.outputs.at("yq")), 0.0);
     }
 }
 

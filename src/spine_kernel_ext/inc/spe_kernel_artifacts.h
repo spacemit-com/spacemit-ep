@@ -444,6 +444,7 @@ SpeKernelNs SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget arch,
                                              std::type_index out_type,
                                              uint64_t        epilogue);
 SpeKernelNs SelectSpeIm2colPackKSlice2dNs(SpeKernelTarget arch, int dtype, int mb, int kb);
+SpeKernelNs SelectSpeIm2colPackKSlice3dNs(SpeKernelTarget arch, int dtype, int mb, int kb);
 
 // Init/Prepare run on the host (GP) cores, which lack the IME1/IME2 instructions
 // the forward tiles use. Derive a host-safe arch (drop the IME bits, report the

@@ -292,4 +292,4 @@ INT8 REQUANT 和 FP16/FP32 DEQUANT 语义见 [MV 约定](scalar.md#int8-mv)。
 ## 稠密 K 分块与融合 Im2col 打包
 
 - `spe_mmt4d_kchunk_acc` 与全原生 RVV `spe_dense_epilogue_finalize` 采用 `PackedPtr` 接口导出 `perm_inner=true` 的 FP32 `m4n16k8`/`m8n16k8`/`m8n32k8` 与 FP16 `m4n16k8`/`m8n16k8` 行优先累加块实现（动态 VL 兼容 VLEN256~1024，支持 `NONE`/`ADD_BIAS`/`ADD_BIAS_MINMAXCLIP` 及 `out_rhs != nullptr` 时的原地/非原地残差加，零栈缓冲）。
-- `spe_im2col_pack_kslice_2d` 按等宽字节存储视图（4B/2B/1B）共享实现，直接从 NHWC 融合切片打包任意 2D 卷积的 `[k_begin, k_begin + k_count)`，无坐标或填充栈缓冲，消除整矩阵 im2col DDR 工作区。详见 [OKF 稠密 K 分块内核](../okf-helper/references/nn.md#dense-k-blocking-and-split-k-kernels)。
+- `spe_im2col_pack_kslice_2d` 与 `spe_im2col_pack_kslice_3d` 按等宽字节存储视图（4B/2B/1B）共享实现，直接从 1D NWC / 2D NHWC / 3D NDHWC 融合切片打包任意 1D/2D/3D 卷积的 `[k_begin, k_begin + k_count)`，无坐标或填充栈缓冲，消除整矩阵 im2col DDR 工作区。详见 [OKF 稠密 K 分块内核](../okf-helper/references/nn.md#dense-k-blocking-and-split-k-kernels)。

@@ -321,27 +321,44 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
                                 int64_t                  a_chunk_panel_bytes,
                                 double                   per_a_bytes,
                                 double                   per_b_bytes) const {
-        const int64_t k_align      = fixed.k_align;
-        const int64_t m_blocks     = fixed.m_blocks;
-        const int64_t n_blocks     = fixed.n_blocks;
-        const int64_t k_blocks     = fixed.k_blocks;
-        const int64_t split_k      = std::max<int64_t>(1, cfg.split_k);
-        const int64_t per_m_blocks = detail::CeilDivide(m_blocks, cfg.m_thread);
-        const int64_t per_n_blocks = detail::CeilDivide(n_blocks, cfg.n_thread);
+        const int64_t k_align  = fixed.k_align;
+        const int64_t m_blocks = fixed.m_blocks;
+        const int64_t n_blocks = fixed.n_blocks;
+        const int64_t k_blocks = fixed.k_blocks;
+        const int64_t split_k  = std::max<int64_t>(1, cfg.split_k);
+        const int64_t macro_mc =
+            (split_k > 1 && cfg.m_macro > 0) ? std::min(m_blocks, detail::CeilDivide(cfg.m_macro, mb)) : m_blocks;
+        const int64_t macro_nc =
+            (split_k > 1 && cfg.n_macro > 0) ? std::min(n_blocks, detail::CeilDivide(cfg.n_macro, nb)) : n_blocks;
+        const int64_t m_macros         = detail::CeilDivide(m_blocks, macro_mc);
+        const int64_t n_macros         = detail::CeilDivide(n_blocks, macro_nc);
+        const int64_t num_macros       = Multiply(m_macros, n_macros);
+        const int64_t per_m_blocks_mac = detail::CeilDivide(macro_mc, cfg.m_thread);
+        const int64_t per_n_blocks_mac = detail::CeilDivide(macro_nc, cfg.n_thread);
+        const int64_t tail_mc          = m_blocks - (m_macros - 1) * macro_mc;
+        const int64_t tail_nc          = n_blocks - (n_macros - 1) * macro_nc;
+        const int64_t per_m_blocks =
+            Multiply(m_macros - 1, per_m_blocks_mac) + detail::CeilDivide(tail_mc, cfg.m_thread);
+        const int64_t per_n_blocks =
+            Multiply(n_macros - 1, per_n_blocks_mac) + detail::CeilDivide(tail_nc, cfg.n_thread);
         const int64_t per_k_blocks = detail::CeilDivide(k_blocks, split_k);
         const int64_t per_m        = Multiply(per_m_blocks, mb);
         const int64_t per_n        = Multiply(per_n_blocks, nb);
         const int64_t per_k        = std::min(k_, Multiply(per_k_blocks, k_align));
-        const int64_t active_m     = detail::CeilDivide(m_blocks, per_m_blocks);
-        const int64_t active_n     = detail::CeilDivide(n_blocks, per_n_blocks);
+        const int64_t active_m     = detail::CeilDivide(macro_mc, per_m_blocks_mac);
+        const int64_t active_n     = detail::CeilDivide(macro_nc, per_n_blocks_mac);
         // Runtime GetDenseWorkerRange uses balanced PartitionStart(k_blocks, k_tid, split_k),
         // so every split gets >= 1 block whenever split_k <= k_blocks.
         const int64_t active_k     = std::min(k_blocks, split_k);
         const int64_t active_total = active_m * active_n * active_k;
-        const int64_t m_loops      = detail::CeilDivide(per_m, cfg.m_tile);
-        const int64_t n_loops      = detail::CeilDivide(per_n, cfg.n_tile);
-        const int64_t m_panels     = detail::CeilDivide(cfg.m_tile, mb);
-        const int64_t n_panels     = detail::CeilDivide(cfg.n_tile, nb);
+        const int64_t m_loops_mac  = detail::CeilDivide(Multiply(per_m_blocks_mac, mb), cfg.m_tile);
+        const int64_t n_loops_mac  = detail::CeilDivide(Multiply(per_n_blocks_mac, nb), cfg.n_tile);
+        const int64_t m_loops      = Multiply(m_macros - 1, m_loops_mac) +
+                                detail::CeilDivide(Multiply(detail::CeilDivide(tail_mc, cfg.m_thread), mb), cfg.m_tile);
+        const int64_t n_loops = Multiply(n_macros - 1, n_loops_mac) +
+                                detail::CeilDivide(Multiply(detail::CeilDivide(tail_nc, cfg.n_thread), nb), cfg.n_tile);
+        const int64_t m_panels = detail::CeilDivide(cfg.m_tile, mb);
+        const int64_t n_panels = detail::CeilDivide(cfg.n_tile, nb);
 
         const int64_t k_tile       = std::min(per_k, std::max(k_align, cfg.k_tile));
         const int64_t num_k_chunks = detail::CeilDivide(per_k, k_tile);
@@ -412,14 +429,18 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
         // Loop order is outer (mi, ni) -> inner k_chunk:
         // A is packed once per (mi, ni, k_chunk) => pack_a_passes = n_loops.
         // B is copied once per (mi, ni, k_chunk) => b_tcm_copies = m_loops.
-        const int64_t pack_a_passes = n_loops;
-        const int64_t b_tcm_copies  = m_loops;
-        const bool    per_a_fits_l2 = per_a_bytes <= static_cast<double>(a_l2_budget);
-        const bool    per_b_fits_l2 = per_b_bytes <= static_cast<double>(b_l2_budget);
-        const int64_t a_dram_passes = ((n_loops == 1 || per_a_fits_l2) ? 1 : n_loops) * inner_a_mult;
-        const int64_t b_dram_passes = ((m_loops == 1 || per_b_fits_l2) ? 1 : m_loops) * inner_b_mult;
-        const int64_t a_l2_passes   = (n_loops == 1 || a_fits_l1) ? 1 : n_loops;
-        const int64_t b_l2_passes   = ((m_loops == 1 && b_fits_l1) ? 1 : m_loops) * inner_b_l1;
+        // Across outer N-loops (or N-macros), A only stays resident in shared L2 if
+        // the streaming B footprint per N-loop does not evict it (and symmetrically for B).
+        const int64_t pack_a_passes       = n_loops;
+        const int64_t b_tcm_copies        = m_loops;
+        const double  b_stream_per_n_loop = per_b_bytes / static_cast<double>(std::max<int64_t>(1, n_loops));
+        const double  a_stream_per_m_loop = per_a_bytes / static_cast<double>(std::max<int64_t>(1, m_loops));
+        const bool    per_a_fits_l2       = (per_a_bytes + b_stream_per_n_loop) <= static_cast<double>(a_l2_budget);
+        const bool    per_b_fits_l2       = (per_b_bytes + a_stream_per_m_loop) <= static_cast<double>(b_l2_budget);
+        const int64_t a_dram_passes       = ((n_loops == 1 || per_a_fits_l2) ? 1 : n_loops) * inner_a_mult;
+        const int64_t b_dram_passes       = ((m_loops == 1 || per_b_fits_l2) ? 1 : m_loops) * inner_b_mult;
+        const int64_t a_l2_passes         = (n_loops == 1 || a_fits_l1) ? 1 : n_loops;
+        const int64_t b_l2_passes         = ((m_loops == 1 && b_fits_l1) ? 1 : m_loops) * inner_b_l1;
 
         const double eff_ddr_bw  = std::min(ddr_bw, static_cast<double>(active_total) * kPerCoreDdrShare * ddr_bw);
         // Fused im2col K-slice performs scattered NHWC gather (degrading under Split-K as all
@@ -483,32 +504,44 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
                             pack_a_time + tcm_time + acc_time + dispatch_time;
 
         // Split-K Phase 2: barrier + parallel partial write/read + reduction.
+        // Under tiled Split-K (`num_macros > 1`), double-buffered L2-sized partials
+        // keep 1 barrier per macro-block with zero WAR race while bounding workspace.
         if (split_k > 1) {
-            const int64_t total_out_acc_tiles =
-                Multiply(Multiply(m_blocks, std::max<int64_t>(1, options_.acc_tiles_per_m_block)), n_blocks);
-            const int64_t per_split_bytes = Align(Multiply(total_out_acc_tiles, options_.acc_tile_bytes));
-            const int64_t partials_bytes  = Multiply(split_k, per_split_bytes);
-            if (partials_bytes > options_.split_k_partials_budget) {
+            const int64_t acc_tiles_per_m = std::max<int64_t>(1, options_.acc_tiles_per_m_block);
+            const int64_t macro_out_tiles = Multiply(Multiply(macro_mc, acc_tiles_per_m), macro_nc);
+            const int64_t macro_per_split = Align(Multiply(macro_out_tiles, options_.acc_tile_bytes));
+            const int64_t macro_buf_bytes = Multiply(split_k, macro_per_split);
+            const int64_t phys_partials   = Multiply(num_macros > 1 ? int64_t{ 2 } : int64_t{ 1 }, macro_buf_bytes);
+            if (phys_partials > options_.split_k_partials_budget) {
                 return {};
             }
+            const int64_t total_out_acc_tiles = Multiply(Multiply(m_blocks, acc_tiles_per_m), n_blocks);
+            const int64_t logical_partials =
+                Multiply(split_k, Align(Multiply(total_out_acc_tiles, options_.acc_tile_bytes)));
             // context->sync() synchronizes all `threads_` workers in the team.
             const int64_t total_clusters = detail::CeilDivide(threads_, cores_per_cl);
             const double  barrier_sec =
                 (total_clusters > 1) ? profile_.cross_cluster_barrier_sec : profile_.intra_cluster_barrier_sec;
-            const int64_t active_clusters       = detail::CeilDivide(active_total, cores_per_cl);
-            const bool    partials_in_single_l2 = (active_clusters == 1) && (partials_bytes <= l2_usable / 2);
-            const double  partial_bw            = partials_in_single_l2 ? cluster_l2_bw : ddr_bw;
-            // Write partials in Phase 1 + read partials in Phase 2.
-            const double  partial_io_time = (2.0 * static_cast<double>(partials_bytes)) / std::max(1.0, partial_bw);
-            const double  reduce_ops      = static_cast<double>(partials_bytes / 4);
-            const double  reduce_time =
+            const int64_t active_clusters = detail::CeilDivide(active_total, cores_per_cl);
+            const bool    partials_in_single_l2 =
+                (active_clusters == 1) &&
+                (num_macros > 1 ? (phys_partials <= l2_usable) : (macro_buf_bytes <= l2_usable / 2));
+            const bool partials_in_cross_l2 = (active_clusters > 1) && (num_macros > 1) && (phys_partials <= l2_usable);
+            const double partial_bw         = partials_in_single_l2 ? cluster_l2_bw :
+                                              partials_in_cross_l2  ? (0.5 * cluster_l2_bw) :
+                                                                      ddr_bw;
+            // Write partials in Phase 1 + read partials in Phase 2 across all macro-blocks.
+            const double partial_io_time    = (2.0 * static_cast<double>(logical_partials)) / std::max(1.0, partial_bw);
+            const double reduce_ops         = static_cast<double>(logical_partials / 4);
+            const double reduce_time =
                 reduce_ops / (static_cast<double>(threads_) * std::max(1.0, profile_.per_core_flops_per_sec));
             const double finalize_dispatch =
-                static_cast<double>(detail::CeilDivide(total_out_acc_tiles, threads_)) * kChunkDispatchSec;
-            // Account for Phase-1 sync barrier plus fixed Phase-2 reduction launch/join overhead.
+                static_cast<double>(Multiply(num_macros, detail::CeilDivide(macro_out_tiles, threads_))) *
+                kChunkDispatchSec;
+            // Account for Phase-1 sync barrier plus fixed Phase-2 reduction launch/join per macro-block.
             constexpr double kSplitKPhase2LaunchSec = 3.0e-6;
-            total_cost +=
-                barrier_sec + kSplitKPhase2LaunchSec + std::max(partial_io_time, reduce_time) + finalize_dispatch;
+            total_cost += static_cast<double>(num_macros) * (barrier_sec + kSplitKPhase2LaunchSec) +
+                          std::max(partial_io_time, reduce_time) + finalize_dispatch;
         }
 
         const int64_t used       = std::max({ a_in_tcm ? placement.a_offset + a_chunk_bytes : int64_t{ 0 },
@@ -797,14 +830,20 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
     };
 
     auto eval_k_grid = [&](int64_t mt, int64_t nt, int64_t sk, DenseKMode mode, int64_t per_k,
-                           const std::vector<int64_t> & k_cands) {
-        const int64_t per_m = Multiply(detail::CeilDivide(m_blocks, mt), mb);
-        const int64_t per_n = Multiply(detail::CeilDivide(n_blocks, nt), nb);
+                           const std::vector<int64_t> & k_cands, int64_t m_macro = 0, int64_t n_macro = 0) {
+        const int64_t macro_mc =
+            (sk > 1 && m_macro > 0) ? std::min(m_blocks, detail::CeilDivide(m_macro, mb)) : m_blocks;
+        const int64_t macro_nc =
+            (sk > 1 && n_macro > 0) ? std::min(n_blocks, detail::CeilDivide(n_macro, nb)) : n_blocks;
+        const int64_t per_m_cap = Multiply(detail::CeilDivide(macro_mc, mt), mb);
+        const int64_t per_n_cap = Multiply(detail::CeilDivide(macro_nc, nt), nb);
+        const int64_t per_m     = Multiply(detail::CeilDivide(m_blocks, mt), mb);
+        const int64_t per_n     = Multiply(detail::CeilDivide(n_blocks, nt), nb);
         for (const int64_t ki : k_cands) {
             const int64_t k_tile              = std::min(per_k, std::max(k_align, ki));
             const int64_t a_chunk_panel_bytes = impl_->tile_a_to_tcm_size_(mb, k_tile);
-            const auto &  m_cands = get_cached_tiles(a_cands_cache, mb, per_m, ki, impl_->tile_a_to_tcm_size_);
-            const auto &  n_cands = get_cached_tiles(b_cands_cache, nb, per_n, ki, impl_->tile_b_to_tcm_size_);
+            const auto &  m_cands = get_cached_tiles(a_cands_cache, mb, per_m_cap, ki, impl_->tile_a_to_tcm_size_);
+            const auto &  n_cands = get_cached_tiles(b_cands_cache, nb, per_n_cap, ki, impl_->tile_b_to_tcm_size_);
 
             a_tile_bytes_buf.resize(m_cands.size());
             per_a_bytes_buf.resize(m_cands.size());
@@ -832,7 +871,7 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
             }
             for (size_t i = 0; i < m_cands.size(); ++i) {
                 for (size_t j = 0; j < n_cands.size(); ++j) {
-                    MatMulTileConfig cand{ m_cands[i], n_cands[j], ki, mt, nt, sk, mode, false };
+                    MatMulTileConfig cand{ m_cands[i], n_cands[j], ki, mt, nt, sk, mode, false, m_macro, n_macro };
                     const auto       eval =
                         impl_->EvaluateKChunked(cand, mb, nb, kchunk_fixed, a_tile_bytes_buf[i], b_tile_bytes_buf[j],
                                                 a_chunk_panel_bytes, per_a_bytes_buf[i], per_b_bytes_buf[j]);
@@ -854,11 +893,15 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
         }
     }
 
-    // 3. Evaluate `SplitK` mode (split_k >= 2, mt * nt * split_k <= threads_).
+    // 3. Evaluate `SplitK` mode (split_k >= 2, mt * nt * split_k <= threads_),
+    //    competing single-shot full-(M,N) Split-K against double-buffered L2-resident
+    //    tiled Split-K macro-blocks `(m_macro, n_macro)`.
     if (impl_->options_.allow_split_k && impl_->options_.acc_tile_bytes > 0 && threads_ >= 2 && k_blocks >= 2) {
-        const int64_t total_out_acc_tiles =
-            Multiply(Multiply(m_blocks, std::max<int64_t>(1, impl_->options_.acc_tiles_per_m_block)), n_blocks);
-        const int64_t per_split_bytes = Align(Multiply(total_out_acc_tiles, impl_->options_.acc_tile_bytes));
+        const int64_t acc_tiles_per_m     = std::max<int64_t>(1, impl_->options_.acc_tiles_per_m_block);
+        const int64_t total_out_acc_tiles = Multiply(Multiply(m_blocks, acc_tiles_per_m), n_blocks);
+        const int64_t per_split_bytes     = Align(Multiply(total_out_acc_tiles, impl_->options_.acc_tile_bytes));
+        const int64_t tile_stride_unit    = Multiply(acc_tiles_per_m, impl_->options_.acc_tile_bytes);
+        const int64_t tiled_buf_target = std::min(impl_->l2_usable_ / 2, impl_->options_.split_k_partials_budget / 2);
 
         struct Grid3D {
             int64_t mt, nt, sk;
@@ -869,7 +912,12 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
             if (mt <= 0 || nt <= 0 || sk < 2 || sk > k_blocks || mt * nt * sk > threads_) {
                 return;
             }
-            if (per_split_bytes <= 0 || sk > impl_->options_.split_k_partials_budget / per_split_bytes) {
+            const bool fits_single =
+                per_split_bytes > 0 && sk <= impl_->options_.split_k_partials_budget / per_split_bytes;
+            const bool fits_tiled =
+                impl_->options_.allow_tiled_split_k && tile_stride_unit > 0 &&
+                tiled_buf_target >= Multiply(Multiply(sk, std::max(threads_, Multiply(mt, nt))), tile_stride_unit);
+            if (!fits_single && !fits_tiled) {
                 return;
             }
             for (const auto & g : split_grids) {
@@ -898,10 +946,85 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
             }
         }
 
+        constexpr int64_t kMaxTiledMacros = 16;
         for (const auto & g : split_grids) {
-            const int64_t k_per_split = std::min(k_, Multiply(detail::CeilDivide(k_blocks, g.sk), k_align));
-            const auto    k_cands     = collect_k_tiles(k_per_split, /*include_full=*/true);
-            eval_k_grid(g.mt, g.nt, g.sk, DenseKMode::SplitK, k_per_split, k_cands);
+            const int64_t k_per_split   = std::min(k_, Multiply(detail::CeilDivide(k_blocks, g.sk), k_align));
+            const auto    k_cands       = collect_k_tiles(k_per_split, /*include_full=*/true);
+            const int64_t full_partials = Multiply(g.sk, per_split_bytes);
+            if (per_split_bytes > 0 && g.sk <= impl_->options_.split_k_partials_budget / per_split_bytes) {
+                eval_k_grid(g.mt, g.nt, g.sk, DenseKMode::SplitK, k_per_split, k_cands, 0, 0);
+            }
+            if (impl_->options_.allow_tiled_split_k && full_partials > tiled_buf_target && tile_stride_unit > 0) {
+                const int64_t max_macro_tiles = tiled_buf_target / Multiply(g.sk, tile_stride_unit);
+                const int64_t min_macro_tiles = std::max(threads_, Multiply(g.mt, g.nt));
+                if (max_macro_tiles >= min_macro_tiles) {
+                    std::vector<std::pair<int64_t, int64_t>> macro_cands;
+                    auto                                     add_macro = [&](int64_t mc_blk, int64_t nc_blk) {
+                        if (mc_blk <= 0 || nc_blk <= 0) {
+                            return;
+                        }
+                        mc_blk = std::min(mc_blk, m_blocks);
+                        nc_blk = std::min(nc_blk, n_blocks);
+                        if (mc_blk == m_blocks && nc_blk == n_blocks) {
+                            return;
+                        }
+                        if (Multiply(mc_blk, nc_blk) < min_macro_tiles || Multiply(mc_blk, nc_blk) > max_macro_tiles) {
+                            return;
+                        }
+                        const int64_t nm =
+                            Multiply(detail::CeilDivide(m_blocks, mc_blk), detail::CeilDivide(n_blocks, nc_blk));
+                        if (nm < 2 || nm > kMaxTiledMacros) {
+                            return;
+                        }
+                        const std::pair<int64_t, int64_t> pair{ Multiply(mc_blk, mb), Multiply(nc_blk, nb) };
+                        if (std::find(macro_cands.begin(), macro_cands.end(), pair) == macro_cands.end()) {
+                            macro_cands.push_back(pair);
+                        }
+                    };
+                    // 1. Tile along N (preserves 1x B reads, great when M is small and N is large).
+                    if (m_blocks <= max_macro_tiles) {
+                        const int64_t nc_raw = max_macro_tiles / m_blocks;
+                        const int64_t nc_aln = (nc_raw / g.nt) * g.nt;
+                        add_macro(m_blocks, nc_aln);
+                        if (nc_aln > 0) {
+                            const int64_t nm_min = detail::CeilDivide(n_blocks, nc_aln);
+                            const int64_t nc_bal =
+                                detail::CeilDivide(detail::CeilDivide(n_blocks, nm_min), g.nt) * g.nt;
+                            add_macro(m_blocks, nc_bal);
+                        }
+                        if (nc_aln >= 2 * g.nt) {
+                            add_macro(m_blocks, ((nc_aln / 2) / g.nt) * g.nt);
+                        }
+                    }
+                    // 2. Tile along M (preserves 1x A packing, great when M is large and N is small).
+                    if (n_blocks <= max_macro_tiles) {
+                        const int64_t mc_raw = max_macro_tiles / n_blocks;
+                        const int64_t mc_aln = (mc_raw / g.mt) * g.mt;
+                        add_macro(mc_aln, n_blocks);
+                        if (mc_aln > 0) {
+                            const int64_t mm_min = detail::CeilDivide(m_blocks, mc_aln);
+                            const int64_t mc_bal =
+                                detail::CeilDivide(detail::CeilDivide(m_blocks, mm_min), g.mt) * g.mt;
+                            add_macro(mc_bal, n_blocks);
+                        }
+                        if (mc_aln >= 2 * g.mt) {
+                            add_macro(((mc_aln / 2) / g.mt) * g.mt, n_blocks);
+                        }
+                    }
+                    // 3. Balanced 2D macro-block when both M and N exceed 1D budget.
+                    if (macro_cands.empty()) {
+                        const int64_t target_mc = std::max(
+                            g.mt,
+                            (static_cast<int64_t>(std::sqrt(static_cast<double>(max_macro_tiles))) / g.mt) * g.mt);
+                        const int64_t mc_aln = std::min(m_blocks, target_mc);
+                        const int64_t nc_aln = ((max_macro_tiles / std::max<int64_t>(1, mc_aln)) / g.nt) * g.nt;
+                        add_macro(mc_aln, nc_aln);
+                    }
+                    for (const auto & [mm, nm] : macro_cands) {
+                        eval_k_grid(g.mt, g.nt, g.sk, DenseKMode::SplitK, k_per_split, k_cands, mm, nm);
+                    }
+                }
+            }
         }
     }
 
@@ -916,6 +1039,10 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
     const bool use_k_mode = found_k && (!found_none || best_k_cost < kKModeHysteresis * none_compare_cost);
     if (use_k_mode) {
         tile_config = best_k_cfg;
+        if (tile_config.k_mode == DenseKMode::SplitK) {
+            tile_config.m_macro = (tile_config.m_macro > 0 && tile_config.m_macro < m_) ? tile_config.m_macro : m_;
+            tile_config.n_macro = (tile_config.n_macro > 0 && tile_config.n_macro < n_) ? tile_config.n_macro : n_;
+        }
     } else if (found_none) {
         tile_config = best_none_cfg;
     } else {

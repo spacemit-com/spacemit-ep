@@ -32,6 +32,7 @@ using cinn::backends::kSpeKernelRvv;
 using cinn::backends::SelectSpeDenseEpilogueFinalizeNs;
 using cinn::backends::SelectSpeDirectConv2dKChunkAccNs;
 using cinn::backends::SelectSpeIm2colPackKSlice2dNs;
+using cinn::backends::SelectSpeIm2colPackKSlice3dNs;
 using cinn::backends::SelectSpeMmt4dKChunkAccNs;
 using cinn::backends::SpeKernelArch;
 using cinn::backends::SpeKernelDType;
@@ -209,6 +210,149 @@ std::vector<T> SliceDirectFeatureKChunk(const std::vector<T> & feat_packed,
     return out;
 }
 
+template <typename T>
+void PackDirectConv1xNInputs(const std::vector<T> & feat_wc,
+                             const std::vector<T> & w_owi,
+                             int64_t                ow,
+                             int64_t                kw,
+                             int64_t                ic,
+                             int64_t                oc,
+                             int64_t                mb,
+                             int64_t                nb,
+                             int64_t                kb,
+                             std::vector<T> &       feat_packed,
+                             std::vector<T> &       w_packed,
+                             int64_t &              wtiles_out) {
+    const int64_t iw        = ow + kw - 1;
+    const int64_t kc        = ic / kb;
+    const int64_t out_wt    = (ow + mb - 1) / mb;
+    const int64_t lookahead = (kw - 1 + mb - 1) / mb;
+    const int64_t wtiles    = out_wt + lookahead;
+    const int64_t nc        = (oc + nb - 1) / nb;
+    wtiles_out              = wtiles;
+    feat_packed.assign(static_cast<size_t>(wtiles * kc * mb * kb), T{ 0 });
+    for (int64_t wt = 0; wt < wtiles; ++wt) {
+        for (int64_t kci = 0; kci < kc; ++kci) {
+            for (int64_t mr = 0; mr < mb; ++mr) {
+                const int64_t iw_i = wt * mb + mr;
+                if (iw_i >= iw) {
+                    continue;
+                }
+                for (int64_t kr = 0; kr < kb; ++kr) {
+                    feat_packed[static_cast<size_t>(((wt * kc + kci) * mb + mr) * kb + kr)] =
+                        feat_wc[static_cast<size_t>(iw_i * ic + kci * kb + kr)];
+                }
+            }
+        }
+    }
+    w_packed.assign(static_cast<size_t>(nc * kc * kw * nb * kb), T{ 0 });
+    for (int64_t nci = 0; nci < nc; ++nci) {
+        for (int64_t kci = 0; kci < kc; ++kci) {
+            for (int64_t kwi = 0; kwi < kw; ++kwi) {
+                for (int64_t nr = 0; nr < nb; ++nr) {
+                    const int64_t oc_i = nci * nb + nr;
+                    if (oc_i >= oc) {
+                        continue;
+                    }
+                    for (int64_t kr = 0; kr < kb; ++kr) {
+                        w_packed[static_cast<size_t>((((nci * kc + kci) * kw + kwi) * nb + nr) * kb + kr)] =
+                            w_owi[static_cast<size_t>((oc_i * kw + kwi) * ic + kci * kb + kr)];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int64_t MB, int64_t NB, int64_t KB, typename Runner>
+void VerifyDirectConv1xNI8(uint64_t                     arch,
+                           SpeKernelArch                expected_arch,
+                           const std::vector<int64_t> & widths,
+                           Runner &&                    run_fn) {
+    for (int64_t kw : { int64_t{ 3 }, int64_t{ 5 }, int64_t{ 7 }, int64_t{ 11 } }) {
+        const auto acc_art = get_spe_direct_conv2d_kchunk_acc_function(
+            arch, typeid(std::tuple<ConstPackedPtr<int8_t, Tile2D<MB, KB>>, ConstPackedPtr<int8_t, Tile2D<NB, KB>>>),
+            { 1, static_cast<int>(kw) }, { 1, 1 });
+        ASSERT_NE(acc_art.fn, nullptr) << "kw=" << kw;
+        EXPECT_EQ(acc_art.arch, static_cast<uint8_t>(expected_arch)) << "kw=" << kw;
+        const auto fin_art = get_spe_dense_epilogue_finalize_function(
+            arch, acc_art.acc_type, typeid(PackedPtr<int32_t, Tile2D<1, 1>>), EPILOGUE_TYPE_NONE);
+        ASSERT_NE(fin_art.fn, nullptr) << "kw=" << kw;
+
+        for (int64_t W : widths) {
+            constexpr int64_t OC     = NB + 5;
+            const int64_t     kc     = 6;
+            const int64_t     IC     = kc * KB;
+            const int64_t     iw     = W + kw - 1;
+            const int64_t     out_wt = (W + MB - 1) / MB;
+            const int64_t     nc     = (OC + NB - 1) / NB;
+
+            std::vector<int8_t> feat_wc(static_cast<size_t>(iw * IC)), w_owi(static_cast<size_t>(OC * kw * IC));
+            for (size_t i = 0; i < feat_wc.size(); ++i) {
+                feat_wc[i] = static_cast<int8_t>(static_cast<int>((i * 5 + kw) % 19) - 9);
+            }
+            for (size_t i = 0; i < w_owi.size(); ++i) {
+                w_owi[i] = static_cast<int8_t>(static_cast<int>((i * 7 + kw * 3) % 17) - 8);
+            }
+            std::vector<int32_t> cols_sum(static_cast<size_t>(nc * NB), 0);
+            for (int64_t oc = 0; oc < OC; ++oc) {
+                cols_sum[static_cast<size_t>(oc)] = static_cast<int32_t>((oc % 7) * 11 - 21);
+            }
+            std::vector<int8_t> feat_packed, w_packed;
+            int64_t             wtiles = 0;
+            PackDirectConv1xNInputs(feat_wc, w_owi, W, kw, IC, OC, MB, NB, KB, feat_packed, w_packed, wtiles);
+
+            const int64_t                tile_bytes   = acc_art.acc_tile_bytes;
+            const std::array<int64_t, 3> acc_stride   = { out_wt * nc * tile_bytes, nc * tile_bytes, tile_bytes };
+            const int64_t                split_stride = out_wt * nc * tile_bytes;
+            const std::array<int64_t, 3> splits       = { 1, 2, 3 };
+            std::vector<uint8_t>         partials(static_cast<size_t>(splits.size() * split_stride), 0);
+            std::vector<uint8_t>         seq_acc(static_cast<size_t>(split_stride), 0xCD);
+            spe_epilogue_params_t<float> ep{};
+            ep.parameters.MMT4D.cols_sum          = cols_sum.data();
+            ep.parameters.MMT4D.cols_sum_stride_0 = NB * 4;
+            std::vector<int32_t> got_split(static_cast<size_t>(W * OC), 0), got_seq(static_cast<size_t>(W * OC), 0);
+
+            run_fn([&]() {
+                int64_t k_off = 0;
+                for (size_t s = 0; s < splits.size(); ++s) {
+                    const int64_t kc_l = splits[s];
+                    auto          f_c  = SliceDirectFeatureKChunk(feat_packed, 1, wtiles, kc, k_off, kc_l, MB, KB);
+                    auto          w_c  = SlicePackedKChunk(w_packed, nc, kc, k_off, kc_l, kw * NB * KB);
+                    const std::array<int64_t, 3> f_st = { wtiles * kc_l * MB * KB, kc_l * MB * KB, MB * KB };
+                    const std::array<int64_t, 4> w_st = { kc_l * kw * NB * KB, kw * NB * KB, kw * NB * KB, NB * KB };
+                    acc_art.fn(f_c.data(), f_st, w_c.data(), w_st,
+                               partials.data() + static_cast<int64_t>(s) * split_stride, acc_stride, 1, W, OC, kc_l,
+                               true);
+                    acc_art.fn(f_c.data(), f_st, w_c.data(), w_st, seq_acc.data(), acc_stride, 1, W, OC, kc_l, s == 0);
+                    k_off += kc_l;
+                }
+                fin_art.fn(partials.data(), { acc_stride[1], acc_stride[2] }, split_stride,
+                           static_cast<int64_t>(splits.size()), nullptr, { 0, 0 }, got_split.data(),
+                           { MB * OC * 4, OC * 4 }, W, OC, 0, 0, &ep);
+                fin_art.fn(seq_acc.data(), { acc_stride[1], acc_stride[2] }, 0, 1, nullptr, { 0, 0 }, got_seq.data(),
+                           { MB * OC * 4, OC * 4 }, W, OC, 0, 0, &ep);
+            });
+
+            for (int64_t w = 0; w < W; ++w) {
+                for (int64_t oc = 0; oc < OC; ++oc) {
+                    int32_t expected = cols_sum[static_cast<size_t>(oc)];
+                    for (int64_t kwi = 0; kwi < kw; ++kwi) {
+                        for (int64_t ic = 0; ic < IC; ++ic) {
+                            expected += static_cast<int32_t>(feat_wc[static_cast<size_t>((w + kwi) * IC + ic)]) *
+                                        static_cast<int32_t>(w_owi[static_cast<size_t>((oc * kw + kwi) * IC + ic)]);
+                        }
+                    }
+                    EXPECT_EQ(got_split[static_cast<size_t>(w * OC + oc)], expected)
+                        << "Direct1D SplitIC kw=" << kw << " W=" << W << " w=" << w << " oc=" << oc;
+                    EXPECT_EQ(got_seq[static_cast<size_t>(w * OC + oc)], expected)
+                        << "Direct1D SeqIC kw=" << kw << " W=" << W << " w=" << w << " oc=" << oc;
+                }
+            }
+        }
+    }
+}
+
 TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues) {
     const uint64_t k3_a100 = MakeArch(true, 2U, 128);
     const uint64_t k3_x100 = MakeArch(true, 1U, 32);
@@ -305,6 +449,34 @@ TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues)
                                             static_cast<int>(SpeKernelDType::kFloat16), 16, 8)
                   .arch,
               SpeKernelArch::kRvv);
+    EXPECT_EQ(SelectSpeIm2colPackKSlice3dNs(SpeKernelTarget(k3_a100, all_caps),
+                                            static_cast<int>(SpeKernelDType::kFloat16), 16, 8)
+                  .arch,
+              SpeKernelArch::kRvv);
+    EXPECT_EQ(
+        SelectSpeIm2colPackKSlice3dNs(SpeKernelTarget(scalar, 0U), static_cast<int>(SpeKernelDType::kInt8), 16, 16)
+            .arch,
+        SpeKernelArch::kScalar);
+
+    // 1x{3,5,7,11} s1 DirectConv1D INT8 selectors across IME2 (16x32x16), IME1 (8x16x8), and Scalar.
+    for (int kw : { 3, 5, 7, 11 }) {
+        EXPECT_EQ(SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget(k3_a100, all_caps),
+                                                   static_cast<int>(SpeKernelDType::kInt8), 16, 32, 16, 1, kw, 1, 1)
+                      .arch,
+                  SpeKernelArch::kIme2);
+        EXPECT_EQ(SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget(k1_a60, all_caps),
+                                                   static_cast<int>(SpeKernelDType::kInt8), 8, 16, 8, 1, kw, 1, 1)
+                      .arch,
+                  SpeKernelArch::kIme1);
+        EXPECT_EQ(SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget(scalar, 0U), static_cast<int>(SpeKernelDType::kInt8),
+                                                   16, 32, 16, 1, kw, 1, 1)
+                      .arch,
+                  SpeKernelArch::kScalar);
+        EXPECT_EQ(SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget(scalar, 0U), static_cast<int>(SpeKernelDType::kInt8),
+                                                   8, 16, 8, 1, kw, 1, 1)
+                      .arch,
+                  SpeKernelArch::kScalar);
+    }
 
     // K1 X60 (no IME1) falls back cleanly to scalar for INT8 m8n16k8.
     EXPECT_EQ(SelectSpeMmt4dKChunkAccNs(SpeKernelTarget(k1_x60, all_caps), static_cast<int>(SpeKernelDType::kInt8), 8,
@@ -1187,6 +1359,104 @@ TEST(SpeDenseKChunkTest, FusedIm2colPackKSlice2dMatchesReferenceByteExact) {
     EXPECT_TRUE(std::all_of(empty_out.begin(), empty_out.end(), [pad_val](int8_t v) { return v == pad_val; }));
 }
 
+TEST(SpeDenseKChunkTest, ScalarDirectConv1d1xNS1SeqICAndSplitICMatchNaive) {
+    VerifyDirectConv1xNI8<16, 32, 16>(0, SpeKernelArch::kScalar, { 5, 16, 21 }, [](auto && f) { f(); });
+    VerifyDirectConv1xNI8<8, 16, 8>(0, SpeKernelArch::kScalar, { 5, 8, 13 }, [](auto && f) { f(); });
+}
+
+TEST(SpeDenseKChunkTest, FusedIm2colPackKSlice3dMatchesReferenceByteExact) {
+    // Non-trivial 3D geometry: k=(3,2,3), s=(1,2,1), d=(1,1,2), pad=(1,0,1),
+    // icg=11 (not multiple of kb=16 -> crosses tap boundaries), non-compact w_stride=15.
+    constexpr int64_t            id = 4, ih = 5, iw = 6, icg = 11, w_stride = 15;
+    constexpr int64_t            h_stride = iw * w_stride + 7;
+    constexpr int64_t            d_stride = ih * h_stride + 11;
+    const std::array<int64_t, 3> k3{ 3, 2, 3 }, s3{ 1, 2, 1 }, d3{ 1, 1, 2 }, p3{ 1, 0, 1 };
+    const int64_t                od = (id + 2 * p3[0] - d3[0] * (k3[0] - 1) - 1) / s3[0] + 1;
+    const int64_t                oh = (ih + 2 * p3[1] - d3[1] * (k3[1] - 1) - 1) / s3[1] + 1;
+    const int64_t                ow = (iw + 2 * p3[2] - d3[2] * (k3[2] - 1) - 1) / s3[2] + 1;
+    const int64_t                K  = k3[0] * k3[1] * k3[2] * icg;
+
+    std::vector<int8_t> im(static_cast<size_t>(id * d_stride), 0);
+    for (int64_t d = 0; d < id; ++d) {
+        for (int64_t h = 0; h < ih; ++h) {
+            for (int64_t w = 0; w < iw; ++w) {
+                for (int64_t c = 0; c < icg; ++c) {
+                    const int64_t idx            = d * d_stride + h * h_stride + w * w_stride + c;
+                    im[static_cast<size_t>(idx)] = static_cast<int8_t>(static_cast<int>((idx * 17 + c * 5) % 127) - 63);
+                }
+            }
+        }
+    }
+    const int8_t pad_val = -29;
+
+    std::vector<int8_t> im2col_full(static_cast<size_t>(od * oh * ow * K), pad_val);
+    for (int64_t odi = 0; odi < od; ++odi) {
+        for (int64_t ohi = 0; ohi < oh; ++ohi) {
+            for (int64_t owi = 0; owi < ow; ++owi) {
+                const int64_t m = (odi * oh + ohi) * ow + owi;
+                for (int64_t kdi = 0; kdi < k3[0]; ++kdi) {
+                    for (int64_t khi = 0; khi < k3[1]; ++khi) {
+                        for (int64_t kwi = 0; kwi < k3[2]; ++kwi) {
+                            const int64_t idi = odi * s3[0] + kdi * d3[0] - p3[0];
+                            const int64_t ihi = ohi * s3[1] + khi * d3[1] - p3[1];
+                            const int64_t iwi = owi * s3[2] + kwi * d3[2] - p3[2];
+                            if (idi >= 0 && idi < id && ihi >= 0 && ihi < ih && iwi >= 0 && iwi < iw) {
+                                const int64_t tap = (kdi * k3[1] + khi) * k3[2] + kwi;
+                                std::memcpy(im2col_full.data() + m * K + tap * icg,
+                                            im.data() + idi * d_stride + ihi * h_stride + iwi * w_stride,
+                                            static_cast<size_t>(icg));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    constexpr int64_t mb = 16, kb = 16;
+    const int64_t     m_start = 7;
+    const int64_t     m_count = od * oh * ow - m_start;
+    const int64_t     mc      = (m_count + mb - 1) / mb;
+    const auto        art =
+        get_spe_im2col_pack_kslice_3d_function<ConstPackedPtr<int8_t, Tile2D<1, 1>>, PackedPtr<int8_t, Tile2D<mb, kb>>>(
+            0);
+    ASSERT_NE(art.fn, nullptr);
+    for (int64_t k_begin = 0; k_begin < K; k_begin += 48) {
+        const int64_t       k_count = std::min<int64_t>(48, K - k_begin);
+        const int64_t       kc_c    = (k_count + kb - 1) / kb;
+        std::vector<int8_t> got(static_cast<size_t>(mc * kc_c * mb * kb), 0x55);
+        art.fn(im.data(), { d_stride, h_stride, w_stride }, got.data(), { kc_c * mb * kb, mb * kb }, { id, ih, iw },
+               { od, oh, ow }, m_start, m_count, k3, s3, d3, p3, icg, k_begin, k_count, &pad_val);
+
+        std::vector<int8_t> expected(static_cast<size_t>(mc * kc_c * mb * kb), pad_val);
+        for (int64_t mci = 0; mci < mc; ++mci) {
+            for (int64_t kci = 0; kci < kc_c; ++kci) {
+                for (int64_t mr = 0; mr < mb; ++mr) {
+                    const int64_t m_local = mci * mb + mr;
+                    if (m_local >= m_count) {
+                        continue;
+                    }
+                    for (int64_t kr = 0; kr < kb; ++kr) {
+                        const int64_t k_local = kci * kb + kr;
+                        if (k_local >= k_count) {
+                            continue;
+                        }
+                        expected[static_cast<size_t>(((mci * kc_c + kci) * mb + mr) * kb + kr)] =
+                            im2col_full[static_cast<size_t>((m_start + m_local) * K + k_begin + k_local)];
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(got, expected) << "3D im2col mismatch at k_begin=" << k_begin;
+    }
+
+    // Empty 3D input fills with pad_val without dereferencing data_im.
+    std::vector<int8_t> empty_out(static_cast<size_t>(mc * mb * kb), 0);
+    art.fn(nullptr, { 0, 0, 0 }, empty_out.data(), { mb * kb, mb * kb }, { 0, 0, 0 }, { od, oh, ow }, 0, m_count, k3,
+           s3, d3, p3, icg, 0, kb, &pad_val);
+    EXPECT_TRUE(std::all_of(empty_out.begin(), empty_out.end(), [pad_val](int8_t v) { return v == pad_val; }));
+}
+
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(SpeDenseKChunkTest, RvvKChunkAccFinalizeAndIm2colMatchScalar) {
     const uint64_t rvv_arch = MakeArch(true, 0U, 32);
@@ -1489,6 +1759,48 @@ TEST(SpeDenseKChunkTest, RvvKChunkAccFinalizeAndIm2colMatchScalar) {
         scalar::spe_im2col_pack_kslice_2d(ConstPackedPtr<int8_t, Tile2D<1, 1>>(im_i8.data()), { 7 * 13, 13 },
                                           PackedPtr<int8_t, Tile2D<16, 16>>(out_sc_i8.data()), { 2 * 16 * 16, 16 * 16 },
                                           { 6, 7 }, { 6, 7 }, 3, 21, 3, 3, 1, 1, 1, 1, 1, 1, 13, 16, 32, &pad_i8);
+        EXPECT_EQ(out_rvv_i8, out_sc_i8);
+    }
+
+    // 4. RVV fused 3D im2col+pack matches scalar byte-exact for FP16 (2B, interior coalesced + boundary) and INT8 (1B).
+    {
+        const auto rvv_3d_f16 = get_spe_im2col_pack_kslice_3d_function<ConstPackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                                                                       PackedPtr<_spe_fp16_, Tile2D<16, 8>>>(rvv_arch);
+        ASSERT_NE(rvv_3d_f16.fn, nullptr);
+        EXPECT_EQ(rvv_3d_f16.arch, static_cast<uint8_t>(SpeKernelArch::kRvv));
+        // Wide ow=20 exercises interior `same_od_oh` 4-block coalesced RVV fast path + boundary tails!
+        constexpr int64_t       id = 4, ih = 4, iw = 20, icg = 16;
+        std::vector<_spe_fp16_> im3d(static_cast<size_t>(id * ih * iw * icg));
+        for (size_t i = 0; i < im3d.size(); ++i) {
+            im3d[i] = static_cast<_spe_fp16_>(static_cast<float>(i % 31) * 0.25f);
+        }
+        const _spe_fp16_             pad_h = static_cast<_spe_fp16_>(-0.75f);
+        const std::array<int64_t, 3> st    = { ih * iw * icg * 2, iw * icg * 2, icg * 2 };
+        std::vector<_spe_fp16_>      out_rvv(3 * 6 * 16 * 8), out_sc(3 * 6 * 16 * 8);
+        rvv_3d_f16.fn(im3d.data(), st, out_rvv.data(), { 6 * 16 * 8 * 2, 16 * 8 * 2 }, { id, ih, iw }, { id, ih, iw },
+                      20, 41, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 }, icg, 24, 48, &pad_h);
+        scalar::spe_im2col_pack_kslice_3d(ConstPackedPtr<_spe_fp16_, Tile2D<1, 1>>(im3d.data()), st,
+                                          PackedPtr<_spe_fp16_, Tile2D<16, 8>>(out_sc.data()),
+                                          { 6 * 16 * 8 * 2, 16 * 8 * 2 }, { id, ih, iw }, { id, ih, iw }, 20, 41,
+                                          { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 }, icg, 24, 48, &pad_h);
+        EXPECT_EQ(std::memcmp(out_rvv.data(), out_sc.data(), out_rvv.size() * 2), 0);
+
+        const auto rvv_3d_i8 = get_spe_im2col_pack_kslice_3d_function<ConstPackedPtr<int8_t, Tile2D<1, 1>>,
+                                                                      PackedPtr<int8_t, Tile2D<16, 16>>>(rvv_arch);
+        ASSERT_NE(rvv_3d_i8.fn, nullptr);
+        std::vector<int8_t> im3d_i8(static_cast<size_t>(4 * 5 * 6 * 13));
+        for (size_t i = 0; i < im3d_i8.size(); ++i) {
+            im3d_i8[i] = static_cast<int8_t>(static_cast<int>(i * 7 % 97) - 48);
+        }
+        const int8_t        pad_i8 = -41;
+        std::vector<int8_t> out_rvv_i8(2 * 3 * 16 * 16), out_sc_i8(2 * 3 * 16 * 16);
+        rvv_3d_i8.fn(im3d_i8.data(), { 5 * 6 * 13, 6 * 13, 13 }, out_rvv_i8.data(), { 3 * 16 * 16, 16 * 16 },
+                     { 4, 5, 6 }, { 4, 5, 6 }, 5, 25, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 2, 1 }, { 1, 2, 1 }, 13, 16, 48,
+                     &pad_i8);
+        scalar::spe_im2col_pack_kslice_3d(
+            ConstPackedPtr<int8_t, Tile2D<1, 1>>(im3d_i8.data()), { 5 * 6 * 13, 6 * 13, 13 },
+            PackedPtr<int8_t, Tile2D<16, 16>>(out_sc_i8.data()), { 3 * 16 * 16, 16 * 16 }, { 4, 5, 6 }, { 4, 5, 6 }, 5,
+            25, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 2, 1 }, { 1, 2, 1 }, 13, 16, 48, &pad_i8);
         EXPECT_EQ(out_rvv_i8, out_sc_i8);
     }
 }
@@ -1908,6 +2220,9 @@ TEST(SpeDenseKChunkTest, Ime1Mmt4dAndDirectConvInt8MatchUpstream) {
             }
         }
     }
+
+    // 3. IME1 DirectConv1D 1x{3,5,7,11} s1 INT8 m8n16k8 across W = 5, 8, 13 (SeqIC + SplitIC, BIT-EXACT!).
+    VerifyDirectConv1xNI8<8, 16, 8>(ime1_arch, SpeKernelArch::kIme1, { 5, 8, 13 }, run_on_ime1_worker);
 }
 #endif
 
@@ -2488,6 +2803,9 @@ TEST(SpeDenseKChunkTest, Ime2Mmt4dAndDirectConvFp16AndInt8MatchUpstream) {
             }
         }
     }
+
+    // 4. IME2 DirectConv1D 1x{3,5,7,11} s1 INT8 m16n32k16 across W = 13, 16, 21 (SeqIC + SplitIC, BIT-EXACT!).
+    VerifyDirectConv1xNI8<16, 32, 16>(ime2_arch, SpeKernelArch::kIme2, { 13, 16, 21 }, run_on_ime2_worker);
 }
 #endif
 
