@@ -4255,6 +4255,8 @@ void RetainPointwise2DKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_requantize_2d<uint8_t, uint8_t>>();
 #endif
 }
+
+void RetainDenseKChunkKernels();
 }  // namespace
 
 void InitSpeKernelContext() {
@@ -4270,6 +4272,7 @@ void InitSpeKernelContext() {
 #if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME1)
     RetainIme1Kernels();
 #endif
+    RetainDenseKChunkKernels();
 }
 
 SpeKernelNs SelectSpeQuantizeNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
@@ -4665,5 +4668,872 @@ std::string SpeKernelArtifactsCaps() {
     return caps;
 }
 
+namespace {
+
+using mlir::speir::C;
+using mlir::speir::ConstPackedPtr;
+using mlir::speir::PackedPtr;
+using mlir::speir::R;
+using mlir::speir::Tile2D;
+using mlir::speir::Tile2D_T;
+using mlir::speir::TileLayout;
+namespace sk  = mlir::speir::spekernel;
+namespace ske = mlir::speir::spekernel_ext;
+
+#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME2)
+#define KCHUNK_IME2_FN(expr) (expr)
+#else
+#define KCHUNK_IME2_FN(expr) nullptr
+#endif
+#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME1)
+#define KCHUNK_IME1_FN(expr) (expr)
+#else
+#define KCHUNK_IME1_FN(expr) nullptr
+#endif
+#if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
+#define KCHUNK_RVV_FN(expr) (expr)
+#else
+#define KCHUNK_RVV_FN(expr) nullptr
+#endif
+
+struct Mmt4dKChunkAccEntry {
+    SpeKernelArch                arch;
+    size_t                       vector_info;
+    int                          dtype;
+    int                          mb, nb, kb;
+    bool                         perm_inner;
+    std::type_index              operands;
+    std::type_index              acc_type;
+    int64_t                      acc_tile_bytes;
+    ske::spe_mmt4d_kchunk_acc_fn fn;
+};
+
+template <typename T, size_t MB, size_t NB, size_t KB, bool PermInner, typename AccTile>
+Mmt4dKChunkAccEntry MakeMmt4dKChunkAccEntry(SpeKernelArch                arch,
+                                            size_t                       vector_info,
+                                            int                          dtype,
+                                            ske::spe_mmt4d_kchunk_acc_fn fn) {
+    using LhsT = ConstPackedPtr<T, Tile2D<MB, KB>>;
+    using RhsT = ConstPackedPtr<T, std::conditional_t<PermInner, Tile2D_T<NB, KB>, Tile2D<NB, KB>>>;
+    using AccE = std::conditional_t<std::is_same_v<T, int8_t>, int32_t, float>;
+    using AccT = PackedPtr<AccE, AccTile>;
+    return {
+        arch,
+        vector_info,
+        dtype,
+        static_cast<int>(MB),
+        static_cast<int>(NB),
+        static_cast<int>(KB),
+        PermInner,
+        typeid(std::tuple<LhsT, RhsT>),
+        typeid(ConstPackedPtr<AccE, AccTile>),
+        static_cast<int64_t>(AccT::tile_bytes),
+        fn,
+    };
+}
+
+const std::vector<Mmt4dKChunkAccEntry> & Mmt4dKChunkAccTable() {
+    using Ime2AccTile                                    = TileLayout<R<2>, C<4>, R<8>, C<8>>;
+    using Ime1AccTile                                    = TileLayout<R<2>, C<4>, R<4>, C<4>>;
+    static const std::vector<Mmt4dKChunkAccEntry> kTable = {
+        MakeMmt4dKChunkAccEntry<_spe_fp16_, 16, 32, 8, false, Ime2AccTile>(
+            SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16),
+            KCHUNK_IME2_FN((&ske::spe_mmt4d_kchunk_acc_entry<
+                            ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                            PackedPtr<float, Ime2AccTile>,
+                            ske::ime2::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                            ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                                            PackedPtr<float, Ime2AccTile>>>) )),
+        MakeMmt4dKChunkAccEntry<int8_t, 16, 32, 16, false, Ime2AccTile>(
+            SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kInt8),
+            KCHUNK_IME2_FN((&ske::spe_mmt4d_kchunk_acc_entry<
+                            ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                            PackedPtr<int32_t, Ime2AccTile>,
+                            ske::ime2::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                            ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                            PackedPtr<int32_t, Ime2AccTile>>>) )),
+        MakeMmt4dKChunkAccEntry<int8_t, 8, 16, 8, false, Ime1AccTile>(
+            SpeKernelArch::kIme1, 32, DType(SpeKernelDType::kInt8),
+            KCHUNK_IME1_FN((
+                &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                 ConstPackedPtr<int8_t, Tile2D<16, 8>>, PackedPtr<int32_t, Ime1AccTile>,
+                                                 ske::ime1::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                                 ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                                 PackedPtr<int32_t, Ime1AccTile>>>) )),
+        MakeMmt4dKChunkAccEntry<float, 4, 16, 8, true, Tile2D<4, 16>>(
+            SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32),
+            KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
+                           ConstPackedPtr<float, Tile2D<4, 8>>, ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                           PackedPtr<float, Tile2D<4, 16>>,
+                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<4, 8>>,
+                                                          ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                                                          PackedPtr<float, Tile2D<4, 16>>>>) )),
+        MakeMmt4dKChunkAccEntry<float, 8, 16, 8, true, Tile2D<8, 16>>(
+            SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32),
+            KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
+                           ConstPackedPtr<float, Tile2D<8, 8>>, ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                           PackedPtr<float, Tile2D<8, 16>>,
+                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                                          ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                                                          PackedPtr<float, Tile2D<8, 16>>>>) )),
+        MakeMmt4dKChunkAccEntry<float, 8, 32, 8, true, Tile2D<8, 32>>(
+            SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32),
+            KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
+                           ConstPackedPtr<float, Tile2D<8, 8>>, ConstPackedPtr<float, Tile2D_T<32, 8>>,
+                           PackedPtr<float, Tile2D<8, 32>>,
+                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                                          ConstPackedPtr<float, Tile2D_T<32, 8>>,
+                                                          PackedPtr<float, Tile2D<8, 32>>>>) )),
+        MakeMmt4dKChunkAccEntry<_spe_fp16_, 4, 16, 8, true, Tile2D<4, 16>>(
+            SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16),
+            KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
+                           ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                           PackedPtr<float, Tile2D<4, 16>>,
+                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>,
+                                                          ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                                                          PackedPtr<float, Tile2D<4, 16>>>>) )),
+        MakeMmt4dKChunkAccEntry<_spe_fp16_, 8, 16, 8, true, Tile2D<8, 16>>(
+            SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16),
+            KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
+                           ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                           PackedPtr<float, Tile2D<8, 16>>,
+                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>,
+                                                          ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                                                          PackedPtr<float, Tile2D<8, 16>>>>) )),
+        MakeMmt4dKChunkAccEntry<float, 4, 16, 8, true, Tile2D<4, 16>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32),
+            &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<float, Tile2D<4, 8>>,
+                                             ConstPackedPtr<float, Tile2D_T<16, 8>>, PackedPtr<float, Tile2D<4, 16>>,
+                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<4, 8>>,
+                                                                               ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                                                                               PackedPtr<float, Tile2D<4, 16>>>>),
+        MakeMmt4dKChunkAccEntry<float, 8, 16, 8, true, Tile2D<8, 16>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32),
+            &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                             ConstPackedPtr<float, Tile2D_T<16, 8>>, PackedPtr<float, Tile2D<8, 16>>,
+                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                                                               ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                                                                               PackedPtr<float, Tile2D<8, 16>>>>),
+        MakeMmt4dKChunkAccEntry<float, 8, 32, 8, true, Tile2D<8, 32>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32),
+            &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                             ConstPackedPtr<float, Tile2D_T<32, 8>>, PackedPtr<float, Tile2D<8, 32>>,
+                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                                                               ConstPackedPtr<float, Tile2D_T<32, 8>>,
+                                                                               PackedPtr<float, Tile2D<8, 32>>>>),
+        MakeMmt4dKChunkAccEntry<float, 16, 32, 8, false, Tile2D<16, 32>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32),
+            &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<float, Tile2D<16, 8>>, ConstPackedPtr<float, Tile2D<32, 8>>,
+                                             PackedPtr<float, Tile2D<16, 32>>,
+                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<16, 8>>,
+                                                                               ConstPackedPtr<float, Tile2D<32, 8>>,
+                                                                               PackedPtr<float, Tile2D<16, 32>>>>),
+        MakeMmt4dKChunkAccEntry<_spe_fp16_, 4, 16, 8, true, Tile2D<4, 16>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat16),
+            &ske::spe_mmt4d_kchunk_acc_entry<
+                ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                PackedPtr<float, Tile2D<4, 16>>,
+                ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>,
+                                                  ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                                                  PackedPtr<float, Tile2D<4, 16>>>>),
+        MakeMmt4dKChunkAccEntry<_spe_fp16_, 8, 16, 8, true, Tile2D<8, 16>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat16),
+            &ske::spe_mmt4d_kchunk_acc_entry<
+                ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                PackedPtr<float, Tile2D<8, 16>>,
+                ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>,
+                                                  ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                                                  PackedPtr<float, Tile2D<8, 16>>>>),
+        MakeMmt4dKChunkAccEntry<_spe_fp16_, 16, 32, 8, false, Tile2D<16, 32>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat16),
+            &ske::spe_mmt4d_kchunk_acc_entry<
+                ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                PackedPtr<float, Tile2D<16, 32>>,
+                ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                  ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                                  PackedPtr<float, Tile2D<16, 32>>>>),
+        MakeMmt4dKChunkAccEntry<int8_t, 8, 8, 8, false, Tile2D<8, 8>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
+            &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                             PackedPtr<int32_t, Tile2D<8, 8>>,
+                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                               ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                               PackedPtr<int32_t, Tile2D<8, 8>>>>),
+        MakeMmt4dKChunkAccEntry<int8_t, 8, 16, 8, false, Tile2D<8, 16>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
+            &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                             ConstPackedPtr<int8_t, Tile2D<16, 8>>, PackedPtr<int32_t, Tile2D<8, 16>>,
+                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                               ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                               PackedPtr<int32_t, Tile2D<8, 16>>>>),
+        MakeMmt4dKChunkAccEntry<int8_t, 16, 8, 8, false, Tile2D<16, 8>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
+            &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                             ConstPackedPtr<int8_t, Tile2D<8, 8>>, PackedPtr<int32_t, Tile2D<16, 8>>,
+                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                               ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                               PackedPtr<int32_t, Tile2D<16, 8>>>>),
+        MakeMmt4dKChunkAccEntry<int8_t, 16, 32, 16, false, Tile2D<16, 32>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
+            &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                             ConstPackedPtr<int8_t, Tile2D<32, 16>>, PackedPtr<int32_t, Tile2D<16, 32>>,
+                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                                               ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                               PackedPtr<int32_t, Tile2D<16, 32>>>>),
+    };
+    return kTable;
+}
+
+struct DirectConv2dKChunkAccEntry {
+    SpeKernelArch                        arch;
+    size_t                               vector_info;
+    int                                  dtype;
+    int                                  mb, nb, kb;
+    std::array<int, 2>                   kernel;
+    std::array<int, 2>                   strides;
+    std::type_index                      operands;
+    std::type_index                      acc_type;
+    int64_t                              acc_tile_bytes;
+    ske::spe_direct_conv2d_kchunk_acc_fn fn;
+};
+
+template <typename T, size_t MB, size_t NB, size_t KB, size_t KH, size_t KW, size_t SH, size_t SW, typename AccTile>
+DirectConv2dKChunkAccEntry MakeDirectConv2dKChunkAccEntry(SpeKernelArch                        arch,
+                                                          size_t                               vector_info,
+                                                          int                                  dtype,
+                                                          ske::spe_direct_conv2d_kchunk_acc_fn fn) {
+    using FeatT = ConstPackedPtr<T, Tile2D<MB, KB>>;
+    using WgtT  = ConstPackedPtr<T, Tile2D<NB, KB>>;
+    using AccE  = std::conditional_t<std::is_same_v<T, int8_t>, int32_t, float>;
+    using AccT  = PackedPtr<AccE, AccTile>;
+    return {
+        arch,
+        vector_info,
+        dtype,
+        static_cast<int>(MB),
+        static_cast<int>(NB),
+        static_cast<int>(KB),
+        { static_cast<int>(KH), static_cast<int>(KW) },
+        { static_cast<int>(SH), static_cast<int>(SW) },
+        typeid(std::tuple<FeatT, WgtT>),
+        typeid(ConstPackedPtr<AccE, AccTile>),
+        static_cast<int64_t>(AccT::tile_bytes),
+        fn,
+    };
+}
+
+const std::vector<DirectConv2dKChunkAccEntry> & DirectConv2dKChunkAccTable() {
+    using Ime2AccTile = TileLayout<R<2>, C<4>, R<8>, C<8>>;
+    using Ime1AccTile = TileLayout<R<2>, C<4>, R<4>, C<4>>;
+#define DIRECT_CONV_1XN_IME2_ENTRY(KW)                                                                  \
+    MakeDirectConv2dKChunkAccEntry<int8_t, 16, 32, 16, 1, KW, 1, 1, Ime2AccTile>(                       \
+        SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kInt8),                                        \
+        KCHUNK_IME2_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<                                       \
+                        ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>, \
+                        PackedPtr<int32_t, Ime2AccTile>,                                                \
+                        ske::ime2::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>, \
+                                                                ConstPackedPtr<int8_t, Tile2D<32, 16>>, \
+                                                                PackedPtr<int32_t, Ime2AccTile>, 1, KW, 1, 1>>) ))
+#define DIRECT_CONV_1XN_IME1_ENTRY(KW)                                                                 \
+    MakeDirectConv2dKChunkAccEntry<int8_t, 8, 16, 8, 1, KW, 1, 1, Ime1AccTile>(                        \
+        SpeKernelArch::kIme1, 32, DType(SpeKernelDType::kInt8),                                        \
+        KCHUNK_IME1_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<                                      \
+                        ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,   \
+                        PackedPtr<int32_t, Ime1AccTile>,                                               \
+                        ske::ime1::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,  \
+                                                                ConstPackedPtr<int8_t, Tile2D<16, 8>>, \
+                                                                PackedPtr<int32_t, Ime1AccTile>, 1, KW, 1, 1>>) ))
+#define DIRECT_CONV_1XN_SCALAR_ENTRIES(KW)                                                                \
+    MakeDirectConv2dKChunkAccEntry<int8_t, 16, 32, 16, 1, KW, 1, 1, Tile2D<16, 32>>(                      \
+        SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),                                          \
+        &ske::spe_direct_conv2d_kchunk_acc_entry<                                                         \
+            ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,               \
+            PackedPtr<int32_t, Tile2D<16, 32>>,                                                           \
+            ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,             \
+                                                      ConstPackedPtr<int8_t, Tile2D<32, 16>>,             \
+                                                      PackedPtr<int32_t, Tile2D<16, 32>>, 1, KW, 1, 1>>), \
+        MakeDirectConv2dKChunkAccEntry<int8_t, 8, 16, 8, 1, KW, 1, 1, Tile2D<8, 16>>(                     \
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),                                      \
+            &ske::spe_direct_conv2d_kchunk_acc_entry<                                                     \
+                ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,              \
+                PackedPtr<int32_t, Tile2D<8, 16>>,                                                        \
+                ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,           \
+                                                          ConstPackedPtr<int8_t, Tile2D<16, 8>>,          \
+                                                          PackedPtr<int32_t, Tile2D<8, 16>>, 1, KW, 1, 1>>)
+    static const std::vector<DirectConv2dKChunkAccEntry> kTable = {
+        MakeDirectConv2dKChunkAccEntry<_spe_fp16_, 16, 32, 8, 3, 3, 1, 1, Ime2AccTile>(
+            SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16),
+            KCHUNK_IME2_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<
+                            ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                            PackedPtr<float, Ime2AccTile>,
+                            ske::ime2::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                                    ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                                                    PackedPtr<float, Ime2AccTile>, 3, 3, 1, 1>>) )),
+        MakeDirectConv2dKChunkAccEntry<int8_t, 16, 32, 16, 3, 3, 1, 1, Ime2AccTile>(
+            SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kInt8),
+            KCHUNK_IME2_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<
+                            ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                            PackedPtr<int32_t, Ime2AccTile>,
+                            ske::ime2::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                                    ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                    PackedPtr<int32_t, Ime2AccTile>, 3, 3, 1, 1>>) )),
+        DIRECT_CONV_1XN_IME2_ENTRY(3),
+        DIRECT_CONV_1XN_IME2_ENTRY(5),
+        DIRECT_CONV_1XN_IME2_ENTRY(7),
+        DIRECT_CONV_1XN_IME2_ENTRY(11),
+        MakeDirectConv2dKChunkAccEntry<int8_t, 8, 16, 8, 3, 3, 1, 1, Ime1AccTile>(
+            SpeKernelArch::kIme1, 32, DType(SpeKernelDType::kInt8),
+            KCHUNK_IME1_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<
+                            ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                            PackedPtr<int32_t, Ime1AccTile>,
+                            ske::ime1::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                    ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                    PackedPtr<int32_t, Ime1AccTile>, 3, 3, 1, 1>>) )),
+        DIRECT_CONV_1XN_IME1_ENTRY(3),
+        DIRECT_CONV_1XN_IME1_ENTRY(5),
+        DIRECT_CONV_1XN_IME1_ENTRY(7),
+        DIRECT_CONV_1XN_IME1_ENTRY(11),
+        MakeDirectConv2dKChunkAccEntry<_spe_fp16_, 16, 32, 8, 3, 3, 1, 1, Tile2D<16, 32>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat16),
+            &ske::spe_direct_conv2d_kchunk_acc_entry<
+                ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                PackedPtr<float, Tile2D<16, 32>>,
+                ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                          ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                                          PackedPtr<float, Tile2D<16, 32>>, 3, 3, 1, 1>>),
+        MakeDirectConv2dKChunkAccEntry<int8_t, 16, 32, 16, 3, 3, 1, 1, Tile2D<16, 32>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
+            &ske::spe_direct_conv2d_kchunk_acc_entry<
+                ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                PackedPtr<int32_t, Tile2D<16, 32>>,
+                ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                          ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                          PackedPtr<int32_t, Tile2D<16, 32>>, 3, 3, 1, 1>>),
+        MakeDirectConv2dKChunkAccEntry<int8_t, 8, 16, 8, 3, 3, 1, 1, Tile2D<8, 16>>(
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
+            &ske::spe_direct_conv2d_kchunk_acc_entry<
+                ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                PackedPtr<int32_t, Tile2D<8, 16>>,
+                ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                          ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                          PackedPtr<int32_t, Tile2D<8, 16>>, 3, 3, 1, 1>>),
+        DIRECT_CONV_1XN_SCALAR_ENTRIES(3),
+        DIRECT_CONV_1XN_SCALAR_ENTRIES(5),
+        DIRECT_CONV_1XN_SCALAR_ENTRIES(7),
+        DIRECT_CONV_1XN_SCALAR_ENTRIES(11),
+    };
+#undef DIRECT_CONV_1XN_SCALAR_ENTRIES
+#undef DIRECT_CONV_1XN_IME1_ENTRY
+#undef DIRECT_CONV_1XN_IME2_ENTRY
+    return kTable;
+}
+
+struct DenseFinalizeEntry {
+    SpeKernelArch                       arch;
+    size_t                              vector_info;
+    uint64_t                            epilogue;
+    std::type_index                     acc_type;
+    std::type_index                     out_type;
+    ske::spe_dense_epilogue_finalize_fn fn;
+};
+
+template <typename AccType, typename OutT, uint64_t Epilogue>
+DenseFinalizeEntry MakeDenseFinalizeEntry(SpeKernelArch                       arch,
+                                          size_t                              vector_info,
+                                          ske::spe_dense_epilogue_finalize_fn fn) {
+    using OutView = PackedPtr<OutT, Tile2D<1, 1>>;
+    return {
+        arch, vector_info, Epilogue, typeid(AccType), typeid(OutView), fn,
+    };
+}
+
+template <typename OutT, size_t MB, size_t NB, bool UseRvv>
+void AppendFloatFinalizeEntries(std::vector<DenseFinalizeEntry> & out, SpeKernelArch arch, size_t vec_info) {
+    using AccT = ConstPackedPtr<float, Tile2D<MB, NB>>;
+    using OutV = PackedPtr<OutT, Tile2D<1, 1>>;
+    if constexpr (UseRvv) {
+        out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_NONE>(
+            arch, vec_info,
+            KCHUNK_RVV_FN((&ske::spe_dense_epilogue_finalize_entry<
+                           AccT, OutV, ske::rvv::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_NONE>>) )));
+        out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_ADD_BIAS>(
+            arch, vec_info,
+            KCHUNK_RVV_FN((&ske::spe_dense_epilogue_finalize_entry<
+                           AccT, OutV, ske::rvv::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS>>) )));
+        out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+            arch, vec_info,
+            KCHUNK_RVV_FN((&ske::spe_dense_epilogue_finalize_entry<
+                           AccT, OutV,
+                           ske::rvv::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>) )));
+    } else {
+        out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_NONE>(
+            arch, vec_info,
+            &ske::spe_dense_epilogue_finalize_entry<
+                AccT, OutV, ske::scalar::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_NONE>>));
+        out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_ADD_BIAS>(
+            arch, vec_info,
+            &ske::spe_dense_epilogue_finalize_entry<
+                AccT, OutV, ske::scalar::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS>>));
+        out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+            arch, vec_info,
+            &ske::spe_dense_epilogue_finalize_entry<
+                AccT, OutV, ske::scalar::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>));
+    }
+}
+
+template <size_t MB, size_t NB> void AppendScalarQuantFinalizeEntries(std::vector<DenseFinalizeEntry> & out) {
+    using AccT   = ConstPackedPtr<int32_t, Tile2D<MB, NB>>;
+    using I8Out  = PackedPtr<int8_t, Tile2D<1, 1>>;
+    using F32Out = PackedPtr<float, Tile2D<1, 1>>;
+    using F16Out = PackedPtr<_spe_fp16_, Tile2D<1, 1>>;
+    using I32Out = PackedPtr<int32_t, Tile2D<1, 1>>;
+    out.push_back(MakeDenseFinalizeEntry<AccT, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+        SpeKernelArch::kScalar, 0,
+        &ske::spe_dense_epilogue_finalize_entry<
+            AccT, I8Out,
+            ske::scalar::spe_dense_epilogue_finalize<AccT, I8Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>));
+    out.push_back(MakeDenseFinalizeEntry<AccT, int8_t, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
+        SpeKernelArch::kScalar, 0,
+        &ske::spe_dense_epilogue_finalize_entry<
+            AccT, I8Out,
+            ske::scalar::spe_dense_epilogue_finalize<AccT, I8Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>));
+    out.push_back(MakeDenseFinalizeEntry<AccT, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+        SpeKernelArch::kScalar, 0,
+        &ske::spe_dense_epilogue_finalize_entry<
+            AccT, F32Out,
+            ske::scalar::spe_dense_epilogue_finalize<AccT, F32Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
+    out.push_back(MakeDenseFinalizeEntry<AccT, float, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+        SpeKernelArch::kScalar, 0,
+        &ske::spe_dense_epilogue_finalize_entry<
+            AccT, F32Out,
+            ske::scalar::spe_dense_epilogue_finalize<AccT, F32Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
+    out.push_back(MakeDenseFinalizeEntry<AccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+        SpeKernelArch::kScalar, 0,
+        &ske::spe_dense_epilogue_finalize_entry<
+            AccT, F16Out,
+            ske::scalar::spe_dense_epilogue_finalize<AccT, F16Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
+    out.push_back(MakeDenseFinalizeEntry<AccT, _spe_fp16_, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+        SpeKernelArch::kScalar, 0,
+        &ske::spe_dense_epilogue_finalize_entry<
+            AccT, F16Out,
+            ske::scalar::spe_dense_epilogue_finalize<AccT, F16Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
+    out.push_back(MakeDenseFinalizeEntry<AccT, int32_t, EPILOGUE_TYPE_NONE>(
+        SpeKernelArch::kScalar, 0,
+        &ske::spe_dense_epilogue_finalize_entry<
+            AccT, I32Out, ske::scalar::spe_dense_epilogue_finalize<AccT, I32Out, EPILOGUE_TYPE_NONE>>));
+}
+
+const std::vector<DenseFinalizeEntry> & DenseFinalizeTable() {
+    static const std::vector<DenseFinalizeEntry> kTable = [] {
+        std::vector<DenseFinalizeEntry> t;
+        {
+            using Ime2AccTile = TileLayout<R<2>, C<4>, R<8>, C<8>>;
+            using FAccT       = ConstPackedPtr<float, Ime2AccTile>;
+            using IAccT       = ConstPackedPtr<int32_t, Ime2AccTile>;
+#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME2)
+            using F16Out = PackedPtr<_spe_fp16_, Tile2D<1, 1>>;
+            using I8Out  = PackedPtr<int8_t, Tile2D<1, 1>>;
+            using F32Out = PackedPtr<float, Tile2D<1, 1>>;
+            using I32Out = PackedPtr<int32_t, Tile2D<1, 1>>;
+#endif
+            t.push_back(MakeDenseFinalizeEntry<FAccT, _spe_fp16_, EPILOGUE_TYPE_NONE>(
+                SpeKernelArch::kIme2, 128,
+                KCHUNK_IME2_FN(
+                    (&ske::spe_dense_epilogue_finalize_entry<
+                        FAccT, F16Out, ske::ime2::spe_dense_epilogue_finalize<FAccT, F16Out, EPILOGUE_TYPE_NONE>>) )));
+            t.push_back(MakeDenseFinalizeEntry<FAccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS>(
+                SpeKernelArch::kIme2, 128,
+                KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                FAccT, F16Out,
+                                ske::ime2::spe_dense_epilogue_finalize<FAccT, F16Out, EPILOGUE_TYPE_ADD_BIAS>>) )));
+            t.push_back(MakeDenseFinalizeEntry<FAccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                SpeKernelArch::kIme2, 128,
+                KCHUNK_IME2_FN(
+                    (&ske::spe_dense_epilogue_finalize_entry<
+                        FAccT, F16Out,
+                        ske::ime2::spe_dense_epilogue_finalize<FAccT, F16Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>) )));
+            t.push_back(MakeDenseFinalizeEntry<FAccT, _spe_fp16_, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>(
+                SpeKernelArch::kIme2, 128,
+                KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                FAccT, F16Out,
+                                ske::ime2::spe_dense_epilogue_finalize<FAccT, F16Out,
+                                                                       EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>>) )));
+
+            t.push_back(MakeDenseFinalizeEntry<IAccT, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                SpeKernelArch::kIme2, 128,
+                KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                IAccT, I8Out,
+                                ske::ime2::spe_dense_epilogue_finalize<IAccT, I8Out,
+                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>) )));
+            t.push_back(MakeDenseFinalizeEntry<IAccT, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                SpeKernelArch::kIme2, 128,
+                KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                IAccT, F32Out,
+                                ske::ime2::spe_dense_epilogue_finalize<IAccT, F32Out,
+                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+            t.push_back(MakeDenseFinalizeEntry<IAccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                SpeKernelArch::kIme2, 128,
+                KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                IAccT, F16Out,
+                                ske::ime2::spe_dense_epilogue_finalize<IAccT, F16Out,
+                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+            t.push_back(MakeDenseFinalizeEntry<IAccT, int32_t, EPILOGUE_TYPE_NONE>(
+                SpeKernelArch::kIme2, 128,
+                KCHUNK_IME2_FN(
+                    (&ske::spe_dense_epilogue_finalize_entry<
+                        IAccT, I32Out, ske::ime2::spe_dense_epilogue_finalize<IAccT, I32Out, EPILOGUE_TYPE_NONE>>) )));
+        }
+        {
+            using Ime1AccTile = TileLayout<R<2>, C<4>, R<4>, C<4>>;
+            using IAccT       = ConstPackedPtr<int32_t, Ime1AccTile>;
+#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME1)
+            using I8Out  = PackedPtr<int8_t, Tile2D<1, 1>>;
+            using F32Out = PackedPtr<float, Tile2D<1, 1>>;
+            using F16Out = PackedPtr<_spe_fp16_, Tile2D<1, 1>>;
+            using I32Out = PackedPtr<int32_t, Tile2D<1, 1>>;
+#endif
+            t.push_back(MakeDenseFinalizeEntry<IAccT, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                SpeKernelArch::kIme1, 32,
+                KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                IAccT, I8Out,
+                                ske::ime1::spe_dense_epilogue_finalize<IAccT, I8Out,
+                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>) )));
+            t.push_back(MakeDenseFinalizeEntry<IAccT, int8_t, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                SpeKernelArch::kIme1, 32,
+                KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                IAccT, I8Out,
+                                ske::ime1::spe_dense_epilogue_finalize<
+                                    IAccT, I8Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>) )));
+            t.push_back(MakeDenseFinalizeEntry<IAccT, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                SpeKernelArch::kIme1, 32,
+                KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                IAccT, F32Out,
+                                ske::ime1::spe_dense_epilogue_finalize<IAccT, F32Out,
+                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+            t.push_back(MakeDenseFinalizeEntry<IAccT, float, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                SpeKernelArch::kIme1, 32,
+                KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                IAccT, F32Out,
+                                ske::ime1::spe_dense_epilogue_finalize<
+                                    IAccT, F32Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+            t.push_back(MakeDenseFinalizeEntry<IAccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                SpeKernelArch::kIme1, 32,
+                KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                IAccT, F16Out,
+                                ske::ime1::spe_dense_epilogue_finalize<IAccT, F16Out,
+                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+            t.push_back(MakeDenseFinalizeEntry<IAccT, _spe_fp16_, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                SpeKernelArch::kIme1, 32,
+                KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
+                                IAccT, F16Out,
+                                ske::ime1::spe_dense_epilogue_finalize<
+                                    IAccT, F16Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+            t.push_back(MakeDenseFinalizeEntry<IAccT, int32_t, EPILOGUE_TYPE_NONE>(
+                SpeKernelArch::kIme1, 32,
+                KCHUNK_IME1_FN(
+                    (&ske::spe_dense_epilogue_finalize_entry<
+                        IAccT, I32Out, ske::ime1::spe_dense_epilogue_finalize<IAccT, I32Out, EPILOGUE_TYPE_NONE>>) )));
+        }
+        AppendFloatFinalizeEntries<float, 4, 16, true>(t, SpeKernelArch::kRvv, 0);
+        AppendFloatFinalizeEntries<float, 8, 16, true>(t, SpeKernelArch::kRvv, 0);
+        AppendFloatFinalizeEntries<float, 8, 32, true>(t, SpeKernelArch::kRvv, 0);
+        AppendFloatFinalizeEntries<_spe_fp16_, 4, 16, true>(t, SpeKernelArch::kRvv, 0);
+        AppendFloatFinalizeEntries<_spe_fp16_, 8, 16, true>(t, SpeKernelArch::kRvv, 0);
+
+        AppendFloatFinalizeEntries<float, 4, 16, false>(t, SpeKernelArch::kScalar, 0);
+        AppendFloatFinalizeEntries<float, 8, 16, false>(t, SpeKernelArch::kScalar, 0);
+        AppendFloatFinalizeEntries<float, 8, 32, false>(t, SpeKernelArch::kScalar, 0);
+        AppendFloatFinalizeEntries<float, 16, 32, false>(t, SpeKernelArch::kScalar, 0);
+        AppendFloatFinalizeEntries<_spe_fp16_, 4, 16, false>(t, SpeKernelArch::kScalar, 0);
+        AppendFloatFinalizeEntries<_spe_fp16_, 8, 16, false>(t, SpeKernelArch::kScalar, 0);
+        AppendFloatFinalizeEntries<_spe_fp16_, 16, 32, false>(t, SpeKernelArch::kScalar, 0);
+        t.push_back(MakeDenseFinalizeEntry<ConstPackedPtr<float, Tile2D<16, 32>>, _spe_fp16_,
+                                           EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>(
+            SpeKernelArch::kScalar, 0,
+            &ske::spe_dense_epilogue_finalize_entry<
+                ConstPackedPtr<float, Tile2D<16, 32>>, PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                ske::scalar::spe_dense_epilogue_finalize<ConstPackedPtr<float, Tile2D<16, 32>>,
+                                                         PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                                                         EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>>));
+
+        AppendScalarQuantFinalizeEntries<8, 8>(t);
+        AppendScalarQuantFinalizeEntries<8, 16>(t);
+        AppendScalarQuantFinalizeEntries<16, 8>(t);
+        AppendScalarQuantFinalizeEntries<16, 32>(t);
+        return t;
+    }();
+    return kTable;
+}
+
+struct Im2colPackKSliceEntry {
+    SpeKernelArch                     arch;
+    size_t                            vector_info;
+    int                               bytes;
+    int                               mb, kb;
+    std::type_index                   layout;
+    ske::spe_im2col_pack_kslice_2d_fn fn;
+};
+
+template <size_t Bytes, size_t MB, size_t KB>
+Im2colPackKSliceEntry MakeIm2colPackKSliceEntry(SpeKernelArch                     arch,
+                                                size_t                            vec_info,
+                                                ske::spe_im2col_pack_kslice_2d_fn fn) {
+    using StorageElem = std::array<std::byte, Bytes>;
+    using OutT        = PackedPtr<StorageElem, Tile2D<MB, KB>>;
+    return {
+        arch, vec_info, static_cast<int>(Bytes), static_cast<int>(MB), static_cast<int>(KB), typeid(OutT), fn,
+    };
+}
+
+template <size_t Bytes, size_t MB, size_t KB>
+void AppendIm2colPackEntry(std::vector<Im2colPackKSliceEntry> & out, SpeKernelArch arch) {
+    using Elem = std::array<std::byte, Bytes>;
+    using InT  = ConstPackedPtr<Elem, Tile2D<1, 1>>;
+    using OutT = PackedPtr<Elem, Tile2D<MB, KB>>;
+    if (arch == SpeKernelArch::kRvv) {
+        out.push_back(MakeIm2colPackKSliceEntry<Bytes, MB, KB>(
+            arch, 0,
+            KCHUNK_RVV_FN(
+                (&ske::spe_im2col_pack_kslice_2d_entry<InT, OutT, ske::rvv::spe_im2col_pack_kslice_2d<InT, OutT>>) )));
+        return;
+    }
+    out.push_back(MakeIm2colPackKSliceEntry<Bytes, MB, KB>(
+        arch, 0, &ske::spe_im2col_pack_kslice_2d_entry<InT, OutT, ske::scalar::spe_im2col_pack_kslice_2d<InT, OutT>>));
+}
+
+const std::vector<Im2colPackKSliceEntry> & Im2colPackKSliceTable() {
+    static const std::vector<Im2colPackKSliceEntry> kTable = [] {
+        std::vector<Im2colPackKSliceEntry> t;
+        for (SpeKernelArch arch : { SpeKernelArch::kRvv, SpeKernelArch::kScalar }) {
+            AppendIm2colPackEntry<4, 4, 8>(t, arch);
+            AppendIm2colPackEntry<4, 8, 8>(t, arch);
+            AppendIm2colPackEntry<4, 16, 8>(t, arch);
+            AppendIm2colPackEntry<2, 4, 8>(t, arch);
+            AppendIm2colPackEntry<2, 8, 8>(t, arch);
+            AppendIm2colPackEntry<2, 16, 8>(t, arch);
+            AppendIm2colPackEntry<1, 8, 8>(t, arch);
+            AppendIm2colPackEntry<1, 16, 8>(t, arch);
+            AppendIm2colPackEntry<1, 16, 16>(t, arch);
+        }
+        return t;
+    }();
+    return kTable;
+}
+
+struct Im2colPackKSlice3dEntry {
+    SpeKernelArch                     arch;
+    size_t                            vector_info;
+    int                               bytes;
+    int                               mb, kb;
+    std::type_index                   layout;
+    ske::spe_im2col_pack_kslice_3d_fn fn;
+};
+
+template <size_t Bytes, size_t MB, size_t KB>
+Im2colPackKSlice3dEntry MakeIm2colPackKSlice3dEntry(SpeKernelArch                     arch,
+                                                    size_t                            vec_info,
+                                                    ske::spe_im2col_pack_kslice_3d_fn fn) {
+    using StorageElem = std::array<std::byte, Bytes>;
+    using OutT        = PackedPtr<StorageElem, Tile2D<MB, KB>>;
+    return {
+        arch, vec_info, static_cast<int>(Bytes), static_cast<int>(MB), static_cast<int>(KB), typeid(OutT), fn,
+    };
+}
+
+template <size_t Bytes, size_t MB, size_t KB>
+void AppendIm2colPack3dEntry(std::vector<Im2colPackKSlice3dEntry> & out, SpeKernelArch arch) {
+    using Elem = std::array<std::byte, Bytes>;
+    using InT  = ConstPackedPtr<Elem, Tile2D<1, 1>>;
+    using OutT = PackedPtr<Elem, Tile2D<MB, KB>>;
+    if (arch == SpeKernelArch::kRvv) {
+        out.push_back(MakeIm2colPackKSlice3dEntry<Bytes, MB, KB>(
+            arch, 0,
+            KCHUNK_RVV_FN(
+                (&ske::spe_im2col_pack_kslice_3d_entry<InT, OutT, ske::rvv::spe_im2col_pack_kslice_3d<InT, OutT>>) )));
+        return;
+    }
+    out.push_back(MakeIm2colPackKSlice3dEntry<Bytes, MB, KB>(
+        arch, 0, &ske::spe_im2col_pack_kslice_3d_entry<InT, OutT, ske::scalar::spe_im2col_pack_kslice_3d<InT, OutT>>));
+}
+
+const std::vector<Im2colPackKSlice3dEntry> & Im2colPackKSlice3dTable() {
+    static const std::vector<Im2colPackKSlice3dEntry> kTable = [] {
+        std::vector<Im2colPackKSlice3dEntry> t;
+        for (SpeKernelArch arch : { SpeKernelArch::kRvv, SpeKernelArch::kScalar }) {
+            AppendIm2colPack3dEntry<4, 4, 8>(t, arch);
+            AppendIm2colPack3dEntry<4, 8, 8>(t, arch);
+            AppendIm2colPack3dEntry<4, 16, 8>(t, arch);
+            AppendIm2colPack3dEntry<2, 4, 8>(t, arch);
+            AppendIm2colPack3dEntry<2, 8, 8>(t, arch);
+            AppendIm2colPack3dEntry<2, 16, 8>(t, arch);
+            AppendIm2colPack3dEntry<1, 8, 8>(t, arch);
+            AppendIm2colPack3dEntry<1, 16, 8>(t, arch);
+            AppendIm2colPack3dEntry<1, 16, 16>(t, arch);
+        }
+        return t;
+    }();
+    return kTable;
+}
+
+#undef KCHUNK_IME2_FN
+#undef KCHUNK_IME1_FN
+#undef KCHUNK_RVV_FN
+
+bool MatchesTargetArch(SpeKernelTarget target, SpeKernelArch arch, size_t vector_info) {
+    return arch == SpeKernelArch::kScalar || SupportsKernelArch(target, arch, vector_info);
+}
+
+int DTypeByteWidth(int dtype) {
+    if (dtype == DType(SpeKernelDType::kInt8) || dtype == DType(SpeKernelDType::kUInt8)) {
+        return 1;
+    }
+    if (dtype == DType(SpeKernelDType::kFloat16)) {
+        return 2;
+    }
+    if (dtype == DType(SpeKernelDType::kFloat32) || dtype == DType(SpeKernelDType::kInt32)) {
+        return 4;
+    }
+    return 0;
+}
+
+void RetainDenseKChunkKernels() {
+    volatile size_t retained = Mmt4dKChunkAccTable().size() + DirectConv2dKChunkAccTable().size() +
+                               DenseFinalizeTable().size() + Im2colPackKSliceTable().size() +
+                               Im2colPackKSlice3dTable().size();
+    (void) retained;
+}
+
+}  // namespace
+
+SpeKernelNs SelectSpeMmt4dKChunkAccNs(SpeKernelTarget arch, int dtype, int mb, int nb, int kb, bool perm_inner) {
+    for (const auto & entry : Mmt4dKChunkAccTable()) {
+        if (entry.dtype == dtype && entry.mb == mb && entry.nb == nb && entry.kb == kb &&
+            entry.perm_inner == perm_inner && MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_mmt4d_kchunk_acc instance");
+}
+
+SpeKernelNs SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget arch,
+                                             int             dtype,
+                                             int             mb,
+                                             int             nb,
+                                             int             kb,
+                                             int             kh,
+                                             int             kw,
+                                             int             sh,
+                                             int             sw) {
+    const std::array<int, 2> kernel{ kh, kw };
+    const std::array<int, 2> strides{ sh, sw };
+    for (const auto & entry : DirectConv2dKChunkAccTable()) {
+        if (entry.dtype == dtype && entry.mb == mb && entry.nb == nb && entry.kb == kb && entry.kernel == kernel &&
+            entry.strides == strides && MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_direct_conv2d_kchunk_acc instance");
+}
+
+SpeKernelNs SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget arch,
+                                             std::type_index acc_type,
+                                             std::type_index out_type,
+                                             uint64_t        epilogue) {
+    for (const auto & entry : DenseFinalizeTable()) {
+        if (entry.acc_type == acc_type && entry.out_type == out_type && entry.epilogue == epilogue &&
+            MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_dense_epilogue_finalize instance");
+}
+
+SpeKernelNs SelectSpeIm2colPackKSlice2dNs(SpeKernelTarget arch, int dtype, int mb, int kb) {
+    const int bytes = DTypeByteWidth(dtype);
+    for (const auto & entry : Im2colPackKSliceTable()) {
+        if (entry.bytes == bytes && entry.mb == mb && entry.kb == kb &&
+            MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_im2col_pack_kslice_2d instance");
+}
+
+SpeKernelNs SelectSpeIm2colPackKSlice3dNs(SpeKernelTarget arch, int dtype, int mb, int kb) {
+    const int bytes = DTypeByteWidth(dtype);
+    for (const auto & entry : Im2colPackKSlice3dTable()) {
+        if (entry.bytes == bytes && entry.mb == mb && entry.kb == kb &&
+            MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_im2col_pack_kslice_3d instance");
+}
+
 }  // namespace backends
 }  // namespace cinn
+
+namespace mlir::speir::spekernel_ext {
+
+spe_mmt4d_kchunk_acc_artifact get_spe_mmt4d_kchunk_acc_function(uint64_t arch, std::type_index operands) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::Mmt4dKChunkAccTable()) {
+        if (entry.fn != nullptr && entry.operands == operands &&
+            cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, entry.acc_tile_bytes, entry.acc_type, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+spe_direct_conv2d_kchunk_acc_artifact get_spe_direct_conv2d_kchunk_acc_function(uint64_t                   arch,
+                                                                                std::type_index            operands,
+                                                                                const std::array<int, 2> & kernel_shape,
+                                                                                const std::array<int, 2> & strides) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::DirectConv2dKChunkAccTable()) {
+        if (entry.fn != nullptr && entry.operands == operands && entry.kernel == kernel_shape &&
+            entry.strides == strides && cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, entry.acc_tile_bytes, entry.acc_type, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+spe_dense_epilogue_finalize_artifact get_spe_dense_epilogue_finalize_function(uint64_t        arch,
+                                                                              std::type_index acc_type,
+                                                                              std::type_index out_type,
+                                                                              size_t          epilogue) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::DenseFinalizeTable()) {
+        if (entry.fn != nullptr && entry.acc_type == acc_type && entry.out_type == out_type &&
+            entry.epilogue == epilogue && cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+spe_im2col_pack_kslice_2d_artifact get_spe_im2col_pack_kslice_2d_function(uint64_t arch, std::type_index layout) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::Im2colPackKSliceTable()) {
+        if (entry.fn != nullptr && entry.layout == layout &&
+            cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+spe_im2col_pack_kslice_3d_artifact get_spe_im2col_pack_kslice_3d_function(uint64_t arch, std::type_index layout) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::Im2colPackKSlice3dTable()) {
+        if (entry.fn != nullptr && entry.layout == layout &&
+            cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+}  // namespace mlir::speir::spekernel_ext

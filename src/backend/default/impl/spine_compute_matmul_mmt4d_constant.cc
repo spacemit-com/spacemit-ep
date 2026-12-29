@@ -16,6 +16,7 @@ using detail::CeilDivide;
 using detail::Multiply;
 
 constexpr int64_t kMinSharedPackedABytes = 16 * 1024;
+constexpr int64_t kSplitKPartialsBudget  = 4 * 1024 * 1024;
 
 class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
   public:
@@ -31,7 +32,8 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                 trans_a_ ? detail::PackedMatrixLayout::Source::TransposedMatmul :
                            detail::PackedMatrixLayout::Source::Matmul),
         padding_algorithm_(item.GetStringAttribute("padding_algorithm", "EXPLICIT")),
-        quantized_(inputs[0].dtype == core::dtype::kInt8) {
+        quantized_(inputs[0].dtype == core::dtype::kInt8),
+        core_arch_id_(SpineArchInfoDef{ options.arch }.fields.core_arch_id) {
         if (quantized_ && config_.perm_inner) {
             SPINE_THROW_INVALID_ARGUMENT("native dense algorithm dtype/packing mismatch");
         }
@@ -53,6 +55,9 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         if ((epilogue_.residual_add ? !matrix_add_kernel_ : !matrix_kernel_) || !pack_) {
             SPINE_THROW_INVALID_ARGUMENT("native constant MatMul MMT4D artifact unavailable");
         }
+        kchunk_ = detail::SelectMmt4dKChunkKernels(options.arch, inputs[0].dtype, output.dtype, config_.mb, config_.nb,
+                                                   config_.kb, config_.perm_inner, epilogue_.flags, 0,
+                                                   epilogue_.residual_add);
     }
 
     std::string_view Name() const override {
@@ -62,7 +67,8 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
     }
 
     size_t WorkspaceBytes() const override {
-        return static_cast<size_t>(Add(schedule_.shared_a_bytes, Multiply(worker_bytes_, schedule_.workers)));
+        const int64_t shared_prefix = Add(schedule_.shared_a_bytes, schedule_.partials_bytes);
+        return static_cast<size_t>(Add(shared_prefix, Multiply(worker_bytes_, schedule_.workers)));
     }
 
     void ReDispatch(const OperatorItem &                 item,
@@ -107,19 +113,42 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
             !trans_a_ && total_packed_a >= kMinSharedPackedABytes && total_packed_a <= detail::kDensePackedACacheBudget;
         const bool allow_a_cache =
             input_layout_.Compact() && output_layout_.Compact() && residual_compact && !(trans_a_ && rank > 2);
+        const bool uniform_m_tiles = output_layout_.Compact() && residual_compact &&
+                                     (!trans_a_ || rank == 2 || (output.shape[rank - 2] % config_.mb) == 0);
+
+        detail::DenseKChunkConfig k_cfg;
+        k_cfg.allow_seq_k         = kchunk_.available && m > 0 && packed_.k > config_.kb;
+        k_cfg.allow_split_k       = k_cfg.allow_seq_k && options.workers > 1 && config_.groups == 1 && uniform_m_tiles;
+        k_cfg.allow_tiled_split_k = k_cfg.allow_split_k;
+        k_cfg.allow_shared_packed_a = k_cfg.allow_seq_k && input_layout_.Compact() && output_layout_.Compact() &&
+                                      residual_compact && !trans_a_ && total_packed_a >= kMinSharedPackedABytes &&
+                                      total_packed_a <= detail::kDenseKChunkSharedABudget;
+        k_cfg.acc_tile_bytes          = kchunk_.acc_tile_bytes;
+        k_cfg.split_k_partials_budget = kSplitKPartialsBudget;
+
         schedule_ = detail::MakeDenseSchedule(
             m, packed_.n, packed_.k, config_.groups, packed_.bytes,
             [&](int64_t, int64_t) { return epilogue_.MetadataBytes(); }, false, config_, options, allow_shared_a,
-            allow_a_cache);
+            allow_a_cache, k_cfg);
         if (!input_layout_.Compact() || !output_layout_.Compact() || !residual_compact || (trans_a_ && rank > 2)) {
             schedule_.a_cache_bytes  = 0;
             schedule_.shared_a_bytes = 0;
         }
+        const int64_t stage_k =
+            schedule_.k_mode == detail::DenseKMode::None ? packed_.k : std::min(packed_.k, schedule_.k_tile);
         stage_offset_ = schedule_.worker_bytes;
         stage_bytes_  = trans_a_ || input_layout_.Compact() ?
                             0 :
-                            Align(Multiply(Multiply(schedule_.m_tile, packed_.k), packed_.bytes));
-        worker_bytes_ = Add(stage_offset_, stage_bytes_);
+                            Align(Multiply(Multiply(schedule_.m_tile, stage_k), packed_.bytes));
+        const bool alias_direct =
+            !trans_a_ && detail::IsPackRowStrideAliasing(input_layout_.RowStride(), packed_.bytes, schedule_.m,
+                                                         config_.mb, packed_.bytes, core_arch_id_);
+        const bool alias_staged = stage_bytes_ > 0 && detail::IsPackRowStrideAliasing(
+                                                          Multiply(stage_k, packed_.bytes), packed_.bytes,
+                                                          schedule_.m_tile, config_.mb, packed_.bytes, core_arch_id_);
+        alias_stage_offset_ = Add(stage_offset_, stage_bytes_);
+        alias_stage_bytes_  = detail::PackAliasStageBytes(config_.mb, alias_direct || alias_staged);
+        worker_bytes_       = Add(alias_stage_offset_, alias_stage_bytes_);
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -132,6 +161,52 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         if (worker_num != schedule_.workers) {
             SPINE_THROW_INVALID_ARGUMENT("algorithm worker count mismatch");
         }
+        if (schedule_.m == 0) {
+            return;
+        }
+
+        // K-blocked execution paths (SeqK and SplitK).
+        if (schedule_.k_mode != detail::DenseKMode::None) {
+            if ((input_layout_.count && !detail::BufferData(inputs[0])) || !detail::BufferData(inputs[1]) ||
+                !detail::BufferData(outputs[0]) || !workspace || !detail::BufferData(inputs[5]) ||
+                (epilogue_.residual_add && !detail::BufferData(inputs[9]))) {
+                SPINE_THROW_INVALID_ARGUMENT("missing prepared dense algorithm buffers");
+            }
+            bool has_shared_a = false;
+            if (schedule_.shared_a_bytes > 0) {
+                const bool needs_sync = schedule_.k_mode == detail::DenseKMode::SplitK || schedule_.n_threads > 1;
+                if (needs_sync) {
+                    if (context != nullptr) {
+                        const int64_t mc          = CeilDivide(schedule_.m, config_.mb);
+                        const int64_t panel_begin = detail::PartitionStart(mc, worker_id, worker_num);
+                        const int64_t panel_end   = detail::PartitionStart(mc, worker_id + 1, worker_num);
+                        PackSharedAPanels(inputs, workspace, worker_id, panel_begin, panel_end);
+                        SPINE_EXPECT(context->sync() == spert::Status::Ok,
+                                     "K-blocked shared packed A synchronization failed");
+                        has_shared_a = true;
+                    }
+                } else {
+                    const auto range = detail::GetDenseWorkerRange(schedule_, worker_id);
+                    if (range.m_begin < range.m_end && range.n_begin < range.n_end && range.group_begin < 1) {
+                        PackSharedAPanels(inputs, workspace, worker_id, range.m_begin / config_.mb,
+                                          CeilDivide(range.m_end, config_.mb));
+                    }
+                    has_shared_a = true;
+                }
+            }
+            if (schedule_.k_mode == detail::DenseKMode::SplitK) {
+                RunSplitK(inputs, outputs, workspace, worker_id, worker_num, context, has_shared_a);
+            } else {
+                const auto range = detail::GetDenseWorkerRange(schedule_, worker_id);
+                if (range.m_begin < range.m_end && range.n_begin < range.n_end && range.group_begin < 1) {
+                    RunSeqK(inputs, outputs, workspace, worker_id, context, range.m_begin, range.m_end, range.n_begin,
+                            range.n_end, has_shared_a);
+                }
+            }
+            return;
+        }
+
+        // Baseline `None` path (with 8 KiB L1D set-aliasing protection).
         const bool use_shared_a = schedule_.shared_a_bytes > 0 && context != nullptr;
         if (use_shared_a) {
             if ((input_layout_.count && !detail::BufferData(inputs[0])) || !workspace ||
@@ -141,16 +216,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
             const int64_t mc          = CeilDivide(schedule_.m, config_.mb);
             const int64_t panel_begin = detail::PartitionStart(mc, worker_id, worker_num);
             const int64_t panel_end   = detail::PartitionStart(mc, worker_id + 1, worker_num);
-            if (panel_begin < panel_end) {
-                const int64_t row_begin = panel_begin * config_.mb;
-                const int64_t rows      = std::min(panel_end * config_.mb, schedule_.m) - row_begin;
-                const auto *  x         = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
-                auto *        dst       = static_cast<uint8_t *>(workspace) + panel_begin * packed_.a_row;
-                pack_(const_cast<uint8_t *>(x), input_layout_.Offset(row_begin * packed_.ic),
-                      { input_layout_.RowStride(), packed_.bytes }, dst, 0, { packed_.a_row, packed_.a_block },
-                      { rows, packed_.k }, { panel_end - panel_begin, packed_.kc, config_.mb, config_.kb },
-                      detail::BufferData(inputs[5]));
-            }
+            PackSharedAPanels(inputs, workspace, worker_id, panel_begin, panel_end);
             SPINE_EXPECT(context->sync() == spert::Status::Ok, "shared packed A synchronization failed");
         }
         const auto range = detail::GetDenseWorkerRange(schedule_, worker_id);
@@ -206,30 +272,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                 if (schedule_.a_cache_bytes && schedule_.order == detail::DenseLoopOrder::NM && ni != range.n_begin) {
                     spe_memcpy(a, cache, packed_bytes);
                 } else {
-                    const auto * x      = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
-                    const void * source = x;
-                    int64_t offset = input_layout_.Offset(linear_m * packed_.ic), stride = input_layout_.RowStride();
-                    int64_t k_stride = packed_.bytes;
-                    if (trans_a_) {
-                        // Pack the logical [M,K] directly from each physical [K,M] matrix.
-                        offset   = input_layout_.Offset((mi / matrix_m) * matrix_m * packed_.k + mi % matrix_m);
-                        stride   = input_layout_.strides.back();
-                        k_stride = input_layout_.strides[input_layout_.shape.size() - 2];
-                    } else if (input_layout_.RowRun(linear_m, linear_m + rows) < rows) {
-                        auto * stage = scratch + stage_offset_;
-                        for (int64_t row = 0; row < rows; ++row) {
-                            spe_memcpy(stage + row * packed_.k * packed_.bytes,
-                                          x + input_layout_.Offset((linear_m + row) * packed_.ic),
-                                          packed_.k * packed_.bytes);
-                        }
-                        source = stage;
-                        offset = 0;
-                        stride = packed_.k * packed_.bytes;
-                    }
-                    pack_(const_cast<void *>(source), offset, { stride, k_stride }, a, 0,
-                             { packed_.a_row, packed_.a_block }, { rows, packed_.k },
-                             { CeilDivide(rows, config_.mb), packed_.kc, config_.mb, config_.kb },
-                             detail::BufferData(inputs[5]));
+                    PackAChunk(inputs, scratch, linear_m, rows, 0, packed_.k, a, packed_.a_row);
                     if (schedule_.a_cache_bytes) {
                         spe_memcpy(cache, a, packed_bytes);
                     }
@@ -280,20 +323,345 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
     }
 
   private:
+    void PackSharedAPanels(const std::vector<DLTensor *> & inputs,
+                           void *                          workspace,
+                           int64_t                         worker_id,
+                           int64_t                         panel_begin,
+                           int64_t                         panel_end) const {
+        if (panel_begin >= panel_end) {
+            return;
+        }
+        const int64_t shared_prefix  = Add(schedule_.shared_a_bytes, schedule_.partials_bytes);
+        const int64_t row_begin      = panel_begin * config_.mb;
+        const int64_t rows           = std::min(panel_end * config_.mb, schedule_.m) - row_begin;
+        const auto *  x              = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
+        auto *        dst            = static_cast<uint8_t *>(workspace) + panel_begin * packed_.a_row;
+        auto *        worker_scratch = static_cast<uint8_t *>(workspace) + shared_prefix + worker_id * worker_bytes_;
+        detail::PackAliasSafe(pack_, x, input_layout_.Offset(row_begin * packed_.ic), input_layout_.RowStride(),
+                              packed_.bytes, dst, 0, packed_.a_row, packed_.a_block, rows, packed_.k, config_.mb,
+                              config_.kb, packed_.bytes, detail::BufferData(inputs[5]), core_arch_id_,
+                              worker_scratch + alias_stage_offset_, static_cast<size_t>(alias_stage_bytes_));
+    }
+
+    void PackAChunk(const std::vector<DLTensor *> & inputs,
+                    uint8_t *                       scratch,
+                    int64_t                         linear_m,
+                    int64_t                         rows,
+                    int64_t                         k_begin,
+                    int64_t                         k_valid,
+                    uint8_t *                       dst,
+                    int64_t                         dst_row_stride) const {
+        const auto * x        = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
+        const void * source   = x;
+        int64_t      offset   = input_layout_.Offset(linear_m * packed_.ic) + k_begin * packed_.bytes;
+        int64_t      stride   = input_layout_.RowStride();
+        int64_t      k_stride = packed_.bytes;
+        if (trans_a_) {
+            const auto matrix_m = output_layout_.shape[output_layout_.shape.size() - 2];
+            stride              = input_layout_.strides.back();
+            k_stride            = input_layout_.strides[input_layout_.shape.size() - 2];
+            offset = input_layout_.Offset((linear_m / matrix_m) * matrix_m * packed_.k + linear_m % matrix_m) +
+                     k_begin * k_stride;
+        } else if (input_layout_.RowRun(linear_m, linear_m + rows) < rows) {
+            auto *        stage     = scratch + stage_offset_;
+            const int64_t row_bytes = k_valid * packed_.bytes;
+            for (int64_t row = 0; row < rows; ++row) {
+                spe_memcpy(stage + row * row_bytes,
+                           x + input_layout_.Offset((linear_m + row) * packed_.ic) + k_begin * packed_.bytes,
+                           static_cast<size_t>(row_bytes));
+            }
+            source = stage;
+            offset = 0;
+            stride = row_bytes;
+        }
+        detail::PackAliasSafe(pack_, source, offset, stride, k_stride, dst, 0, dst_row_stride, packed_.a_block, rows,
+                              k_valid, config_.mb, config_.kb, packed_.bytes, detail::BufferData(inputs[5]),
+                              core_arch_id_, scratch + alias_stage_offset_, static_cast<size_t>(alias_stage_bytes_));
+    }
+
+    void RunSeqK(const std::vector<DLTensor *> & inputs,
+                 std::vector<DLTensor *> &       outputs,
+                 void *                          workspace,
+                 int64_t                         worker_id,
+                 spert::Context *                context,
+                 int64_t                         m_begin,
+                 int64_t                         m_end,
+                 int64_t                         n_begin,
+                 int64_t                         n_end,
+                 bool                            has_shared_a) const {
+        const int64_t shared_prefix = Add(schedule_.shared_a_bytes, schedule_.partials_bytes);
+        auto *        scratch       = static_cast<uint8_t *>(workspace) + shared_prefix + worker_id * worker_bytes_;
+        auto *        shared        = context ? static_cast<uint8_t *>(context->shared_buffer().data) : nullptr;
+        const bool    tcm = detail::CanUseDenseTcm(schedule_.tcm, shared, context ? context->shared_buffer().size : 0);
+        const bool    a_in_tcm      = tcm && schedule_.tcm.a_offset >= 0;
+        const bool    copy_sh_a_tcm = a_in_tcm && schedule_.tcm.has_hardware_tcm;
+        auto *        a_buf         = a_in_tcm ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
+        auto *        b_tcm         = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
+        auto *        acc_buf =
+            tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : scratch + schedule_.acc_offset;
+        auto * metadata = tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
+                                                                  scratch + schedule_.bias_offset;
+        epilogue_.CopyGroup(metadata, 0, inputs);
+
+        const auto *  sh_a_root  = static_cast<const uint8_t *>(workspace);
+        const auto *  b_root     = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
+        const int64_t tile_bytes = schedule_.acc_tile_bytes;
+        const auto    matrix_m   = output_layout_.shape[output_layout_.shape.size() - 2];
+
+        for (int64_t mi = m_begin; mi < m_end;) {
+            int64_t rows = std::min(schedule_.m_tile, output_layout_.RowRun(mi, m_end));
+            if (epilogue_.residual_add) {
+                rows = std::min(rows, residual_layout_.RowRun(mi, m_end));
+            }
+            if (trans_a_) {
+                rows = std::min(rows, matrix_m - mi % matrix_m);
+            }
+            const int64_t m_panels = CeilDivide(rows, config_.mb);
+            const auto *  a_m_base = sh_a_root + (mi / config_.mb) * packed_.a_row;
+            for (int64_t ni = n_begin; ni < n_end; ni += schedule_.n_tile) {
+                const int64_t                cols       = std::min(schedule_.n_tile, n_end - ni);
+                const int64_t                n_panels   = CeilDivide(cols, config_.nb);
+                const std::array<int64_t, 2> acc_stride = { n_panels * tile_bytes, tile_bytes };
+                const auto *                 b_n_base   = b_root + (ni / config_.nb) * packed_.b_row;
+
+                for (int64_t k_begin = 0; k_begin < packed_.k; k_begin += schedule_.k_tile) {
+                    const int64_t k_valid     = std::min(schedule_.k_tile, packed_.k - k_begin);
+                    const int64_t kc_local    = CeilDivide(k_valid, config_.kb);
+                    const int64_t a_row_local = kc_local * packed_.a_block;
+                    const int64_t b_row_local = kc_local * packed_.b_block;
+                    const int64_t a_chunk_off = (k_begin / config_.kb) * packed_.a_block;
+                    const int64_t b_chunk_off = (k_begin / config_.kb) * packed_.b_block;
+
+                    const uint8_t * a_ptr    = a_buf;
+                    int64_t         a_stride = a_row_local;
+                    if (has_shared_a) {
+                        if (copy_sh_a_tcm) {
+                            detail::CopyPackedBChunk(a_buf, a_m_base, m_panels, packed_.a_row, a_chunk_off,
+                                                     a_row_local);
+                        } else {
+                            a_ptr    = a_m_base + a_chunk_off;
+                            a_stride = packed_.a_row;
+                        }
+                    } else {
+                        PackAChunk(inputs, scratch, mi, rows, k_begin, k_valid, a_buf, a_row_local);
+                    }
+                    const uint8_t * b_ptr    = b_n_base + b_chunk_off;
+                    int64_t         b_stride = packed_.b_row;
+                    if (b_tcm) {
+                        detail::CopyPackedBChunk(b_tcm, b_n_base, n_panels, packed_.b_row, b_chunk_off, b_row_local);
+                        b_ptr    = b_tcm;
+                        b_stride = b_row_local;
+                    }
+                    kchunk_.mmt4d_acc(a_ptr, { a_stride, packed_.a_block }, b_ptr, { b_stride, packed_.b_block },
+                                      acc_buf, acc_stride, rows, cols, kc_local, k_begin == 0);
+                }
+                auto                         ep       = epilogue_.Bind(inputs, ni, config_.nb, metadata);
+                const int64_t                elem_idx = mi * packed_.n + ni;
+                const std::array<int64_t, 2> out_str  = { config_.mb * output_layout_.RowStride(),
+                                                          output_layout_.RowStride() };
+                const void *                 rhs_ptr  = epilogue_.residual_add ?
+                                                            static_cast<const uint8_t *>(detail::BufferData(inputs[9])) +
+                                               residual_layout_.Offset(elem_idx) :
+                                                            nullptr;
+                const std::array<int64_t, 2> rhs_str =
+                    epilogue_.residual_add ? std::array<int64_t, 2>{ config_.mb * residual_layout_.RowStride(),
+                                                                     residual_layout_.RowStride() } :
+                                             std::array<int64_t, 2>{ 0, 0 };
+                auto * out_ptr =
+                    static_cast<uint8_t *>(detail::BufferData(outputs[0])) + output_layout_.Offset(elem_idx);
+                kchunk_.finalize(acc_buf, acc_stride, 0, 1, rhs_ptr, rhs_str, out_ptr, out_str, rows, cols, 0, 0, &ep);
+            }
+            mi += rows;
+        }
+    }
+
+    void RunSplitK(const std::vector<DLTensor *> & inputs,
+                   std::vector<DLTensor *> &       outputs,
+                   void *                          workspace,
+                   int64_t                         worker_id,
+                   int64_t                         worker_num,
+                   spert::Context *                context,
+                   bool                            has_shared_a) const {
+        // Context-free fallback: deterministic barrier-free SeqK across workers.
+        if (context == nullptr) {
+            const int64_t m_blocks = CeilDivide(schedule_.m, config_.mb);
+            const int64_t n_blocks = CeilDivide(schedule_.n, config_.nb);
+            int64_t       m_begin = 0, m_end = schedule_.m, n_begin = 0, n_end = schedule_.n;
+            if (m_blocks >= n_blocks) {
+                m_begin = std::min(detail::PartitionStart(m_blocks, worker_id, worker_num) * config_.mb, schedule_.m);
+                m_end = std::min(detail::PartitionStart(m_blocks, worker_id + 1, worker_num) * config_.mb, schedule_.m);
+            } else {
+                n_begin = std::min(detail::PartitionStart(n_blocks, worker_id, worker_num) * config_.nb, schedule_.n);
+                n_end = std::min(detail::PartitionStart(n_blocks, worker_id + 1, worker_num) * config_.nb, schedule_.n);
+            }
+            if (m_begin < m_end && n_begin < n_end) {
+                RunSeqK(inputs, outputs, workspace, worker_id, nullptr, m_begin, m_end, n_begin, n_end, false);
+            }
+            return;
+        }
+
+        const int64_t shared_prefix = Add(schedule_.shared_a_bytes, schedule_.partials_bytes);
+        const auto *  sh_a_root     = static_cast<const uint8_t *>(workspace);
+        auto *        partials_base = static_cast<uint8_t *>(workspace) + schedule_.shared_a_bytes;
+        auto *        scratch       = static_cast<uint8_t *>(workspace) + shared_prefix + worker_id * worker_bytes_;
+
+        const int64_t                tile_bytes     = schedule_.acc_tile_bytes;
+        const auto *                 b_root         = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
+        const auto                   matrix_m       = output_layout_.shape[output_layout_.shape.size() - 2];
+        const int64_t                out_row_stride = output_layout_.RowStride();
+        const std::array<int64_t, 2> out_str        = { config_.mb * out_row_stride, out_row_stride };
+        const std::array<int64_t, 2> rhs_str =
+            epilogue_.residual_add ?
+                std::array<int64_t, 2>{ config_.mb * residual_layout_.RowStride(), residual_layout_.RowStride() } :
+                std::array<int64_t, 2>{ 0, 0 };
+        const auto * rhs_root =
+            epilogue_.residual_add ? static_cast<const uint8_t *>(detail::BufferData(inputs[9])) : nullptr;
+        auto * out_root = static_cast<uint8_t *>(detail::BufferData(outputs[0]));
+
+        const int64_t m_step    = schedule_.m_macro > 0 ? schedule_.m_macro : schedule_.m;
+        const int64_t n_step    = schedule_.n_macro > 0 ? schedule_.n_macro : schedule_.n;
+        int64_t       macro_idx = 0;
+        for (int64_t m0 = 0; m0 < schedule_.m; m0 += m_step) {
+            const int64_t m1       = std::min(m0 + m_step, schedule_.m);
+            const int64_t macro_mc = CeilDivide(m1 - m0, config_.mb);
+            for (int64_t n0 = 0; n0 < schedule_.n; n0 += n_step, ++macro_idx) {
+                const int64_t n1           = std::min(n0 + n_step, schedule_.n);
+                const int64_t macro_nc     = CeilDivide(n1 - n0, config_.nb);
+                // Ping-pong double buffer: 1 barrier per macro-block with zero WAR race.
+                auto *        cur_partials = partials_base + (macro_idx & 1) * schedule_.partials_buf_stride;
+                const std::array<int64_t, 2> macro_acc_stride = { macro_nc * tile_bytes, tile_bytes };
+
+                // Re-acquire thread-local shared_buffer() at Phase 1 entry (safe across prior sync()).
+                auto *     shared        = static_cast<uint8_t *>(context->shared_buffer().data);
+                const bool tcm           = detail::CanUseDenseTcm(schedule_.tcm, shared, context->shared_buffer().size);
+                const bool a_in_tcm      = tcm && schedule_.tcm.a_offset >= 0;
+                const bool copy_sh_a_tcm = a_in_tcm && schedule_.tcm.has_hardware_tcm;
+                auto *     a_buf         = a_in_tcm ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
+                auto *     b_tcm   = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
+                auto *     acc_tcm = tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
+
+                // Phase 1: Parallel K-split accumulation into cur_partials[k_tid].
+                const auto range = detail::GetDenseMacroWorkerRange(schedule_, worker_id, m0, m1, n0, n1);
+                if (range.group_begin < 1 && range.m_begin < range.m_end && range.n_begin < range.n_end &&
+                    range.k_begin < range.k_end) {
+                    const bool multi_k_chunk = (range.k_end - range.k_begin) > schedule_.k_tile;
+                    const bool stage_in_tcm  = multi_k_chunk && acc_tcm != nullptr;
+                    for (int64_t mi = range.m_begin; mi < range.m_end;) {
+                        int64_t rows = std::min(schedule_.m_tile, range.m_end - mi);
+                        if (trans_a_) {
+                            rows = std::min(rows, matrix_m - mi % matrix_m);
+                        }
+                        const int64_t m_panels = CeilDivide(rows, config_.mb);
+                        const auto *  a_m_base = sh_a_root + (mi / config_.mb) * packed_.a_row;
+                        for (int64_t ni = range.n_begin; ni < range.n_end; ni += schedule_.n_tile) {
+                            const int64_t                cols          = std::min(schedule_.n_tile, range.n_end - ni);
+                            const int64_t                n_panels      = CeilDivide(cols, config_.nb);
+                            const std::array<int64_t, 2> local_acc_str = { n_panels * tile_bytes, tile_bytes };
+                            const int64_t partial_offset               = range.k_tid * schedule_.partials_split_stride +
+                                                           ((mi - m0) / config_.mb) * macro_acc_stride[0] +
+                                                           ((ni - n0) / config_.nb) * tile_bytes;
+                            const auto * b_n_base = b_root + (ni / config_.nb) * packed_.b_row;
+
+                            for (int64_t k_begin = range.k_begin; k_begin < range.k_end; k_begin += schedule_.k_tile) {
+                                const int64_t k_valid     = std::min(schedule_.k_tile, range.k_end - k_begin);
+                                const int64_t kc_local    = CeilDivide(k_valid, config_.kb);
+                                const int64_t a_row_local = kc_local * packed_.a_block;
+                                const int64_t b_row_local = kc_local * packed_.b_block;
+                                const int64_t a_chunk_off = (k_begin / config_.kb) * packed_.a_block;
+                                const int64_t b_chunk_off = (k_begin / config_.kb) * packed_.b_block;
+
+                                const uint8_t * a_ptr    = a_buf;
+                                int64_t         a_stride = a_row_local;
+                                if (has_shared_a) {
+                                    if (copy_sh_a_tcm) {
+                                        detail::CopyPackedBChunk(a_buf, a_m_base, m_panels, packed_.a_row, a_chunk_off,
+                                                                 a_row_local);
+                                    } else {
+                                        a_ptr    = a_m_base + a_chunk_off;
+                                        a_stride = packed_.a_row;
+                                    }
+                                } else {
+                                    PackAChunk(inputs, scratch, mi, rows, k_begin, k_valid, a_buf, a_row_local);
+                                }
+                                const uint8_t * b_ptr    = b_n_base + b_chunk_off;
+                                int64_t         b_stride = packed_.b_row;
+                                if (b_tcm) {
+                                    detail::CopyPackedBChunk(b_tcm, b_n_base, n_panels, packed_.b_row, b_chunk_off,
+                                                             b_row_local);
+                                    b_ptr    = b_tcm;
+                                    b_stride = b_row_local;
+                                }
+                                if (stage_in_tcm) {
+                                    kchunk_.mmt4d_acc(a_ptr, { a_stride, packed_.a_block }, b_ptr,
+                                                      { b_stride, packed_.b_block }, acc_tcm, local_acc_str, rows, cols,
+                                                      kc_local, k_begin == range.k_begin);
+                                } else {
+                                    kchunk_.mmt4d_acc(a_ptr, { a_stride, packed_.a_block }, b_ptr,
+                                                      { b_stride, packed_.b_block }, cur_partials + partial_offset,
+                                                      macro_acc_stride, rows, cols, kc_local, k_begin == range.k_begin);
+                                }
+                            }
+                            if (stage_in_tcm) {
+                                for (int64_t mp = 0; mp < m_panels; ++mp) {
+                                    spe_memcpy(cur_partials + partial_offset + mp * macro_acc_stride[0],
+                                               acc_tcm + mp * local_acc_str[0],
+                                               static_cast<size_t>(n_panels * tile_bytes));
+                                }
+                            }
+                        }
+                        mi += rows;
+                    }
+                }
+
+                // All worker_num threads unconditionally enter the barrier before Phase 2.
+                SPINE_EXPECT(context->sync() == spert::Status::Ok, "SplitK partial synchronization failed");
+
+                // Phase 2: Parallel reduction + single-shot epilogue finalization for this macro-block.
+                const int64_t macro_tiles = Multiply(macro_mc, macro_nc);
+                const int64_t t_begin     = detail::PartitionStart(macro_tiles, worker_id, worker_num);
+                const int64_t t_end       = detail::PartitionStart(macro_tiles, worker_id + 1, worker_num);
+                if (t_begin < t_end) {
+                    auto *     p2_shared = static_cast<uint8_t *>(context->shared_buffer().data);
+                    const bool p2_tcm = detail::CanUseDenseTcm(schedule_.tcm, p2_shared, context->shared_buffer().size);
+                    auto * metadata = p2_tcm && schedule_.tcm.bias_offset >= 0 ? p2_shared + schedule_.tcm.bias_offset :
+                                                                                 scratch + schedule_.bias_offset;
+                    epilogue_.CopyGroup(metadata, 0, inputs);
+                    for (int64_t t = t_begin; t < t_end; ++t) {
+                        const int64_t lmc      = t / macro_nc;
+                        const int64_t lnc      = t % macro_nc;
+                        const int64_t mi       = m0 + lmc * config_.mb;
+                        const int64_t ni       = n0 + lnc * config_.nb;
+                        const int64_t rows     = std::min(config_.mb, m1 - mi);
+                        const int64_t cols     = std::min(config_.nb, n1 - ni);
+                        const int64_t elem_idx = mi * packed_.n + ni;
+                        const void *  rhs_ptr  = rhs_root ? (rhs_root + residual_layout_.Offset(elem_idx)) : nullptr;
+                        auto          ep       = epilogue_.Bind(inputs, ni, config_.nb, metadata);
+                        kchunk_.finalize(cur_partials + lmc * macro_acc_stride[0] + lnc * tile_bytes, macro_acc_stride,
+                                         schedule_.partials_split_stride, schedule_.split_k, rhs_ptr, rhs_str,
+                                         out_root + output_layout_.Offset(elem_idx), out_str, rows, cols, 0, 0, &ep);
+                    }
+                }
+            }
+        }
+    }
+
     const ConvKernelConfig           config_;
     const bool                       trans_a_;
     const detail::PackedMatrixLayout packed_;
     const std::string                padding_algorithm_;
     const bool                       quantized_;
+    const SpineCoreArchID            core_arch_id_;
     detail::AlgorithmEpilogue        epilogue_;
     sk::spe_mmt4d_function_def       matrix_kernel_;
     sk::spe_mmt4d_add_function_def   matrix_add_kernel_;
     sk::spe_pack_function_def        pack_;
+    detail::DenseKChunkKernels       kchunk_;
 
     TensorLayout          input_layout_, output_layout_, residual_layout_;
     detail::DenseSchedule schedule_;
     int64_t               worker_bytes_{ 0 };
     int64_t               stage_offset_{ 0 }, stage_bytes_{ 0 };
+    int64_t               alias_stage_offset_{ 0 }, alias_stage_bytes_{ 0 };
 };
 }  // namespace
 

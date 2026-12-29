@@ -17,3 +17,7 @@ RVV 填充操作负责整行填充和开头需要完整填充的 M 块。三种�
 每段最多处理 65536 个 K 元素，用 `vslideup` 将四个首行拼成 32 个通道，拓宽到 INT64 后跨段累加。
 行列修正、缩放、偏置、裁剪和输出转换都在寄存器中完成。M 尾块只读取有效通道参数并写回有效输出。
 量化语义见 [MV 约定](scalar.md#int8-mv)。
+
+## 稠密 K 分块累加与单次尾处理
+
+`spe_mmt4d_kchunk_acc`、`spe_direct_conv2d_kchunk_acc`（覆盖 FP16/INT8 3×3 s1 及 INT8 1×{3,5,7,11} s1）和 `spe_dense_epilogue_finalize` 在 IME2 VLENB128 上采用标准 `PackedPtr` 接口（累加器使用折叠布局 `TileLayout<R<2>, C<4>, R<8>, C<8>>`，每 `16×32` 微块 2048 字节，精确对应 `v16..v31` 物理排布），为 FP16 `m16n32k8` 与 INT8 `m16n32k16` 提供零栈缓冲的 K/IC 分块累加与单次尾处理归约（显式接收可选 `out_rhs` 残差输入，同时支持 FP16、INT8→INT8 REQUANT 及 INT8→FP32/FP16 DEQUANT 的原地与非原地二元加，将多 Split 寄存器内归约、零点修正、后处理与写回融合在单一内联汇编块中，完整声明 `v0..v31` clobber），详见 [OKF 稠密 K 分块内核](../okf-helper/references/nn.md#dense-k-blocking-and-split-k-kernels)。

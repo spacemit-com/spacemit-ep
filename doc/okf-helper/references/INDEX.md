@@ -132,6 +132,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_conv2d_expand_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>` | `spekernel_ext` | `experimental`，scalar i8 NB16/KB8 和 NB32/KB16 | 沿输入通道和卷积核宽度对 OIHW 补零，再按 `[nc,kc,nb,kb]` 打包 | [nn](nn.md#spe_conv2d_expand_mmt4d_pack_weight) |
 | `spe_direct_conv2d_pack_weight<Panel<T, nb, kb>>` | `spekernel_ext` | 显式 scalar 实例，目标机验证另计 | FP16 NB32/KB8，INT8 在 K1 上使用 NB16/KB8、在 K3 上使用 NB32/KB16。按组打包并保留各采样点 | [nn](nn.md#spe_direct_conv2d_pack_weight) |
 | `spe_conv2d_mmt4d_pack_weight<Panel<T, nb, kb, perm_inner>>` | `spekernel_ext` | 显式 scalar 实例，目标机执行验证另计 | 将分组 OIHW 转换为 im2col 右操作数顺序，使用 K1 NB16/KB8 和 K3 NB32 参数组合 | [nn](nn.md#spe_conv2d_mmt4d_pack_weight) |
+| `spe_mmt4d_kchunk_acc` / `spe_direct_conv2d_kchunk_acc` / `spe_dense_epilogue_finalize` / `spe_im2col_pack_kslice_{2d,3d}` | `spekernel_ext` | `stable`，显式 scalar/RVV/IME1/IME2 实例（`PackedPtr`） | 稠密 GEMM 与卷积 K/IC 分块累加（含 DirectConv 3×3 与 1×{3,5,7,11} s1；标准 `TileLayout<R<2>, C<4>, R<4>, C<4>>` / `TileLayout<R<2>, C<4>, R<8>, C<8>>` / `Tile2D`）、单次尾处理归约（含普通/HP 量化与显式 `out_rhs` 可选残差输入，同时支持原地与非原地二元加，零非标量栈缓冲）与 1D/2D/3D 融合 im2col+pack K 切片 | [nn](nn.md#dense-k-blocking-and-split-k-kernels) |
 
 ## 证据规则
 

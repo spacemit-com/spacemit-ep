@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <typeindex>
 
 namespace cinn {
 namespace backends {
@@ -426,6 +427,24 @@ SpeKernelNs SelectSpeDirectConv2dQuantizeNs(SpeKernelTarget arch,
                                             int             sh,
                                             int             sw,
                                             int             epilogue);
+
+// Dense K-blocking / Split-K extension kernel inventory selectors.
+SpeKernelNs SelectSpeMmt4dKChunkAccNs(SpeKernelTarget arch, int dtype, int mb, int nb, int kb, bool perm_inner);
+SpeKernelNs SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget arch,
+                                             int             dtype,
+                                             int             mb,
+                                             int             nb,
+                                             int             kb,
+                                             int             kh,
+                                             int             kw,
+                                             int             sh,
+                                             int             sw);
+SpeKernelNs SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget arch,
+                                             std::type_index acc_type,
+                                             std::type_index out_type,
+                                             uint64_t        epilogue);
+SpeKernelNs SelectSpeIm2colPackKSlice2dNs(SpeKernelTarget arch, int dtype, int mb, int kb);
+SpeKernelNs SelectSpeIm2colPackKSlice3dNs(SpeKernelTarget arch, int dtype, int mb, int kb);
 
 // Init/Prepare run on the host (GP) cores, which lack the IME1/IME2 instructions
 // the forward tiles use. Derive a host-safe arch (drop the IME bits, report the

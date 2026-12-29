@@ -16,6 +16,7 @@
 
 #include "spe_kernel_data_types.h"
 #include "spe_kernel_func_types.h"
+#include "spe_kernel_func_types_v2.h"
 #include "spe_kernel_op_types.h"
 
 namespace mlir::speir::spekernel_ext {
@@ -121,6 +122,278 @@ enum class spe_bitwise_op : int64_t {
     ShiftLeft  = 4,
     ShiftRight = 5,
 };
+
+// Erased runtime callable signatures (positioned pointers, byte strides).
+// Internal kernels use strongly-typed PackedPtr views (e.g., Tile2D<MB, NB>
+// for row-major accumulators and TileLayout<R<2>, C<4>, R<8>, C<8>> for IME2
+// 16x32 v16..v31 accumulators); entry adapters construct those views without
+// dropping constness.
+using spe_mmt4d_kchunk_acc_fn = void (*)(const void *           lhs,
+                                         std::array<int64_t, 2> lhs_stride,
+                                         const void *           rhs,
+                                         std::array<int64_t, 2> rhs_stride,
+                                         void *                 acc,
+                                         std::array<int64_t, 2> acc_tile_stride,
+                                         int64_t                m,
+                                         int64_t                n,
+                                         int64_t                kc,
+                                         bool                   init_zero);
+
+// `feature_stride` is {h_stride, mc_stride, kc_stride} in bytes.
+// `acc_tile_stride` is {h_stride, mc_stride, nc_stride} in bytes.
+using spe_direct_conv2d_kchunk_acc_fn = void (*)(const void *           feature,
+                                                 std::array<int64_t, 3> feature_stride,
+                                                 const void *           weight,
+                                                 std::array<int64_t, 4> weight_stride,
+                                                 void *                 acc,
+                                                 std::array<int64_t, 3> acc_tile_stride,
+                                                 int64_t                h,
+                                                 int64_t                w,
+                                                 int64_t                n,
+                                                 int64_t                kc,
+                                                 bool                   init_zero);
+
+// Reduce `split_count >= 1` tile-local accumulator buffers (spaced by
+// `split_stride` bytes), apply the single-shot epilogue (optionally reading a
+// residual tensor from `out_rhs` with `out_rhs_stride`, which may alias `out`
+// for in-place binary add or point to an independent buffer for out-of-place),
+// and store to `out`. Non-binary epilogues ignore `out_rhs` and accept nullptr.
+using spe_dense_epilogue_finalize_fn = void (*)(const void *           acc_base,
+                                                std::array<int64_t, 2> acc_tile_stride,
+                                                int64_t                split_stride,
+                                                int64_t                split_count,
+                                                const void *           out_rhs,
+                                                std::array<int64_t, 2> out_rhs_stride,
+                                                void *                 out,
+                                                std::array<int64_t, 2> out_stride,
+                                                int64_t                m,
+                                                int64_t                n,
+                                                int64_t                m_start,
+                                                int64_t                n_start,
+                                                const void *           epilogue);
+
+// Fused 2D NHWC im2col + K-slice LHS pack directly into [mc, kc_chunk, mb, kb].
+// `data_im` points to the current (image, group) origin (may be null when
+// `i_size[0] == 0 || i_size[1] == 0`). `i_stride_bytes` and `packed_a_stride`
+// ({row_stride, block_stride}) are in bytes. `k_begin` must be a multiple of kb.
+using spe_im2col_pack_kslice_2d_fn = void (*)(const void *           data_im,
+                                              std::array<int64_t, 2> i_stride_bytes,
+                                              void *                 packed_a,
+                                              std::array<int64_t, 2> packed_a_stride,
+                                              std::array<int64_t, 2> i_size,
+                                              std::array<int64_t, 2> o_size,
+                                              int64_t                m_start,
+                                              int64_t                m_count,
+                                              int64_t                kh,
+                                              int64_t                kw,
+                                              int64_t                sh,
+                                              int64_t                sw,
+                                              int64_t                dh,
+                                              int64_t                dw,
+                                              int64_t                pad_t,
+                                              int64_t                pad_l,
+                                              int64_t                icg,
+                                              int64_t                k_begin,
+                                              int64_t                k_count,
+                                              const void *           pad);
+
+// Fused 3D NDHWC im2col + K-slice LHS pack directly into [mc, kc_chunk, mb, kb].
+// `data_im` points to the current (volume, group) origin (may be null when any
+// input spatial extent is 0). `i_stride_bytes` ({d, h, w}) and `packed_a_stride`
+// ({row_stride, block_stride}) are in bytes. `k_begin` must be a multiple of kb.
+using spe_im2col_pack_kslice_3d_fn = void (*)(const void *           data_im,
+                                              std::array<int64_t, 3> i_stride_bytes,
+                                              void *                 packed_a,
+                                              std::array<int64_t, 2> packed_a_stride,
+                                              std::array<int64_t, 3> i_size,
+                                              std::array<int64_t, 3> o_size,
+                                              int64_t                m_start,
+                                              int64_t                m_count,
+                                              std::array<int64_t, 3> kernel,
+                                              std::array<int64_t, 3> strides,
+                                              std::array<int64_t, 3> dilations,
+                                              std::array<int64_t, 3> pads,
+                                              int64_t                icg,
+                                              int64_t                k_begin,
+                                              int64_t                k_count,
+                                              const void *           pad);
+
+struct spe_mmt4d_kchunk_acc_artifact {
+    spe_mmt4d_kchunk_acc_fn fn{ nullptr };
+    int64_t                 acc_tile_bytes{ 0 };
+    std::type_index         acc_type{ typeid(void) };  // Canonical ConstPackedPtr<AccT, AccTile>
+    uint8_t                 arch{ 0 };                 // Matches cinn::backends::SpeKernelArch
+};
+
+struct spe_direct_conv2d_kchunk_acc_artifact {
+    spe_direct_conv2d_kchunk_acc_fn fn{ nullptr };
+    int64_t                         acc_tile_bytes{ 0 };
+    std::type_index                 acc_type{ typeid(void) };
+    uint8_t                         arch{ 0 };
+};
+
+struct spe_dense_epilogue_finalize_artifact {
+    spe_dense_epilogue_finalize_fn fn{ nullptr };
+    uint8_t                        arch{ 0 };
+};
+
+struct spe_im2col_pack_kslice_2d_artifact {
+    spe_im2col_pack_kslice_2d_fn fn{ nullptr };
+    uint8_t                      arch{ 0 };
+};
+
+struct spe_im2col_pack_kslice_3d_artifact {
+    spe_im2col_pack_kslice_3d_fn fn{ nullptr };
+    uint8_t                      arch{ 0 };
+};
+
+template <typename lhs_type, typename rhs_type, typename acc_type, auto kernel>
+inline void spe_mmt4d_kchunk_acc_entry(const void *           lhs,
+                                       std::array<int64_t, 2> lhs_stride,
+                                       const void *           rhs,
+                                       std::array<int64_t, 2> rhs_stride,
+                                       void *                 acc,
+                                       std::array<int64_t, 2> acc_tile_stride,
+                                       int64_t                m,
+                                       int64_t                n,
+                                       int64_t                kc,
+                                       bool                   init_zero) {
+    kernel(lhs_type::from_raw(lhs), lhs_stride, rhs_type::from_raw(rhs), rhs_stride, acc_type::from_raw(acc),
+           acc_tile_stride, m, n, kc, init_zero);
+}
+
+template <typename feature_type, typename weight_type, typename acc_type, auto kernel>
+inline void spe_direct_conv2d_kchunk_acc_entry(const void *           feature,
+                                               std::array<int64_t, 3> feature_stride,
+                                               const void *           weight,
+                                               std::array<int64_t, 4> weight_stride,
+                                               void *                 acc,
+                                               std::array<int64_t, 3> acc_tile_stride,
+                                               int64_t                h,
+                                               int64_t                w,
+                                               int64_t                n,
+                                               int64_t                kc,
+                                               bool                   init_zero) {
+    kernel(feature_type::from_raw(feature), feature_stride, weight_type::from_raw(weight), weight_stride,
+           acc_type::from_raw(acc), acc_tile_stride, h, w, n, kc, init_zero);
+}
+
+template <typename acc_type, typename out_type, auto kernel>
+inline void spe_dense_epilogue_finalize_entry(const void *           acc_base,
+                                              std::array<int64_t, 2> acc_tile_stride,
+                                              int64_t                split_stride,
+                                              int64_t                split_count,
+                                              const void *           out_rhs,
+                                              std::array<int64_t, 2> out_rhs_stride,
+                                              void *                 out,
+                                              std::array<int64_t, 2> out_stride,
+                                              int64_t                m,
+                                              int64_t                n,
+                                              int64_t                m_start,
+                                              int64_t                n_start,
+                                              const void *           epilogue) {
+    using out_rhs_type = spekernel::spe_mmt4d_input_t<out_type>;
+    kernel(acc_type::from_raw(acc_base), acc_tile_stride, split_stride, split_count, out_rhs_type::from_raw(out_rhs),
+           out_rhs_stride, out_type::from_raw(out), out_stride, m, n, m_start, n_start, epilogue);
+}
+
+template <typename in_type, typename out_type, auto kernel>
+inline void spe_im2col_pack_kslice_2d_entry(const void *           data_im,
+                                            std::array<int64_t, 2> i_stride_bytes,
+                                            void *                 packed_a,
+                                            std::array<int64_t, 2> packed_a_stride,
+                                            std::array<int64_t, 2> i_size,
+                                            std::array<int64_t, 2> o_size,
+                                            int64_t                m_start,
+                                            int64_t                m_count,
+                                            int64_t                kh,
+                                            int64_t                kw,
+                                            int64_t                sh,
+                                            int64_t                sw,
+                                            int64_t                dh,
+                                            int64_t                dw,
+                                            int64_t                pad_t,
+                                            int64_t                pad_l,
+                                            int64_t                icg,
+                                            int64_t                k_begin,
+                                            int64_t                k_count,
+                                            const void *           pad) {
+    kernel(in_type::from_raw(data_im), i_stride_bytes, out_type::from_raw(packed_a), packed_a_stride, i_size, o_size,
+           m_start, m_count, kh, kw, sh, sw, dh, dw, pad_t, pad_l, icg, k_begin, k_count, pad);
+}
+
+template <typename in_type, typename out_type, auto kernel>
+inline void spe_im2col_pack_kslice_3d_entry(const void *           data_im,
+                                            std::array<int64_t, 3> i_stride_bytes,
+                                            void *                 packed_a,
+                                            std::array<int64_t, 2> packed_a_stride,
+                                            std::array<int64_t, 3> i_size,
+                                            std::array<int64_t, 3> o_size,
+                                            int64_t                m_start,
+                                            int64_t                m_count,
+                                            std::array<int64_t, 3> kshape,
+                                            std::array<int64_t, 3> strides,
+                                            std::array<int64_t, 3> dilations,
+                                            std::array<int64_t, 3> pads,
+                                            int64_t                icg,
+                                            int64_t                k_begin,
+                                            int64_t                k_count,
+                                            const void *           pad) {
+    kernel(in_type::from_raw(data_im), i_stride_bytes, out_type::from_raw(packed_a), packed_a_stride, i_size, o_size,
+           m_start, m_count, kshape, strides, dilations, pads, icg, k_begin, k_count, pad);
+}
+
+// Runtime artifact getters keyed by canonical PackedPtr view types.
+spe_mmt4d_kchunk_acc_artifact get_spe_mmt4d_kchunk_acc_function(uint64_t arch, std::type_index operands);
+
+template <typename lhs_type, typename rhs_type>
+inline spe_mmt4d_kchunk_acc_artifact get_spe_mmt4d_kchunk_acc_function(uint64_t arch) {
+    return get_spe_mmt4d_kchunk_acc_function(
+        arch, typeid(std::tuple<spekernel::spe_mmt4d_input_t<lhs_type>, spekernel::spe_mmt4d_input_t<rhs_type>>));
+}
+
+spe_direct_conv2d_kchunk_acc_artifact get_spe_direct_conv2d_kchunk_acc_function(uint64_t                   arch,
+                                                                                std::type_index            operands,
+                                                                                const std::array<int, 2> & kernel_shape,
+                                                                                const std::array<int, 2> & strides);
+
+template <typename feature_type, typename weight_type, int kh, int kw, int sh, int sw>
+inline spe_direct_conv2d_kchunk_acc_artifact get_spe_direct_conv2d_kchunk_acc_function(uint64_t arch) {
+    return get_spe_direct_conv2d_kchunk_acc_function(
+        arch, typeid(std::tuple<spekernel::spe_mmt4d_input_t<feature_type>, spekernel::spe_mmt4d_input_t<weight_type>>),
+        { kh, kw }, { sh, sw });
+}
+
+spe_dense_epilogue_finalize_artifact get_spe_dense_epilogue_finalize_function(uint64_t        arch,
+                                                                              std::type_index acc_type,
+                                                                              std::type_index out_type,
+                                                                              size_t          epilogue);
+
+template <typename acc_type, typename out_type>
+inline spe_dense_epilogue_finalize_artifact get_spe_dense_epilogue_finalize_function(uint64_t arch, size_t epilogue) {
+    return get_spe_dense_epilogue_finalize_function(arch, typeid(spekernel::spe_mmt4d_input_t<acc_type>),
+                                                    typeid(spekernel::spe_mmt4d_output_t<out_type>), epilogue);
+}
+
+spe_im2col_pack_kslice_2d_artifact get_spe_im2col_pack_kslice_2d_function(uint64_t arch, std::type_index layout);
+
+template <typename in_type, typename out_type>
+inline spe_im2col_pack_kslice_2d_artifact get_spe_im2col_pack_kslice_2d_function(uint64_t arch) {
+    if constexpr (spekernel::is_dense_pack_input<in_type, out_type>) {
+        return get_spe_im2col_pack_kslice_2d_function(arch, typeid(spekernel::spe_pack_storage_t<out_type>));
+    }
+    return {};
+}
+
+spe_im2col_pack_kslice_3d_artifact get_spe_im2col_pack_kslice_3d_function(uint64_t arch, std::type_index layout);
+
+template <typename in_type, typename out_type>
+inline spe_im2col_pack_kslice_3d_artifact get_spe_im2col_pack_kslice_3d_function(uint64_t arch) {
+    if constexpr (spekernel::is_dense_pack_input<in_type, out_type>) {
+        return get_spe_im2col_pack_kslice_3d_function(arch, typeid(spekernel::spe_pack_storage_t<out_type>));
+    }
+    return {};
+}
 
 }  // namespace mlir::speir::spekernel_ext
 
@@ -1946,6 +2219,46 @@ namespace ime1 {
 template <class V, class W, class Out, size_t epilogue_type>
 typename MvSignature<V, W>::type
 spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue);
+
+template <typename lhs_type, typename rhs_type, typename acc_type>
+void spe_mmt4d_kchunk_acc(lhs_type               lhs,
+                          std::array<int64_t, 2> lhs_stride,
+                          rhs_type               rhs,
+                          std::array<int64_t, 2> rhs_stride,
+                          acc_type               acc,
+                          std::array<int64_t, 2> acc_tile_stride,
+                          int64_t                m,
+                          int64_t                n,
+                          int64_t                kc,
+                          bool                   init_zero);
+
+template <typename feature_type, typename weight_type, typename acc_type, size_t kh, size_t kw, size_t sh, size_t sw>
+void spe_direct_conv2d_kchunk_acc(feature_type           feature,
+                                  std::array<int64_t, 3> feature_stride,
+                                  weight_type            weight,
+                                  std::array<int64_t, 4> weight_stride,
+                                  acc_type               acc,
+                                  std::array<int64_t, 3> acc_tile_stride,
+                                  int64_t                h,
+                                  int64_t                w,
+                                  int64_t                n,
+                                  int64_t                kc,
+                                  bool                   init_zero);
+
+template <typename acc_type, typename out_type, size_t epilogue_type>
+void spe_dense_epilogue_finalize(acc_type                               acc_base,
+                                 std::array<int64_t, 2>                 acc_tile_stride,
+                                 int64_t                                split_stride,
+                                 int64_t                                split_count,
+                                 spekernel::spe_mmt4d_input_t<out_type> out_rhs,
+                                 std::array<int64_t, 2>                 out_rhs_stride,
+                                 out_type                               out,
+                                 std::array<int64_t, 2>                 out_stride,
+                                 int64_t                                m,
+                                 int64_t                                n,
+                                 int64_t                                m_start,
+                                 int64_t                                n_start,
+                                 const void *                           epilogue);
 }  // namespace ime1
 
 namespace ime2 {
@@ -1973,10 +2286,184 @@ template <class V, class W, class Out, size_t epilogue_type>
 typename MvSignature<V, W>::type
 spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue);
 
+template <typename lhs_type, typename rhs_type, typename acc_type>
+void spe_mmt4d_kchunk_acc(lhs_type               lhs,
+                          std::array<int64_t, 2> lhs_stride,
+                          rhs_type               rhs,
+                          std::array<int64_t, 2> rhs_stride,
+                          acc_type               acc,
+                          std::array<int64_t, 2> acc_tile_stride,
+                          int64_t                m,
+                          int64_t                n,
+                          int64_t                kc,
+                          bool                   init_zero);
+
+template <typename feature_type, typename weight_type, typename acc_type, size_t kh, size_t kw, size_t sh, size_t sw>
+void spe_direct_conv2d_kchunk_acc(feature_type           feature,
+                                  std::array<int64_t, 3> feature_stride,
+                                  weight_type            weight,
+                                  std::array<int64_t, 4> weight_stride,
+                                  acc_type               acc,
+                                  std::array<int64_t, 3> acc_tile_stride,
+                                  int64_t                h,
+                                  int64_t                w,
+                                  int64_t                n,
+                                  int64_t                kc,
+                                  bool                   init_zero);
+
+template <typename acc_type, typename out_type, size_t epilogue_type>
+void spe_dense_epilogue_finalize(acc_type                               acc_base,
+                                 std::array<int64_t, 2>                 acc_tile_stride,
+                                 int64_t                                split_stride,
+                                 int64_t                                split_count,
+                                 spekernel::spe_mmt4d_input_t<out_type> out_rhs,
+                                 std::array<int64_t, 2>                 out_rhs_stride,
+                                 out_type                               out,
+                                 std::array<int64_t, 2>                 out_stride,
+                                 int64_t                                m,
+                                 int64_t                                n,
+                                 int64_t                                m_start,
+                                 int64_t                                n_start,
+                                 const void *                           epilogue);
+
 }  // namespace ime2
 }  // namespace mlir::speir::spekernel_ext
 
 namespace mlir::speir::spekernel_ext::scalar {
+
+template <typename lhs_type, typename rhs_type, typename acc_type>
+void spe_mmt4d_kchunk_acc(lhs_type               lhs,
+                          std::array<int64_t, 2> lhs_stride,
+                          rhs_type               rhs,
+                          std::array<int64_t, 2> rhs_stride,
+                          acc_type               acc,
+                          std::array<int64_t, 2> acc_tile_stride,
+                          int64_t                m,
+                          int64_t                n,
+                          int64_t                kc,
+                          bool                   init_zero);
+
+template <typename feature_type, typename weight_type, typename acc_type, size_t kh, size_t kw, size_t sh, size_t sw>
+void spe_direct_conv2d_kchunk_acc(feature_type           feature,
+                                  std::array<int64_t, 3> feature_stride,
+                                  weight_type            weight,
+                                  std::array<int64_t, 4> weight_stride,
+                                  acc_type               acc,
+                                  std::array<int64_t, 3> acc_tile_stride,
+                                  int64_t                h,
+                                  int64_t                w,
+                                  int64_t                n,
+                                  int64_t                kc,
+                                  bool                   init_zero);
+
+template <typename acc_type, typename out_type, size_t epilogue_type>
+void spe_dense_epilogue_finalize(acc_type                               acc_base,
+                                 std::array<int64_t, 2>                 acc_tile_stride,
+                                 int64_t                                split_stride,
+                                 int64_t                                split_count,
+                                 spekernel::spe_mmt4d_input_t<out_type> out_rhs,
+                                 std::array<int64_t, 2>                 out_rhs_stride,
+                                 out_type                               out,
+                                 std::array<int64_t, 2>                 out_stride,
+                                 int64_t                                m,
+                                 int64_t                                n,
+                                 int64_t                                m_start,
+                                 int64_t                                n_start,
+                                 const void *                           epilogue);
+
+template <typename in_type, typename out_type>
+std::enable_if_t<spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_2d(
+    in_type                data_im,
+    std::array<int64_t, 2> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 2> i_size,
+    std::array<int64_t, 2> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    int64_t                kh,
+    int64_t                kw,
+    int64_t                sh,
+    int64_t                sw,
+    int64_t                dh,
+    int64_t                dw,
+    int64_t                pad_t,
+    int64_t                pad_l,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad);
+
+template <typename in_type, typename out_type>
+inline std::enable_if_t<!spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_2d(
+    in_type                data_im,
+    std::array<int64_t, 2> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 2> i_size,
+    std::array<int64_t, 2> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    int64_t                kh,
+    int64_t                kw,
+    int64_t                sh,
+    int64_t                sw,
+    int64_t                dh,
+    int64_t                dw,
+    int64_t                pad_t,
+    int64_t                pad_l,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad) {
+    static_assert(spekernel::is_row_major_tile<out_type> && !spekernel::has_col_major_outer<out_type>);
+    auto [src, dst] = spekernel::pack_storage_views(data_im, packed_a);
+    spe_im2col_pack_kslice_2d(src, i_stride_bytes, dst, packed_a_stride, i_size, o_size, m_start, m_count, kh, kw, sh,
+                              sw, dh, dw, pad_t, pad_l, icg, k_begin, k_count, pad);
+}
+
+template <typename in_type, typename out_type>
+std::enable_if_t<spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_3d(
+    in_type                data_im,
+    std::array<int64_t, 3> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 3> i_size,
+    std::array<int64_t, 3> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    std::array<int64_t, 3> kernel,
+    std::array<int64_t, 3> strides,
+    std::array<int64_t, 3> dilations,
+    std::array<int64_t, 3> pads,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad);
+
+template <typename in_type, typename out_type>
+inline std::enable_if_t<!spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_3d(
+    in_type                data_im,
+    std::array<int64_t, 3> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 3> i_size,
+    std::array<int64_t, 3> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    std::array<int64_t, 3> kernel,
+    std::array<int64_t, 3> strides,
+    std::array<int64_t, 3> dilations,
+    std::array<int64_t, 3> pads,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad) {
+    static_assert(spekernel::is_row_major_tile<out_type> && !spekernel::has_col_major_outer<out_type>);
+    auto [src, dst] = spekernel::pack_storage_views(data_im, packed_a);
+    spe_im2col_pack_kslice_3d(src, i_stride_bytes, dst, packed_a_stride, i_size, o_size, m_start, m_count, kernel,
+                              strides, dilations, pads, icg, k_begin, k_count, pad);
+}
 
 // Contiguous f32 scale preparation. Input/output encoding scales are scalars;
 // weight_scale_count is 1 (broadcast) or channels. All pointers are positioned
@@ -2101,5 +2588,126 @@ void spe_pool2d_avg_quantize_nc(const T * const * input_rows,
                                 int32_t           in_zero_point,
                                 float             out_scale,
                                 int32_t           out_zero_point);
+
+template <typename lhs_type, typename rhs_type, typename acc_type>
+void spe_mmt4d_kchunk_acc(lhs_type               lhs,
+                          std::array<int64_t, 2> lhs_stride,
+                          rhs_type               rhs,
+                          std::array<int64_t, 2> rhs_stride,
+                          acc_type               acc,
+                          std::array<int64_t, 2> acc_tile_stride,
+                          int64_t                m,
+                          int64_t                n,
+                          int64_t                kc,
+                          bool                   init_zero);
+
+template <typename acc_type, typename out_type, size_t epilogue_type>
+void spe_dense_epilogue_finalize(acc_type                               acc_base,
+                                 std::array<int64_t, 2>                 acc_tile_stride,
+                                 int64_t                                split_stride,
+                                 int64_t                                split_count,
+                                 spekernel::spe_mmt4d_input_t<out_type> out_rhs,
+                                 std::array<int64_t, 2>                 out_rhs_stride,
+                                 out_type                               out,
+                                 std::array<int64_t, 2>                 out_stride,
+                                 int64_t                                m,
+                                 int64_t                                n,
+                                 int64_t                                m_start,
+                                 int64_t                                n_start,
+                                 const void *                           epilogue);
+
+template <typename in_type, typename out_type>
+std::enable_if_t<spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_2d(
+    in_type                data_im,
+    std::array<int64_t, 2> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 2> i_size,
+    std::array<int64_t, 2> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    int64_t                kh,
+    int64_t                kw,
+    int64_t                sh,
+    int64_t                sw,
+    int64_t                dh,
+    int64_t                dw,
+    int64_t                pad_t,
+    int64_t                pad_l,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad);
+
+template <typename in_type, typename out_type>
+inline std::enable_if_t<!spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_2d(
+    in_type                data_im,
+    std::array<int64_t, 2> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 2> i_size,
+    std::array<int64_t, 2> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    int64_t                kh,
+    int64_t                kw,
+    int64_t                sh,
+    int64_t                sw,
+    int64_t                dh,
+    int64_t                dw,
+    int64_t                pad_t,
+    int64_t                pad_l,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad) {
+    static_assert(spekernel::is_row_major_tile<out_type> && !spekernel::has_col_major_outer<out_type>);
+    auto [src, dst] = spekernel::pack_storage_views(data_im, packed_a);
+    spe_im2col_pack_kslice_2d(src, i_stride_bytes, dst, packed_a_stride, i_size, o_size, m_start, m_count, kh, kw, sh,
+                              sw, dh, dw, pad_t, pad_l, icg, k_begin, k_count, pad);
+}
+
+template <typename in_type, typename out_type>
+std::enable_if_t<spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_3d(
+    in_type                data_im,
+    std::array<int64_t, 3> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 3> i_size,
+    std::array<int64_t, 3> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    std::array<int64_t, 3> kernel,
+    std::array<int64_t, 3> strides,
+    std::array<int64_t, 3> dilations,
+    std::array<int64_t, 3> pads,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad);
+
+template <typename in_type, typename out_type>
+inline std::enable_if_t<!spekernel::is_pack_storage<in_type, out_type>> spe_im2col_pack_kslice_3d(
+    in_type                data_im,
+    std::array<int64_t, 3> i_stride_bytes,
+    out_type               packed_a,
+    std::array<int64_t, 2> packed_a_stride,
+    std::array<int64_t, 3> i_size,
+    std::array<int64_t, 3> o_size,
+    int64_t                m_start,
+    int64_t                m_count,
+    std::array<int64_t, 3> kernel,
+    std::array<int64_t, 3> strides,
+    std::array<int64_t, 3> dilations,
+    std::array<int64_t, 3> pads,
+    int64_t                icg,
+    int64_t                k_begin,
+    int64_t                k_count,
+    const void *           pad) {
+    static_assert(spekernel::is_row_major_tile<out_type> && !spekernel::has_col_major_outer<out_type>);
+    auto [src, dst] = spekernel::pack_storage_views(data_im, packed_a);
+    spe_im2col_pack_kslice_3d(src, i_stride_bytes, dst, packed_a_stride, i_size, o_size, m_start, m_count, kernel,
+                              strides, dilations, pads, icg, k_begin, k_count, pad);
+}
 
 }  // namespace mlir::speir::spekernel_ext::rvv

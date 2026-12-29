@@ -44,6 +44,10 @@ struct TargetHardwareProfile {
     double  group_cost_halo_weight{ 1.0 };
     int64_t max_parallel_loop_size{ 4 };
 
+    // Calibrated spert worker barrier / Split-K synchronization latency (seconds)
+    double intra_cluster_barrier_sec{ 5.0e-6 };   // Single-cluster context->sync()
+    double cross_cluster_barrier_sec{ 12.0e-6 };  // Multi-cluster context->sync() + coherence
+
     constexpr double MatrixOpsPerSec(int64_t element_bytes) const {
         if (element_bytes == 1) {
             return per_core_int8_matrix_flops_per_sec;
@@ -77,6 +81,8 @@ inline constexpr TargetHardwareProfile kK3HardwareProfile{
     /*group_cost_imbalance_weight=*/1.0,
     /*group_cost_halo_weight=*/1.0,
     /*max_parallel_loop_size=*/4,
+    /*intra_cluster_barrier_sec=*/5.0e-6,
+    /*cross_cluster_barrier_sec=*/12.0e-6,
 };
 
 // K1 AI cores (CoreArchA60): 4 cores (1x4), VLEN256, IME1, 128 KB hardware TCM,
@@ -101,6 +107,8 @@ inline constexpr TargetHardwareProfile kK1HardwareProfile{
     /*group_cost_imbalance_weight=*/1.0,
     /*group_cost_halo_weight=*/1.0,
     /*max_parallel_loop_size=*/4,
+    /*intra_cluster_barrier_sec=*/8.0e-6,
+    /*cross_cluster_barrier_sec=*/25.0e-6,
 };
 
 // K1 general-purpose cores (CoreArchX60): same DDR/L2/compute profile as K1 A60
@@ -124,6 +132,8 @@ inline constexpr TargetHardwareProfile kK1X60HardwareProfile{
     /*group_cost_imbalance_weight=*/1.0,
     /*group_cost_halo_weight=*/1.0,
     /*max_parallel_loop_size=*/4,
+    /*intra_cluster_barrier_sec=*/8.0e-6,
+    /*cross_cluster_barrier_sec=*/25.0e-6,
 };
 
 // K3 general-purpose cores (CoreArchX100 / CoreArchX200): 4 cores (1x4), VLEN256, IME1,
@@ -149,6 +159,8 @@ inline constexpr TargetHardwareProfile kK3X100HardwareProfile{
     /*group_cost_imbalance_weight=*/1.0,
     /*group_cost_halo_weight=*/1.0,
     /*max_parallel_loop_size=*/4,
+    /*intra_cluster_barrier_sec=*/5.0e-6,
+    /*cross_cluster_barrier_sec=*/12.0e-6,
 };
 
 inline constexpr const TargetHardwareProfile & GetTargetHardwareProfile(SpineCoreArchID arch) {

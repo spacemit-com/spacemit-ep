@@ -130,6 +130,11 @@ data[C] 跨行复用，gamma[C] 和 beta[C] 存放每次调用只转换一次的
 Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后窄化一次。U8 DQ 在 RVV 目标上仍使用标量实现。Celu 的 RVV 路径在 alpha 非正或非有限时回退到标量实现。
 精确选择规则见 pointwise_2d 的 OKF 参考。
 
+## 稠密 K 分块累加、单次尾处理与融合 Im2col 切片打包
+
+- `spe_dense_kchunk.cc` 采用 `PackedPtr` 接口为 `spe_mmt4d_kchunk_acc`、`spe_direct_conv2d_kchunk_acc`（3×3 s1）、`spe_dense_epilogue_finalize`（显式可选 `out_rhs` 残差输入与精简生产后处理集：浮点 `NONE`/`ADD_BIAS`/`ADD_BIAS_MINMAXCLIP`/`HP_ADD_BIAS_MINMAXCLIP`，INT8 `REQUANT`/`DEQUANT` 及诊断 `NONE`→INT32；当 `out_rhs != nullptr` 时在 `ADD_BIAS_MINMAXCLIP`/`HP_ADD_BIAS_MINMAXCLIP`/`REQUANT`/`DEQUANT` 上执行原地或非原地残差加）和 `spe_im2col_pack_kslice_2d` 提供通用行优先标量参考实现。
+- `spacemit_ep_test_spine_kernel_ext`（`SpeDenseKChunkTest.*`）直接校验标量、RVV 与 IME2 实例的语义一致性和产物选择器。详见 [OKF 稠密 K 分块内核](../okf-helper/references/nn.md#dense-k-blocking-and-split-k-kernels)。
+
 - `spe_poolnd_nc.cc` 对紧凑排列的有效采样点执行与秩无关的最大池化（F32/F16/I8）、平均池化（F32/F16）和量化平均池化（I8）。
   调用方提供几何参数及按声明填充显式确定的除数。INT8 使用校正后的 I64 累加和不受舍入模式影响的私有最终 RNE 函数，已有量化辅助函数不变。
   不分配内存、不用临时空间、不保留采样点存储。平均池化的空窗口输出实数零，浮点最大值以负无穷初始化。准确 ABI 见 OKF 的 nn.md。
