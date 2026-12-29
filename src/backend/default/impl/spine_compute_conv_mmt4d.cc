@@ -630,7 +630,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
             }
             return;
         }
-        // 1x1 s1 p0: direct K-slice pack from NHWC (with PR0 alias protection).
+        // 1x1 s1 p0: direct K-slice pack from NHWC (with 8 KiB set-aliasing protection).
         const auto * x =
             static_cast<const uint8_t *>(detail::BufferData(inputs[0])) + group * packed_.icg * packed_.bytes;
         const void * source = x;
@@ -743,7 +743,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
                    int64_t                         worker_id,
                    int64_t                         worker_num,
                    spert::Context *                context) const {
-        // P0-7 context-free fallback: deterministic barrier-free SeqK across workers.
+        // Context-free fallback: deterministic barrier-free SeqK across workers.
         if (context == nullptr) {
             const int64_t m_blocks = CeilDivide(m_, config_.mb);
             const int64_t n_blocks = CeilDivide(packed_.n, config_.nb);
@@ -857,7 +857,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
                     }
                 }
 
-                // P0-7: ALL worker_num threads unconditionally enter the barrier before Phase 2.
+                // All worker_num threads unconditionally enter the barrier before Phase 2.
                 SPINE_EXPECT(context->sync() == spert::Status::Ok, "Conv MMT4D SplitK synchronization failed");
 
                 // Phase 2: Parallel reduction + single-shot epilogue finalization for this macro-block.

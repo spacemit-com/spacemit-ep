@@ -219,7 +219,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
             return;
         }
 
-        // Baseline `None` path (with PR0 8 KiB L1D set-aliasing protection).
+        // Baseline `None` path (with 8 KiB L1D set-aliasing protection).
         const bool use_shared_a = schedule_.shared_a_bytes > 0 && context != nullptr;
         if (use_shared_a) {
             if ((input_layout_.count && !detail::BufferData(inputs[0])) || !workspace ||
@@ -495,7 +495,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                    int64_t                         worker_num,
                    spert::Context *                context,
                    bool                            has_shared_a) const {
-        // P0-7 context-free fallback: deterministic barrier-free SeqK across workers.
+        // Context-free fallback: deterministic barrier-free SeqK across workers.
         if (context == nullptr) {
             const int64_t m_blocks = CeilDivide(schedule_.m, config_.mb);
             const int64_t n_blocks = CeilDivide(schedule_.n, config_.nb);
@@ -626,7 +626,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                     }
                 }
 
-                // P0-7: ALL worker_num threads unconditionally enter the barrier before Phase 2.
+                // All worker_num threads unconditionally enter the barrier before Phase 2.
                 SPINE_EXPECT(context->sync() == spert::Status::Ok, "SplitK partial synchronization failed");
 
                 // Phase 2: Parallel reduction + single-shot epilogue finalization for this macro-block.

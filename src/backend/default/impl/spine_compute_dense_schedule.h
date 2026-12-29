@@ -11,12 +11,6 @@ inline constexpr int64_t kDensePackedACacheBudget  = 4 * 1024 * 1024;
 inline constexpr int64_t kDenseKChunkSharedABudget = 8 * 1024 * 1024;
 int64_t                  DensePackedACacheBytes(int64_t a_tile_bytes, int64_t m_loops, int64_t n_loops);
 
-// Internal test-only toggles (default enabled; no runtime environment variables).
-bool IsDenseKBlockingEnabled();
-void SetDenseKBlockingEnabledForTest(bool enabled);
-bool IsTiledSplitKEnabled();
-void SetTiledSplitKEnabledForTest(bool enabled);
-
 struct DenseKChunkConfig {
     bool    allow_seq_k{ false };
     bool    allow_split_k{ false };

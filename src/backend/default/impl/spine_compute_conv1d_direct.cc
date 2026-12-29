@@ -246,7 +246,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         const int64_t                capacity = options.shared_mem_bytes;
         const auto                   metadata = detail::Align(epilogue_.MetadataBytes());
         const SpineArchInfoDef       arch{ options.arch };
-        const bool                   k_enabled = detail::IsDenseKBlockingEnabled() && kchunk_.available && kc_ >= 2;
+        const bool                   k_enabled = kchunk_.available && kc_ >= 2;
         detail::DenseAnalysisOptions analysis_options;
         analysis_options.element_bytes = 1;
         analysis_options.ops_per_mnk   = 2.0 * static_cast<double>(c.kernel[0]);
@@ -254,7 +254,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
         analysis_options.allow_seq_k   = k_enabled;
         analysis_options.allow_split_k =
             k_enabled && p.team_workers > 1 && c.groups == 1 && c.dilations[0] == 1 && output_layout_.Compact();
-        analysis_options.allow_tiled_split_k     = analysis_options.allow_split_k && detail::IsTiledSplitKEnabled();
+        analysis_options.allow_tiled_split_k     = analysis_options.allow_split_k;
         analysis_options.acc_tile_bytes          = kchunk_.acc_tile_bytes;
         analysis_options.acc_tiles_per_m_block   = 1;
         analysis_options.split_k_partials_budget = 4 * 1024 * 1024;

@@ -231,7 +231,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
         const SpineArchInfoDef arch{ options.arch };
         const int64_t          ic_aligned = Multiply(kc_, c.kb);
 
-        // P0-3: A size & guard are pure functions of local `kt` (IC chunk).
+        // A size & guard are pure functions of local `kt` (IC chunk).
         auto a_size = [&](int64_t mt, int64_t kt) {
             const int64_t kc_local = CeilDivide(kt > 0 ? kt : ic_aligned, c.kb);
             const int64_t h        = Add(Multiply(mt - 1, sh_), kh_);
@@ -247,8 +247,8 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
             return PlaceStorage(a, b, metadata, capacity, arch.fields.core_arch_id);
         };
 
-        const bool k_enabled = detail::IsDenseKBlockingEnabled() && selection_.kchunk.available && c.groups == 1 &&
-                               kh_ == 3 && kw_ == 3 && sh_ == 1 && sw_ == 1 && kc_ >= 2;
+        const bool k_enabled =
+            selection_.kchunk.available && c.groups == 1 && kh_ == 3 && kw_ == 3 && sh_ == 1 && sw_ == 1 && kc_ >= 2;
 
         detail::DenseAnalysisOptions analysis_options;
         analysis_options.element_bytes = bytes_;
@@ -306,7 +306,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
             p.worker_bytes           = Align(Add(p.a_cache_offset, p.a_cache_bytes));
             p.workspace_bytes        = Multiply(p.worker_bytes, p.workers);
         } else {
-            // P0-3 & P0-4 & P0-8: conservative non-overlapping placement, no a_cache,
+            // Conservative non-overlapping placement, no a_cache,
             // and full private DDR fallback scratch for A_chunk + C_acc + metadata.
             p.acc_bytes = Align(
                 Multiply(Multiply(Multiply(p.m_tile, out_w_tiles), CeilDivide(p.n_tile, c.nb)), p.acc_tile_bytes));
@@ -507,7 +507,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
                     int64_t                         worker_num,
                     spert::Context *                context) const {
         const auto & c = selection_.config;
-        // P0-7 context-free fallback: deterministic barrier-free SeqIC across workers.
+        // Context-free fallback: deterministic barrier-free SeqIC across workers.
         if (context == nullptr) {
             int64_t m_begin = 0, m_end = oh_, n_begin = 0, n_end = n_;
             if (oh_ >= nc_) {
@@ -613,7 +613,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
                 }
             }
 
-            // P0-7: ALL worker_num threads unconditionally enter the barrier before Phase 2.
+            // All worker_num threads unconditionally enter the barrier before Phase 2.
             SPINE_EXPECT(context->sync() == spert::Status::Ok, "DirectConv SplitIC synchronization failed");
 
             // Phase 2: Parallel reduction + single-shot finalize across ALL workers.

@@ -390,7 +390,7 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
         const double compute_time = compute_ops / flops_per_sec;
 
         // Under K-blocking, each (m_tile, n_tile) iterates over K-chunks with
-        // tile-local C_acc resident (shared_a and a_cache are disabled, P0-4).
+        // tile-local C_acc resident (per-worker a_cache is disabled).
         // Replication across workers: each distinct (m_tid, k_tid) reads its A slice
         // once per active_n; each distinct (n_tid, k_tid) shares B across cluster M workers.
         const int64_t m_per_cl   = std::min(active_m, cores_per_cl);

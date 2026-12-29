@@ -6,7 +6,6 @@
 #include "core/target_hardware_profile.h"
 
 #include <array>
-#include <atomic>
 #include <mutex>
 #include <tuple>
 
@@ -18,16 +17,6 @@ int64_t BiasReservation(int64_t bias_bytes, int64_t capacity, SpineCoreArchID ar
     }
     const int64_t reserved = Multiply(CeilDivide(bias_bytes, 4096), 4096);
     return reserved <= capacity ? reserved : 0;
-}
-
-std::atomic<bool> & DenseKBlockingEnabledForTest() {
-    static std::atomic<bool> enabled{ true };
-    return enabled;
-}
-
-std::atomic<bool> & TiledSplitKEnabledForTest() {
-    static std::atomic<bool> enabled{ true };
-    return enabled;
 }
 
 struct DenseScheduleCacheKey {
@@ -86,22 +75,6 @@ DenseScheduleCache & GlobalDenseScheduleCache() {
     return cache;
 }
 }  // namespace
-
-bool IsDenseKBlockingEnabled() {
-    return DenseKBlockingEnabledForTest().load(std::memory_order_relaxed);
-}
-
-void SetDenseKBlockingEnabledForTest(bool enabled) {
-    DenseKBlockingEnabledForTest().store(enabled, std::memory_order_relaxed);
-}
-
-bool IsTiledSplitKEnabled() {
-    return TiledSplitKEnabledForTest().load(std::memory_order_relaxed);
-}
-
-void SetTiledSplitKEnabledForTest(bool enabled) {
-    TiledSplitKEnabledForTest().store(enabled, std::memory_order_relaxed);
-}
 
 // Migrated from SetMMT4DTile and CopyEpilogueToTCM. On dedicated hardware TCM
 // targets (A100/A60), B has priority over A and A100's epilogue reservation is
@@ -275,8 +248,8 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
         return p;
     }
 
-    const bool    k_enabled     = IsDenseKBlockingEnabled() && k_chunk.acc_tile_bytes > 0;
-    const bool    tiled_split_k = k_enabled && k_chunk.allow_tiled_split_k && IsTiledSplitKEnabled();
+    const bool    k_enabled     = k_chunk.acc_tile_bytes > 0;
+    const bool    tiled_split_k = k_enabled && k_chunk.allow_tiled_split_k;
     // Cache schedules for repeated identical dense geometries (e.g. Transformer
     // blocks) when metadata_size is provably tile-independent.
     const int64_t m0            = p.bias_bytes;
@@ -405,7 +378,7 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
         p.partials_bytes        = 0;
     }
 
-    // P0-8: per-worker DDR fallback scratch always reserves A, optional B, C_acc,
+    // Per-worker DDR fallback scratch always reserves A, optional B, C_acc,
     // and metadata so missing/shrunk/unaligned shared_buffer() runs safely in DDR.
     // Fused 2D im2col+pack K-slice needs 0 im2col staging bytes!
     p.a_offset = (with_im2col && !p.fused_im2col_kslice) ? Align(Multiply(Multiply(p.m_tile, k), element_bytes)) : 0;

@@ -196,7 +196,7 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
             worker_bytes_     = 0;
             return;
         }
-        // K=0 is a valid empty reduction and stays strictly on None (P0-6).
+        // K=0 is a valid empty reduction and stays strictly on None.
         const auto scheduled_k   = std::max<int64_t>(k_, 1);
         const auto metadata_size = [&](int64_t mt, int64_t nt) {
             const auto np       = Multiply(CeilDivide(nt, config_.nb), config_.nb);
@@ -266,7 +266,7 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
             return;
         }
 
-        // Baseline `None` path (with PR0 8 KiB L1D aliasing protection).
+        // Baseline `None` path (with 8 KiB L1D set-aliasing protection).
         auto *     scratch = static_cast<uint8_t *>(workspace) + schedule_.partials_bytes + worker_id * worker_bytes_;
         auto *     shared  = context ? static_cast<uint8_t *>(context->shared_buffer().data) : nullptr;
         const bool use_tcm = detail::CanUseDenseTcm(schedule_.tcm, shared, context ? context->shared_buffer().size : 0);
@@ -629,7 +629,7 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                    int64_t                         worker_id,
                    int64_t                         worker_num,
                    spert::Context *                context) const {
-        // P0-7 context-free fallback: deterministic barrier-free SeqK across workers.
+        // Context-free fallback: deterministic barrier-free SeqK across workers.
         if (context == nullptr) {
             const int64_t m_blocks = CeilDivide(m_, config_.mb);
             const int64_t n_blocks = CeilDivide(n_, config_.nb);
@@ -740,7 +740,7 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                     }
                 }
 
-                // P0-7: ALL worker_num threads unconditionally enter the barrier before Phase 2.
+                // All worker_num threads unconditionally enter the barrier before Phase 2.
                 SPINE_EXPECT(context->sync() == spert::Status::Ok, "runtime MatMul SplitK synchronization failed");
 
                 // Phase 2: Parallel reduction + single-shot epilogue finalization for this macro-block.
