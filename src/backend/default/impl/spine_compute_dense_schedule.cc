@@ -7,7 +7,6 @@
 
 #include <array>
 #include <atomic>
-#include <cstdlib>
 #include <mutex>
 #include <tuple>
 
@@ -21,16 +20,14 @@ int64_t BiasReservation(int64_t bias_bytes, int64_t capacity, SpineCoreArchID ar
     return reserved <= capacity ? reserved : 0;
 }
 
-std::atomic<int> & DenseKBlockingOverride() {
-    // -1 = unset (read SPINE_DISABLE_DENSE_K_BLOCKING once), 0 = disabled, 1 = enabled.
-    static std::atomic<int> state{ -1 };
-    return state;
+std::atomic<bool> & DenseKBlockingEnabledForTest() {
+    static std::atomic<bool> enabled{ true };
+    return enabled;
 }
 
-std::atomic<int> & TiledSplitKOverride() {
-    // -1 = unset (read SPINE_DISABLE_TILED_SPLITK once), 0 = disabled, 1 = enabled.
-    static std::atomic<int> state{ -1 };
-    return state;
+std::atomic<bool> & TiledSplitKEnabledForTest() {
+    static std::atomic<bool> enabled{ true };
+    return enabled;
 }
 
 struct DenseScheduleCacheKey {
@@ -91,31 +88,19 @@ DenseScheduleCache & GlobalDenseScheduleCache() {
 }  // namespace
 
 bool IsDenseKBlockingEnabled() {
-    int v = DenseKBlockingOverride().load(std::memory_order_relaxed);
-    if (v < 0) {
-        const char * env = std::getenv("SPINE_DISABLE_DENSE_K_BLOCKING");
-        v                = (env && env[0] != '\0' && env[0] != '0') ? 0 : 1;
-        DenseKBlockingOverride().store(v, std::memory_order_relaxed);
-    }
-    return v != 0;
+    return DenseKBlockingEnabledForTest().load(std::memory_order_relaxed);
 }
 
 void SetDenseKBlockingEnabledForTest(bool enabled) {
-    DenseKBlockingOverride().store(enabled ? 1 : 0, std::memory_order_relaxed);
+    DenseKBlockingEnabledForTest().store(enabled, std::memory_order_relaxed);
 }
 
 bool IsTiledSplitKEnabled() {
-    int v = TiledSplitKOverride().load(std::memory_order_relaxed);
-    if (v < 0) {
-        const char * env = std::getenv("SPINE_DISABLE_TILED_SPLITK");
-        v                = (env && env[0] != '\0' && env[0] != '0') ? 0 : 1;
-        TiledSplitKOverride().store(v, std::memory_order_relaxed);
-    }
-    return v != 0;
+    return TiledSplitKEnabledForTest().load(std::memory_order_relaxed);
 }
 
 void SetTiledSplitKEnabledForTest(bool enabled) {
-    TiledSplitKOverride().store(enabled ? 1 : 0, std::memory_order_relaxed);
+    TiledSplitKEnabledForTest().store(enabled, std::memory_order_relaxed);
 }
 
 // Migrated from SetMMT4DTile and CopyEpilogueToTCM. On dedicated hardware TCM
