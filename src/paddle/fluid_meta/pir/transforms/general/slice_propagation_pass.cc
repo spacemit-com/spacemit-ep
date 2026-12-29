@@ -85,6 +85,40 @@ bool ScalarParameters(Operation * op, uint32_t first, const TensorDataContext & 
     return true;
 }
 
+// An equal-shape join can give a graph input (or a free axis of a
+// runtime MatMul) its channel role. Inserting a Slice on that path cuts
+// the constraint. Slicing an initializer also loses its broadcast exemption.
+// Look through unary chains and views to the source of the coordinates.
+bool HasInternalRowSource(Value value, const TensorDataContext & constants) {
+    while (auto * op = value.defining_op()) {
+        if (IsNamed(op, "pd_op.matmul")) {
+            return op->num_operands() >= 2 && constants.IsInitializer(op->operand_source(1));
+        }
+        if (IsNamed(op, "pd_op.attention") || IsNamed(op, "pd_op.layer_norm")) return true;
+        const auto * point = spacemit::core::FindPointwise(op->name());
+        if (point && point->axis_rule == spacemit::core::AxisRule::kBroadcast) return true;
+        if (!IsNamed(op, "pd_op.reshape") && !IsNamed(op, "pd_op.transpose") &&
+            (!point || point->axis_rule != spacemit::core::AxisRule::kPreserve)) return false;
+        value = op->operand_source(0);
+    }
+    return false;
+}
+
+// Multi-row results may expose a changed row role to a later join.
+// A terminal conversion chain, including the DQ after a sliced INT8
+// projection, observes only the values and their shape.
+bool EndsInPointwiseChain(Value value) {
+    while (!value.use_empty()) {
+        if (!value.HasOneUse()) return false;
+        auto * user = value.use_begin()->owner();
+        const auto * point = spacemit::core::FindPointwise(user->name());
+        if (!point || point->axis_rule != spacemit::core::AxisRule::kPreserve ||
+            user->num_results() != 1 || user->operand_source(0) != value) return false;
+        value = user->result(0);
+    }
+    return true;
+}
+
 bool MapInputs(Plan & plan, const TensorDataContext & constants) {
     auto * op = plan.op;
     if (!op->num_operands() || !StaticShape(op->operand_source(0))) {
@@ -133,6 +167,12 @@ bool MapInputs(Plan & plan, const TensorDataContext & constants) {
             !std::equal(in.begin(), in.end() - 1, out.begin())) {
             return false;
         }
+        // Shortening M can newly trigger MatmulRows. A Slice producer
+        // cannot supply the external layout proof for folding batch and
+        // spatial axes together. Keep the original projection in that case.
+        auto rows = in;
+        rows[r.axis] = r.end - r.start;
+        if (std::count_if(rows.begin(), rows.end() - 1, [](int64_t n) { return n > 1; }) > 1) return false;
         const auto tx = op->attribute("transA");
         if (tx && (!tx.isa<BoolAttribute>() || tx.dyn_cast<BoolAttribute>().data())) {
             return false;
@@ -204,6 +244,15 @@ bool MapInputs(Plan & plan, const TensorDataContext & constants) {
                 slot, { r.axis - offset, r.start, r.end }
             });
         }
+        // Check before propagating demand to either producer. A shared
+        // projection may remain full on one side, so a multi-row interval
+        // could acquire different row roles on the two sides of the join.
+        if (point->data_arity == 2 && op->operand_source(0) != op->operand_source(1)) {
+            if (plan.inputs.size() == 2 && r.end - r.start != 1) return false;
+            for (auto cut : plan.inputs) {
+                if (!HasInternalRowSource(op->operand_source(cut.slot), constants)) return false;
+            }
+        }
         return !plan.inputs.empty();
     }
     plan.inputs.push_back({ 0, r });
@@ -243,6 +292,9 @@ class SlicePropagationPass : public Pass {
             SliceCandidate s;
             if (!ExtractSliceCandidate(&op, 0, &s) || !StaticShape(s.source) || !StaticShape(op.result(0)) ||
                 s.end - s.start == ValueDims(s.source)[s.axis]) {
+                continue;
+            }
+            if (s.end - s.start > 1 && !EndsInPointwiseChain(op.result(0))) {
                 continue;
             }
             slices.push_back(&op);

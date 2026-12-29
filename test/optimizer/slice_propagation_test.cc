@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include "optimizer_test_utils.h"
+#include "paddle/cinn/hlir/dialect/operator/transforms/axis_role_analysis.h"
 #include "paddle/fluid_meta/pir/transforms/general/slice_propagation_pass.h"
+#include "paddle/frontend/passes_infer_shape.h"
 
 namespace spacemit::optimizer_test {
 namespace {
@@ -224,6 +226,119 @@ TEST(SlicePropagation, MatmulColumnAndRowBiasBarriers) {
         auto * op = FindOps(*ir.program, "pd_op.matmul").at(0);
         EXPECT_EQ(pir::ValueDims(op->result(0)), (SpineDims{ 7, 3 }));
         EXPECT_EQ(ir.outputs.at(0).defining_op()->name(), "pd_op.slice");
+    }
+}
+
+// The shared frontend can produce well-typed PIR which fails only after
+// target specialization assigns channel and spatial roles to the operands.
+void CheckTileRoles(SpineGraphTestBuilder & b, const InitializerData & data, const SpineDims & expected) {
+    auto graph = b.Build();
+    auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph, data);
+    fe::RunPassesFrontendCommon(ir, fe::TileFrontendOptions(1));
+    const auto matrices = FindOps(*ir.program, "pd_op.matmul");
+    ASSERT_FALSE(matrices.empty());
+    auto projection = std::find_if(matrices.begin(), matrices.end(), [&](auto * mm) {
+        return mm->operand_source(0) == ir.inputs[0] || mm->operand_source(0).defining_op();
+    });
+    ASSERT_NE(projection, matrices.end());
+    EXPECT_EQ(pir::ValueDims((*projection)->result(0)), expected);
+    fe::RunPassesInferShape(ir, fe::ShapePhase::kBound);
+    cinn::hlir::framework::RunPassesTargetSpecialization(ir, cinn::common::SpacemiTK3Target{},
+                                                         cinn::hlir::framework::TileSpecializationOptions(false, {}));
+    EXPECT_TRUE(HasValidSsaOrder(*ir.program->block()));
+    EXPECT_NO_THROW(cinn::dialect::ir::RunAxisRoleAnalysis(ir.program.get()));
+}
+
+TEST(SlicePropagation, PreservesTileJoinRoles) {
+    enum Source { External, Unary, Initializer, RuntimeMatrix };
+
+    for (auto source : { External, Unary, Initializer, RuntimeMatrix }) {
+        SCOPED_TRACE(source);
+        SpineGraphTestBuilder b("tile_join");
+        InitializerData       data;
+        const SpineDims       matrix{ 1, source == Initializer ? 1 : 5, 4 }, full{ 1, 5, 4 };
+        b.AddInput("x", { 1, matrix[1], 3 }, kFloat32);
+        b.AddInitializer("w", { 3, 4 }, kFloat32);
+        data["w"] = Bytes(std::vector<float>(12, 1.f));
+        b.AddTensor("m", matrix, kFloat32);
+        b.AddNode("mm", "MatMul", { "x", "w" }, { "m" });
+        if (source == External) {
+            b.AddInput("skip", full, kFloat32);
+        } else if (source == Initializer) {
+            b.AddInitializer("skip", full, kFloat32);
+            data["skip"] = Bytes(std::vector<float>(20, 1.f));
+        } else if (source == Unary) {
+            b.AddInput("a", full, kFloat32);
+            b.AddTensor("skip", full, kFloat32);
+            b.AddNode("relu", "Relu", { "a" }, { "skip" });
+        } else {
+            b.AddInput("a", { 1, 5, 3 }, kFloat32);
+            b.AddInput("b", { 1, 3, 4 }, kFloat32);
+            b.AddTensor("skip", full, kFloat32);
+            b.AddNode("rhs", "MatMul", { "a", "b" }, { "skip" });
+        }
+        b.AddTensor("r", full, kFloat32);
+        b.AddOutput("y", { 1, 1, 4 }, kFloat32);
+        b.AddNode("join", "Sub", { "m", "skip" }, { "r" });
+        Slice(b, data, "r", "y", 1, 1, 2);
+        CheckTileRoles(b, data, matrix);
+    }
+}
+
+TEST(SlicePropagation, KeepsIndependentBatchAndRowAxes) {
+    for (int rows : { 1, 2 }) {
+        SCOPED_TRACE(rows);
+        SpineGraphTestBuilder b("batched_rows");
+        InitializerData       data;
+        b.AddInput("x", { 2, 16, 8 }, kFloat32);
+        b.AddInitializer("w", { 8, 16 }, kFloat32);
+        data["w"] = Bytes(std::vector<float>(128, 1.f));
+        b.AddTensor("m", { 2, 16, 16 }, kFloat32);
+        b.AddOutput("y", { 2, rows, 16 }, kFloat32);
+        b.AddNode("mm", "MatMul", { "x", "w" }, { "m" });
+        Slice(b, data, "m", "y", 1, 1, 1 + rows);
+        CheckTileRoles(b, data, { 2, rows == 1 ? 1 : 16, 16 });
+    }
+}
+
+TEST(SlicePropagation, PreservesPartialRowsAtJoinWithExportedProjection) {
+    SpineGraphTestBuilder b("exported_projection");
+    InitializerData       data;
+    for (std::string name : { "left", "right" }) {
+        b.AddInput(name + "x", { 5, 3 }, kFloat32);
+        b.AddInitializer(name + "w", { 3, 4 }, kFloat32);
+        data[name + "w"] = Bytes(std::vector<float>(12, name == "left" ? 1.f : 2.f));
+        b.AddTensor(name, { 5, 4 }, kFloat32);
+        b.AddNode(name, "MatMul", { name + "x", name + "w" }, { name });
+    }
+    b.MarkOutput("right");
+    b.AddTensor("r", { 5, 4 }, kFloat32);
+    b.AddOutput("y", { 2, 4 }, kFloat32);
+    b.AddNode("join", "Sub", { "left", "right" }, { "r" });
+    Slice(b, data, "r", "y", 0, 1, 3);
+    CheckTileRoles(b, data, { 5, 4 });
+}
+
+TEST(SlicePropagation, KeepsRowRoleAtDownstreamJoin) {
+    for (int rows : { 1, 2 }) {
+        SCOPED_TRACE(rows);
+        SpineGraphTestBuilder b("downstream_join");
+        InitializerData       data;
+        b.AddInput("x", { 5, 3 }, kFloat32);
+        b.AddInput("z", { rows, 3 }, kFloat32);
+        b.AddInitializer("b", { 3, 4 }, kFloat32);
+        data["b"] = Bytes(std::vector<float>(12, 2.f));
+        b.AddTensor("skip", { rows, 4 }, kFloat32);
+        b.AddInitializer("w", { 3, 4 }, kFloat32);
+        data["w"] = Bytes(std::vector<float>(12, 1.f));
+        b.AddTensor("m", { 5, 4 }, kFloat32);
+        b.AddTensor("cut", { rows, 4 }, kFloat32);
+        b.AddOutput("y", { rows, 4 }, kFloat32);
+        b.AddNode("mm", "MatMul", { "x", "w" }, { "m" });
+        Slice(b, data, "m", "cut", 0, 1, 1 + rows);
+        b.AddNode("skip_mm", "MatMul", { "z", "b" }, { "skip" });
+        b.AddNode("join", "Sub", { "cut", "skip" }, { "y" });
+        CheckTileRoles(b, data, { rows == 1 ? 1 : 5, 4 });
     }
 }
 }  // namespace
