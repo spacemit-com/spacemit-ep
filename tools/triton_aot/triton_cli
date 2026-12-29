@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Compile replacement Triton kernels for a K3 Default Eager process."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from export import compile_kernels, kernel_contract, operator_entries
+
+
+def check_base(specs, manifest, target):
+    if manifest.get("version") != 5 or manifest.get("target") != target:
+        raise ValueError("Expected the v5 manifest for the same K3 target")
+    contracts = {spec["entry"]: kernel_contract(spec) for spec in manifest["kernels"]}
+    for spec in specs:
+        name = spec["entry"]
+        if contracts.get(name) != kernel_contract(spec):
+            raise ValueError(f"New or incompatible kernel '{name}'. Re-export the AOT package and rebuild the EP")
+
+
+def exported_symbols(library):
+    symbols = subprocess.check_output(["nm", "-D", "--defined-only", library], text=True)
+    return {line.split()[-1].split("@")[0] for line in symbols.splitlines() if line.strip()}
+
+
+def runtime_libraries(specs):
+    required = {name for spec in specs for name in spec["undefined"] if name.startswith("spine_")}
+    if not required:
+        return []
+
+    # Resolve relative to tools/triton_aot/triton_cli, independently of the caller's cwd.
+    here = Path(__file__).resolve().parent
+    prefix = here.parent.parent if here.parent.name == "tools" else here
+    search = [prefix / "lib", prefix]
+    search.extend(Path(d).resolve() for d in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if d)
+    for directory in search:
+        runtime = directory / "libspert.so.1"
+        if runtime.is_file():
+            return [runtime]
+        # Some EP packages embed SpeRT directly in the core library.
+        core = directory / "libspacemit_core.so.2"
+        if core.is_file() and required <= exported_symbols(core):
+            return [core]
+    # Also support system installations without an unversioned development symlink.
+    return ["-l:libspert.so.1"]
+
+
+def link_library(specs, members, tmp):
+    # The only data exported alongside the kernel symbols is a null-terminated
+    # list of name/contract pairs. All names were validated as C identifiers.
+    names = [spec["entry"] for spec in specs]
+    registry = "spacemit_triton_v1"
+    if registry in names:
+        raise ValueError(f"Reserved kernel name '{registry}'")
+    rows = [f'    "{spec["entry"]}", "{kernel_contract(spec)}",' for spec in specs]
+    source = tmp / "registry.c"
+    source.write_text("\n".join([f"const char * const {registry}[] = {{", *rows, "    0", "};", ""]))
+    exports = tmp / "exports.map"
+    exports.write_text("{ global: " + "; ".join([registry, *names]) + "; local: *; };\n")
+    output = tmp / "kernels.so"
+    dependencies = runtime_libraries(specs)
+    try:
+        subprocess.run(["cc", "-shared", "-fPIC", "-Wl,-z,defs", "-Wl,-rpath,$ORIGIN",
+                        "-Xlinker", "--version-script", "-Xlinker", exports,
+                        "-o", output, source, *members, *dependencies, "-lm"], check=True)
+    except subprocess.CalledProcessError as exc:
+        if not dependencies:
+            raise
+        raise ValueError("Cannot link kernels with SpeRT. Check the linker output and the matching "
+                         "runtime in the EP package, LD_LIBRARY_PATH or system library directories.") from exc
+    defined = exported_symbols(output)
+    missing = {registry, *names} - defined
+    if missing:
+        raise ValueError(f"Missing shared library exports: {sorted(missing)}")
+    return output
+
+
+def build(sources, output, base=None):
+    if output.suffix != ".so":
+        raise ValueError("--output must name a .so file")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Stage on the destination filesystem. A failed build leaves a live library intact.
+    with tempfile.TemporaryDirectory(dir=output.parent.resolve()) as directory:
+        tmp = Path(directory)
+        specs, members, target, _ = compile_kernels(sources, tmp)
+        operator_entries(specs)  # Check stage references and plan priorities, just like the static exporter.
+        if base:
+            check_base(specs, json.loads(base.read_text()), target)
+        library = link_library(specs, members, tmp)
+        os.replace(library, output)
+    print(f"Published {output.resolve()} ({', '.join(spec['entry'] for spec in specs)})")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Kernels that use SpeRT link automatically from the EP package, LD_LIBRARY_PATH or the system. "
+        "Start a new process with SPACEMIT_EP_USE_TRITON=1 and SPACEMIT_EP_TRITON_LIBRARY set to the absolute "
+        "output path. Unlisted entries use the built-in kernels."))
+    parser.add_argument("--kernel", type=Path, action="append", required=True, help="Python KERNELS module (repeatable)")
+    parser.add_argument("--output", type=Path, required=True, help="Replacement .so file")
+    parser.add_argument("--base", type=Path, help="Check against the EP's manifest.json before publishing")
+    args = parser.parse_args()
+    try:
+        build(args.kernel, args.output, args.base)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"triton_cli: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

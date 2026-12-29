@@ -27,6 +27,7 @@ struct NativeKernelOptions {
     int64_t  vector_bits{ 256 };
     int64_t  workers{ 1 };
     size_t   shared_mem_bytes{ 0 };
+    bool     use_triton{ false };
 };
 
 struct ConvKernelConfig {

@@ -6,6 +6,14 @@ file(GLOB OPERATOR_IMPL_SOURCES CONFIGURE_DEPENDS "*.cc" "impl/*.cc")
 list(REMOVE_ITEM OPERATOR_IMPL_SOURCES
      "${CMAKE_CURRENT_SOURCE_DIR}/spine_default_capability.cc")
 spine_add_static_library(${TARGET_NAME} ${OPERATOR_IMPL_SOURCES})
+set(SPACEMIT_TRITON_AOT_DIR
+    ""
+    CACHE PATH "Optional external Triton AOT package")
+if(NOT SPACEMIT_TRITON_AOT_DIR STREQUAL "")
+  include("${CMAKE_CURRENT_LIST_DIR}/../../triton_kernel/import_aot.cmake")
+  spacemit_import_triton("${SPACEMIT_TRITON_AOT_DIR}")
+  target_link_libraries(${TARGET_NAME} PRIVATE spacemit_triton)
+endif()
 if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
   target_compile_definitions(${TARGET_NAME}
                              PRIVATE SPINE_OPERATOR_IMPL_HAS_RVV=1)

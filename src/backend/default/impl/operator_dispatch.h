@@ -59,6 +59,9 @@ class ComputeDispatch {
     bool bindings_validated_{ false };
 };
 
+std::unique_ptr<ComputeDispatch> WithTritonPlans(std::unique_ptr<ComputeDispatch> native);
+void                             ValidateTritonOperatorPlans();
+
 std::unique_ptr<ComputeDispatch> CreateYoloDecodeDispatch(const OperatorItem &,
                                                           const std::vector<SpineTensorInfo> &,
                                                           const SpineTensorInfo &,

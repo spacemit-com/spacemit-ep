@@ -32,6 +32,7 @@ class SpaceMITExecutionProviderInfo {
     bool    disable_tls_release{ false };
     bool    dump_subgraphs{ false };
     bool    use_global_thread_pool{ false };
+    bool    use_triton{ false };
     int64_t dense_accuracy_level{ 1 };
     int64_t shape_bucket_size{ ::spacemit::operator_impl::SpineDefaultExecutorOptions::kDefaultShapeBucketSize };
     // TileCompiler host-side compile fan-out; 0 = auto (see env.h).

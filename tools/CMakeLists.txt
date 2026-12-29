@@ -1,5 +1,6 @@
 if(SPACEMIT_EP_BUILD_TOOLS)
   add_subdirectory(onnx_test_runner)
+  add_subdirectory(triton_aot)
 endif()
 
 # SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
