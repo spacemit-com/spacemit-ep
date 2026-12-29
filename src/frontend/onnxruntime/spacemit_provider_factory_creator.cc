@@ -67,6 +67,17 @@ SpaceMITExecutionProviderInfo::SpaceMITExecutionProviderInfo(const std::unordere
     SPINE_EXPECT(::spacemit::backend::IsSpineBackendBuilt(impl_backend), "implementation backend {} is not built",
                  ::spacemit::backend::SpineBackendName(impl_backend));
 
+    if (impl_backend == ::spacemit::backend::SpineImplBackendKind::kDefaultImpl) {
+        constexpr auto key   = ::spacemit::core::SPACEMIT_EP_USE_TRITON;
+        const auto     it    = po.find(key);
+        const char *   value = it == po.end() ? std::getenv(key) : it->second.c_str();
+        if (value) {
+            const std::string_view flag(value);
+            SPINE_EXPECT(flag == "0" || flag == "1", "{} requires 0 or 1, got '{}'", key, value);
+            use_triton = flag == "1";
+        }
+    }
+
     inter_thread_num = ::spacemit::utils::ParseEnvironmentVariableWithDefault<int64_t>(
         ::spacemit::core::SPACEMIT_EP_INTER_THREAD_NUM, 1);
     if (auto it = po.find(::spacemit::core::SPACEMIT_EP_INTER_THREAD_NUM); it != po.end()) {
@@ -322,6 +333,7 @@ ProviderOptions SpaceMITExecutionProviderInfo::ToProviderOptions(const SpaceMITE
         { ::spacemit::core::SPACEMIT_EP_INTRA_THREAD_NUM,               std::to_string(info.IntraThreadNum())                    },
         { ::spacemit::core::SPACEMIT_EP_INTRA_THREAD_AFFINITY,          spacemit::VecIntToStr(info.intra_thread_affinity)        },
         { ::spacemit::core::SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD,        info.use_global_thread_pool ? "true" : "false"           },
+        { ::spacemit::core::SPACEMIT_EP_USE_TRITON,                     info.use_triton ? "1" : "0"                              },
         { ::spacemit::core::SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE,       info.disable_float16_epilogue ? "true" : "false"         },
         { ::spacemit::core::SPERT_BACKEND,                              info.spert_backend                                       },
         { ::spacemit::core::SPACEMIT_EP_EPC_DIR,                        info.epc_dir                                             },

@@ -304,6 +304,7 @@ void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
         options.arch             = detail::PreparationArch(options.arch);
         options.workers          = 1;
         options.shared_mem_bytes = 0;
+        options.use_triton       = false;
     }
     const DispatchInputs          args{ *this, specs, output_specs, options };
     std::optional<Impl::Contract> first;
@@ -316,6 +317,9 @@ void OperatorItem::ConfigureDispatch(const NativeKernelOptions & native_options,
     if (initialize) {
         SPINE_EXPECT(!impl_->dispatch, "Default kernel selection is initialized only once");
         pending = impl_->spec.create(args);
+        if (options.use_triton) {
+            pending = WithTritonPlans(std::move(pending));
+        }
     }
     auto * dispatch = initialize ? pending.get() : impl_->dispatch.get();
     SPINE_EXPECT(dispatch, "Default item has no dispatch");

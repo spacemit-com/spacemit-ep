@@ -18,6 +18,8 @@ constexpr const char * SPACEMIT_EP_DISABLE_OP_TYPE_FILTER        = "SPACEMIT_EP_
 constexpr const char * SPACEMIT_EP_DISABLE_OP_NAME_FILTER        = "SPACEMIT_EP_DISABLE_OP_NAME_FILTER";
 // Provider-only selection, fixed for the lifetime of the EP instance.
 constexpr const char * SPACEMIT_EP_IMPL_BACKEND                  = "SPACEMIT_EP_IMPL_BACKEND";
+constexpr const char * SPACEMIT_EP_USE_TRITON                    = "SPACEMIT_EP_USE_TRITON";
+constexpr const char * SPACEMIT_EP_TRITON_LIBRARY                = "SPACEMIT_EP_TRITON_LIBRARY";
 // Host-side compile fan-out for the tile compiler's own stages. Unset (or 0)
 // means auto = max(1, hardware_concurrency() / 4); 1 means serial. It affects
 // compile time only -- the compiled result is the same for every value.

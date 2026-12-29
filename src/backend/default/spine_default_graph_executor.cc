@@ -753,6 +753,13 @@ SpineDefaultGraphExecutor::SpineDefaultGraphExecutor(std::unique_ptr<framework::
                                                      const SpineDefaultExecutorOptions &     compile_options) :
     framework::SpineGraphExecutor(std::move(graph), options),
     compile_options_(compile_options) {
+#ifndef SPACEMIT_HAS_TRITON
+    SPINE_EXPECT(!compile_options_.use_triton, "SPACEMIT_EP_USE_TRITON requires a build with SPACEMIT_TRITON_AOT_DIR");
+#else
+    if (compile_options_.use_triton) {
+        ValidateTritonOperatorPlans();
+    }
+#endif
     SPINE_EXPECT(compile_options_.shape_bucket_size > 0, "Default shape bucket size must be positive");
 }
 
@@ -764,6 +771,10 @@ NativeKernelOptions SpineDefaultGraphExecutor::KernelOptions() const {
     options.vector_bits      = spert::backend_info(GetBackendHandle()).vlen * 8;
     options.workers          = GetThreadNum();
     options.shared_mem_bytes = GetSharedMemSize();
+#ifdef SPACEMIT_HAS_TRITON
+    options.use_triton = compile_options_.use_triton && options.vector_bits == 1024 &&
+                         SpineArchInfoDef{ options.arch }.fields.core_arch_id == SpineCoreArchID::CoreArchA100;
+#endif
     return options;
 }
 
@@ -1167,7 +1178,24 @@ absl::Status SpineDefaultGraphExecutor::Predict() {
     }
     SPINE_EXPECT(failed_stage.load(std::memory_order_acquire) == SIZE_MAX, "Default stage synchronization failed");
     if (options_.profile) {
-        options_.profile->EndPoint(core::SpineEventCategory::SESSION_EVENT, GetGraphName(), start, {},
+        // One entry per logical item, in execution order, only after all workers have succeeded.
+        std::string dispatches;
+        for (const auto & stage : stages) {
+            for (auto index : stage) {
+                if (impl_->skip_copy[index]) {
+                    continue;
+                }
+                if (!dispatches.empty()) {
+                    dispatches += ',';
+                }
+                dispatches += impl_->items[index]->DispatchName();
+            }
+        }
+        options_.profile->EndPoint(core::SpineEventCategory::SESSION_EVENT, GetGraphName(), start,
+                                   {
+                                       { "dispatches", dispatches                     },
+                                       { "workers",    std::to_string(GetThreadNum()) }
+        },
                                    options_.profile_thread_offset);
     }
     return absl::OkStatus();

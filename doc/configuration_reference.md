@@ -51,6 +51,8 @@ C++ 和 Python 均把选项作为字符串键值传入。表中注明可读同�
 | `SPACEMIT_EP_DISABLE_OP_NAME_FILTER` | 空 | 有 | 按 ONNX 节点名从 EP 分区候选中排除节点。 |
 | `SPACEMIT_EP_INTRA_THREAD_AFFINITY` | 空 | 有 | EP worker 的绑核列表，分号分隔的 CPU 编号，如 `0;2;4;6`。 |
 | `SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD` | `0` | — | 设为 `1` 时各执行器副本共享一个 EP 线程池，而不是每副本独立。 |
+| `SPACEMIT_EP_USE_TRITON` | `0` | 有 | 仅 Default。Provider Option 优先，创建会话时取值 `0` 或 `1`。`1` 在 K3 A100 优先使用已链接 AOT 包中匹配算子属性、形状和布局的 Triton 实现，接入和支持条件见 [Triton AOT 方案](triton_fallback_plan.md#用-python-接入算子)。库中无匹配内核时使用原生实现。未编入算子库却显式启用时，Default 执行器初始化报错。 |
+| `SPACEMIT_EP_TRITON_LIBRARY` | 空 | — | 仅环境变量。Default 首次启用 Triton 时加载由 [triton_cli](triton_fallback_plan.md#triton_cli) 生成的可信本地 `.so` 绝对路径。未指定时使用内置内核。入口未知或签名、调度条件不兼容时初始化失败。替换后重启推理进程。 |
 | `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` | `1` | 有 | 稠密计算与 Attention 的精度级别（缺省 `1`）。为 `1` 时，Default / TileCompiler 共享前端的 `AttentionPrecisionPass` 会将 FP32 的 `pd_op.attention` / `pd_op.swin_attention` 通过前后 `pd_op.cast` 转为 FP16 执行；设为 `0` 可保持严格 FP32 Attention。Default 的 FP16 DeformConv 在级别 `1` 下以 FP32 插值，采样值写入 FP16 后做矩阵乘，通道抵消时可能损失低位。级别 `0` 将 X、W、offset 提升到 FP32，完成矩阵乘和偏置后再转回 FP16，增加临时存储和权重开销。FP32 DeformConv 始终用 FP32。 |
 | `SPACEMIT_SHAPE_BUCKET_SIZE` | `5` | 有 | 所有后端均解析并校验正整数，Provider Option 优先于环境变量。仅 Default 用它限制每个子图执行器保留的输入签名数，含当前签名。`1` 仅保留当前计划，满时按 LRU 淘汰。见[动态形状缓存](architecture.md#动态形状缓存)。 |
 | `SPACEMIT_EP_DISABLE_TLS_RELEASE` | A100 为 `1`，其余 `0` | 有 | 设为 `1` 时禁用 EP 线程本地存储的运行期释放。 |

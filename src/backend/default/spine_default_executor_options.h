@@ -9,5 +9,6 @@ struct SpineDefaultExecutorOptions {
     bool                     disable_float16_epilogue{ false };
     int64_t                  dense_accuracy_level{ 1 };
     int64_t                  shape_bucket_size{ kDefaultShapeBucketSize };
+    bool                     use_triton{ false };
 };
 }  // namespace spacemit::operator_impl

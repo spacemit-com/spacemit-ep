@@ -12,11 +12,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace spacemit::test::pitched_layout {
@@ -1475,6 +1477,99 @@ TEST(PitchedLayoutContract, ContribAttentionSEAndLstmRecurrence) {
             h.ExpectGuards();
         }
     }
+}
+
+TEST(DefaultTritonOperatorPlans, PythonOnlyReluAndAxisReduction) {
+    if (!std::getenv("SPACEMIT_TEST_TRITON_OPERATOR_PLANS")) {
+        GTEST_SKIP() << "Requires the ReLU and ReduceSum AOT fixtures";
+    }
+    auto options       = Options(4);
+    options.use_triton = true;
+
+    PirItems                    ops;
+    int64_t                     n = 512;
+    std::array<_spe_fp16_, 512> a, b, y;
+    y.fill(_spe_fp16_(0.f));
+    auto                               input  = core::MakeTensor(a.data(), core::dtype::kFloat16, 1, &n);
+    auto                               output = core::MakeTensor(y.data(), core::dtype::kFloat16, 1, &n);
+    std::vector<std::unique_ptr<Item>> relu;
+    relu.push_back(ops.Wire("pd_op.relu", { &input }, { &output }));
+    for (int i = 0; i < 512; ++i) {
+        a[i] = _spe_fp16_(i - 256);
+        b[i] = _spe_fp16_(128 - i);
+    }
+    auto run_relu = [&](bool initialize, std::string_view expected) {
+        RunItems(relu, options, initialize);
+        ASSERT_EQ(relu[0]->DispatchName(), expected);
+        const auto * values = static_cast<const _spe_fp16_ *>(input.data);
+        for (int i = 0; i < n; ++i) {
+            EXPECT_EQ(float(y[i]), std::max(0.f, float(values[i])));
+        }
+    };
+    run_relu(true, "spine_triton_relu_f16");
+    input.data = b.data();
+    run_relu(false, "spine_triton_relu_f16");
+    n = 257;
+    run_relu(false, "unary");
+    n = 512;
+    run_relu(false, "spine_triton_relu_f16");
+    options.use_triton = false;
+    run_relu(false, "unary");
+    options.use_triton = true;
+
+    int64_t                shape[] = { 5, 64 };
+    std::array<float, 320> values{};
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = float(int(i % 53) - 20);
+    }
+    auto x = core::MakeTensor(values.data(), core::dtype::kFloat32, 2, shape);
+    for (int axis : { -1, 1, 0 }) {
+        const bool              last           = axis != 0;
+        int64_t                 output_shape[] = { last ? 5 : 1, last ? 1 : 64 };
+        std::array<float, 64>   sums{};
+        auto                    reduced = core::MakeTensor(sums.data(), core::dtype::kFloat32, 2, output_shape);
+        const pir::AttributeMap attrs{
+            { "axis",    ops.Ints({ axis })          },
+            { "keepdim", ops.builder.bool_attr(true) }
+        };
+        std::vector<std::unique_ptr<Item>> reduction;
+        reduction.push_back(ops.Wire("pd_op.sum", { &x }, { &reduced }, {}, attrs));
+        RunItems(reduction, options);
+        EXPECT_EQ(reduction[0]->DispatchName() == "spine_triton_reduce_sum64_f32", last);
+        for (int row = 0; row < (last ? 5 : 64); ++row) {
+            float ref = 0;
+            for (int col = 0; col < (last ? 64 : 5); ++col) {
+                ref += values[last ? row * 64 + col : col * 64 + row];
+            }
+            EXPECT_FLOAT_EQ(sums[row], ref);
+        }
+    }
+}
+
+TEST(DefaultTritonOperatorPlans, PythonOnlyMultipleOutputs) {
+    if (!std::getenv("SPACEMIT_TEST_TRITON_OPERATOR_PLANS")) {
+        GTEST_SKIP() << "Requires the Split AOT fixture";
+    }
+    auto options       = Options(4);
+    options.use_triton = true;
+
+    PirItems               ops;
+    int64_t                size = 128, left_size = 47, right_size = 81;
+    std::array<float, 128> input{}, result{};
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = float(i) - 13;
+    }
+    auto                    x     = core::MakeTensor(input.data(), core::dtype::kFloat32, 1, &size);
+    auto                    left  = core::MakeTensor(result.data(), core::dtype::kFloat32, 1, &left_size);
+    auto                    right = core::MakeTensor(result.data() + left_size, core::dtype::kFloat32, 1, &right_size);
+    const pir::AttributeMap attrs{
+        { "axis", ops.builder.int32_attr(0) }
+    };
+    std::vector<std::unique_ptr<Item>> split;
+    split.push_back(ops.Wire("pd_op.split", { &x }, { &left, &right }, {}, attrs));
+    RunItems(split, options);
+    EXPECT_EQ(split[0]->DispatchName(), "spine_triton_split2_f32");
+    EXPECT_EQ(input, result);
 }
 }  // namespace
 }  // namespace spacemit::test::pitched_layout
