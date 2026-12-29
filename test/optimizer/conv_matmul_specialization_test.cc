@@ -937,4 +937,244 @@ TEST(OptimizerConvMatmul, PointwiseConvAndConstantMatmulAddFusionAllDtypesAndDyn
     }
 }
 
+TEST(OptimizerConvMatmul, ConstantMatmulClipEpilogueFusionAndGuards) {
+    using namespace core::dtype;
+
+    // 1. DynamicQuantizeMatMul (dynamic 3D, with/without bias, FP32 & FP16 output) + constant Clip fuses into
+    //    matmul_mmt4d_constant (epilogue=138), eliminating standalone pd_op.clip.
+    for (const bool with_bias : { false, true }) {
+        for (const bool fp16_out : { false, true }) {
+            SCOPED_TRACE(::testing::Message() << "bias=" << with_bias << " f16=" << fp16_out);
+            SpineGraphTestBuilder b("dqmm_clip");
+            const SpineDims       dyn{ core::kSpineDynamicDim, core::kSpineDynamicDim, 16 };
+            const SpineDims       out_s{ core::kSpineDynamicDim, core::kSpineDynamicDim, 32 };
+            b.AddInput("a", dyn, kFloat32);
+            b.AddInitializer("b", { 16, 32 }, kInt8);
+            b.AddInitializer("s", { 32 }, kFloat32);
+            InitializerData data{
+                { "b", Bytes(std::vector<int8_t>(16 * 32, 2))      },
+                { "s", Bytes(std::vector<float>(32,       0.125f)) },
+            };
+            b.AddTensor("mm", out_s, kFloat32);
+            std::vector<std::string> inputs{ "a", "b", "s" };
+            if (with_bias) {
+                b.AddInitializer("bias", { 32 }, kFloat32);
+                data["bias"] = Bytes(std::vector<float>(32, 0.25f));
+                inputs.push_back("");
+                inputs.push_back("bias");
+            }
+            auto & node     = b.AddNode("dq_mm", "DynamicQuantizeMatMul", inputs, { "mm" });
+            node.OpDomain() = "com.microsoft";
+            node.SetSinceVersion(1);
+
+            if (fp16_out) {
+                b.AddTensor("mm16", out_s, kFloat16);
+                b.AddNode("cast", "Cast", { "mm" }, { "mm16" }).AddAttribute("to", 10);
+                b.AddInitializer("lo", {}, kFloat16);
+                b.AddInitializer("hi", {}, kFloat16);
+                data["lo"] = Bytes<uint16_t>({ 0xc600 });  // -6.0
+                data["hi"] = Bytes<uint16_t>({ 0x4600 });  //  6.0
+                b.AddOutput("y", out_s, kFloat16);
+                b.AddNode("clip", "Clip", { "mm16", "lo", "hi" }, { "y" });
+            } else {
+                b.AddInitializer("lo", {}, kFloat32);
+                b.AddInitializer("hi", {}, kFloat32);
+                data["lo"] = Bytes<float>({ -1.5f });
+                data["hi"] = Bytes<float>({ 0.1f });  // non-FP16-exact allowed on non-HP DEQUANT
+                b.AddOutput("y", out_s, kFloat32);
+                b.AddNode("clip", "Clip", { "mm", "lo", "hi" }, { "y" });
+            }
+            OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+            EXPECT_TRUE(opt.Forward("pd_op.clip").empty());
+            const auto mms = opt.Forward("pd_op.matmul_mmt4d_constant");
+            ASSERT_EQ(mms.size(), 1u);
+            auto * mm = mms.front();
+            EXPECT_EQ(pir::IntAttr(mm, "epilogue"), 138);
+            EXPECT_EQ(static_cast<bool>(mm->operand_source(2)), with_bias);
+            ASSERT_TRUE(static_cast<bool>(mm->operand_source(3)));
+            ASSERT_TRUE(static_cast<bool>(mm->operand_source(4)));
+            EXPECT_TRUE(OptimizedGraph::OwnedByInit(mm->operand_source(3)));
+            EXPECT_TRUE(OptimizedGraph::OwnedByInit(mm->operand_source(4)));
+            EXPECT_NEAR(paddle::dialect::ReadAssignValueSplat(OptimizedGraph::PreparedSource(mm->operand_source(3)))
+                            ->to<double>(),
+                        fp16_out ? -6.0 : -1.5, 1e-6);
+            EXPECT_NEAR(paddle::dialect::ReadAssignValueSplat(OptimizedGraph::PreparedSource(mm->operand_source(4)))
+                            ->to<double>(),
+                        fp16_out ? 6.0 : 0.1, 1e-6);
+        }
+    }
+
+    // 2. Static QDQ HP DEQUANT MatMul + Clip: exact FP16 bounds fuse; inexact FP16 bound stays standalone.
+    for (const bool exact : { true, false }) {
+        SpineGraphTestBuilder b("hp_dequant_mm_clip");
+        InitializerData       data;
+        b.AddInput("x", { 4, 8 }, kInt8);
+        b.AddInitializer("w", { 8, 32 }, kInt8);
+        data["w"] = Bytes(std::vector<int8_t>(8 * 32, 2));
+        AddEncoding(b, data, "x", .25f, 3, {});
+        AddEncoding(b, data, "w", .125f, 0, {});
+        b.AddTensor("xr", { 4, 8 }, kFloat32);
+        b.AddTensor("wr", { 8, 32 }, kFloat32);
+        b.AddTensor("raw", { 4, 32 }, kFloat32);
+        b.AddOutput("y", { 4, 32 }, kFloat32);
+        b.AddNode("dx", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xr" });
+        b.AddNode("dw", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wr" });
+        b.AddNode("mm", "MatMul", { "xr", "wr" }, { "raw" });
+        auto & clip = b.AddNode("clip", "Clip", { "raw" }, { "y" });
+        clip.AddAttribute("min", -1.5f);
+        clip.AddAttribute("max", exact ? 2.25f : 0.1f);
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        const auto     mms = opt.Forward("pd_op.matmul_mmt4d_constant");
+        ASSERT_EQ(mms.size(), 1u);
+        if (exact) {
+            EXPECT_TRUE(opt.Forward("pd_op.clip").empty());
+            EXPECT_TRUE(static_cast<bool>(mms.front()->operand_source(3)));
+            EXPECT_TRUE(static_cast<bool>(mms.front()->operand_source(4)));
+        } else {
+            EXPECT_EQ(opt.Forward("pd_op.clip").size(), 1u);
+            EXPECT_FALSE(static_cast<bool>(mms.front()->operand_source(3)));
+            EXPECT_FALSE(static_cast<bool>(mms.front()->operand_source(4)));
+        }
+    }
+
+    // 3. Biasless floating MatMul + Relu/Clip upgrades epilogue from kNone (0) to kAddBiasRelu (136),
+    //    never emitting uninstantiated standalone MinMaxClip (128); one-sided Clip leaves max null.
+    for (const auto dtype : { kFloat32, kFloat16 }) {
+        for (const int kind : { 0, 1, 2 }) {  // 0=Relu, 1=Clip(min,max), 2=Clip(min only)
+            SpineGraphTestBuilder b("float_nobias_mm_act");
+            InitializerData       data;
+            b.AddInput("x", { 4, 16 }, dtype);
+            b.AddInitializer("w", { 16, 32 }, dtype);
+            data["w"] = dtype == kFloat32 ? Bytes(std::vector<float>(16 * 32, 0.125f)) :
+                                            Bytes(std::vector<uint16_t>(16 * 32, 0x3000));
+            b.AddTensor("mm_out", { 4, 32 }, dtype);
+            b.AddOutput("y", { 4, 32 }, dtype);
+            b.AddNode("mm", "MatMul", { "x", "w" }, { "mm_out" });
+            if (kind == 0) {
+                b.AddNode("relu", "Relu", { "mm_out" }, { "y" });
+            } else {
+                auto & clip = b.AddNode("clip", "Clip", { "mm_out" }, { "y" });
+                clip.AddAttribute("min", -2.f);
+                if (kind == 1) {
+                    clip.AddAttribute("max", 3.f);
+                }
+            }
+            OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+            EXPECT_TRUE(opt.Forward("pd_op.relu").empty());
+            EXPECT_TRUE(opt.Forward("pd_op.clip").empty());
+            const auto mms = opt.Forward("pd_op.matmul_mmt4d_constant");
+            ASSERT_EQ(mms.size(), 1u);
+            EXPECT_EQ(pir::IntAttr(mms.front(), "epilogue"), paddle::dialect::SpineEpilogue::kAddBiasRelu);
+            EXPECT_FALSE(static_cast<bool>(mms.front()->operand_source(2)));
+            EXPECT_TRUE(static_cast<bool>(mms.front()->operand_source(3)));
+            EXPECT_EQ(static_cast<bool>(mms.front()->operand_source(4)), kind == 1);
+        }
+    }
+
+    // 4. Runtime-bounded Clip stays standalone on constant MatMul (and Conv) rather than feeding non-const bounds.
+    {
+        SpineGraphTestBuilder b("mm_runtime_clip_reject");
+        b.AddInput("x", { 4, 16 }, kFloat32);
+        b.AddInput("lo", {}, kFloat32);
+        b.AddInput("hi", {}, kFloat32);
+        b.AddInitializer("w", { 16, 32 }, kFloat32);
+        b.AddTensor("mm_out", { 4, 32 }, kFloat32);
+        b.AddOutput("y", { 4, 32 }, kFloat32);
+        b.AddNode("mm", "MatMul", { "x", "w" }, { "mm_out" });
+        b.AddNode("clip", "Clip", { "mm_out", "lo", "hi" }, { "y" });
+        OptimizedGraph opt(b.Build(),
+                           {
+                               { "w", Bytes(std::vector<float>(16 * 32, 0.125f)) }
+        },
+                           /*default_consumer=*/true);
+        EXPECT_EQ(opt.Forward("pd_op.clip").size(), 1u);
+        const auto mms = opt.Forward("pd_op.matmul_mmt4d_constant");
+        ASSERT_EQ(mms.size(), 1u);
+        EXPECT_EQ(pir::IntAttr(mms.front(), "epilogue"), paddle::dialect::SpineEpilogue::kNone);
+        EXPECT_FALSE(static_cast<bool>(mms.front()->operand_source(3)));
+        EXPECT_FALSE(static_cast<bool>(mms.front()->operand_source(4)));
+    }
+
+    // 5. INT8 requant MatMul + DQ -> Clip -> Q fuses into code-domain bounds on matmul_mmt4d_constant.
+    {
+        SpineGraphTestBuilder b("int8_mm_clip");
+        InitializerData       data;
+        b.AddInput("x", { 4, 16 }, kInt8);
+        b.AddInitializer("w", { 16, 32 }, kInt8);
+        data["w"] = Bytes(std::vector<int8_t>(16 * 32, 1));
+        AddEncoding(b, data, "x", .125f, 2, {});
+        AddEncoding(b, data, "w", .25f, 0, {});
+        AddEncoding(b, data, "y", .5f, -4, {});
+        b.AddTensor("xdq", { 4, 16 }, kFloat32);
+        b.AddTensor("wdq", { 16, 32 }, kFloat32);
+        b.AddTensor("mr", { 4, 32 }, kFloat32);
+        b.AddTensor("mq", { 4, 32 }, kInt8);
+        b.AddTensor("md", { 4, 32 }, kFloat32);
+        b.AddTensor("cl", { 4, 32 }, kFloat32);
+        b.AddOutput("y", { 4, 32 }, kInt8);
+        b.AddNode("dx", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xdq" });
+        b.AddNode("dw", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wdq" });
+        b.AddNode("mm", "MatMul", { "xdq", "wdq" }, { "mr" });
+        b.AddNode("qm", "QuantizeLinear", { "mr", "y_scale", "y_zero" }, { "mq" });
+        b.AddNode("dm", "DequantizeLinear", { "mq", "y_scale", "y_zero" }, { "md" });
+        auto & clip = b.AddNode("clip", "Clip", { "md" }, { "cl" });
+        clip.AddAttribute("min", 0.f);
+        clip.AddAttribute("max", 6.f);
+        b.AddNode("qy", "QuantizeLinear", { "cl", "y_scale", "y_zero" }, { "y" });
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        EXPECT_TRUE(opt.Forward("pd_op.clip").empty());
+        const auto mms = opt.Forward("pd_op.matmul_mmt4d_constant");
+        ASSERT_EQ(mms.size(), 1u);
+        EXPECT_EQ(paddle::dialect::ReadAssignValueSplat(OptimizedGraph::PreparedSource(mms.front()->operand_source(3)))
+                      ->to<double>(),
+                  -4.0);
+        EXPECT_EQ(paddle::dialect::ReadAssignValueSplat(OptimizedGraph::PreparedSource(mms.front()->operand_source(4)))
+                      ->to<double>(),
+                  8.0);
+    }
+
+    // 6. Clip-before-Add fuses both into matmul_mmt4d_constant_with_binary; Clip-after-Add keeps Clip standalone.
+    for (const bool clip_before_add : { true, false }) {
+        SpineGraphTestBuilder b("dqmm_clip_add_order");
+        b.AddInput("a", { 4, 16 }, kFloat32);
+        b.AddInput("res", { 4, 32 }, kFloat32);
+        b.AddInitializer("b", { 16, 32 }, kInt8);
+        b.AddInitializer("s", { 32 }, kFloat32);
+        InitializerData data{
+            { "b", Bytes(std::vector<int8_t>(16 * 32, 2))      },
+            { "s", Bytes(std::vector<float>(32,       0.125f)) },
+        };
+        b.AddTensor("mm", { 4, 32 }, kFloat32);
+        b.AddTensor("mid", { 4, 32 }, kFloat32);
+        b.AddOutput("y", { 4, 32 }, kFloat32);
+        auto & node     = b.AddNode("dq_mm", "DynamicQuantizeMatMul", { "a", "b", "s" }, { "mm" });
+        node.OpDomain() = "com.microsoft";
+        node.SetSinceVersion(1);
+        if (clip_before_add) {
+            auto & clip = b.AddNode("clip", "Clip", { "mm" }, { "mid" });
+            clip.AddAttribute("min", -2.f);
+            clip.AddAttribute("max", 3.f);
+            b.AddNode("add", "Add", { "mid", "res" }, { "y" });
+        } else {
+            b.AddNode("add", "Add", { "mm", "res" }, { "mid" });
+            auto & clip = b.AddNode("clip", "Clip", { "mid" }, { "y" });
+            clip.AddAttribute("min", -2.f);
+            clip.AddAttribute("max", 3.f);
+        }
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        const auto     fused = opt.Forward("pd_op.matmul_mmt4d_constant_with_binary");
+        ASSERT_EQ(fused.size(), 1u);
+        EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+        if (clip_before_add) {
+            EXPECT_TRUE(opt.Forward("pd_op.clip").empty());
+            EXPECT_TRUE(static_cast<bool>(fused.front()->operand_source(3)));
+            EXPECT_TRUE(static_cast<bool>(fused.front()->operand_source(4)));
+        } else {
+            EXPECT_EQ(opt.Forward("pd_op.clip").size(), 1u);
+            EXPECT_FALSE(static_cast<bool>(fused.front()->operand_source(3)));
+            EXPECT_FALSE(static_cast<bool>(fused.front()->operand_source(4)));
+        }
+    }
+}
+
 }  // namespace spacemit::optimizer_test

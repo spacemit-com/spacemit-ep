@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_type.h"
@@ -35,7 +36,7 @@ using ::pir::static_tensor::Private;
 using ::common::pointwise_quantization::ClipBounds;
 
 // Both producer families share the min/max ABI. A residual Add has separate
-// pre/post-Add domains, and the constant MatMul only admits a trailing ReLU.
+// pre/post-Add domains, so trailing activations fold only into pre-Add ops.
 struct EpilogueSlots {
     static constexpr uint32_t kMinimum = 3;
     static constexpr uint32_t kMaximum = 4;
@@ -45,8 +46,8 @@ struct EpilogueSlots {
     static std::optional<EpilogueSlots> Lookup(::pir::Operation * op) {
         using namespace ::paddle::dialect;
         if (!op || op->num_results() != 1 || op->num_operands() <= kMaximum) return std::nullopt;
-        if (op->isa<Conv2dDirectOp>() || op->isa<Conv2dIm2colMmt4dOp>()) return EpilogueSlots{true, true};
-        if (op->isa<MatmulMmt4dConstantOp>()) return EpilogueSlots{true, false};
+        if (op->isa<Conv2dDirectOp>() || op->isa<Conv2dIm2colMmt4dOp>() || op->isa<MatmulMmt4dConstantOp>())
+            return EpilogueSlots{true, true};
         if (op->isa<Conv1dIm2colMmt4dOp>() || op->isa<Conv3dIm2colMmt4dOp>() ||
             op->isa<Conv2dExpandIm2colMmt4dOp>() || op->isa<Conv1dDirectOp>() || op->isa<Conv2dDwOp>() ||
             op->isa<Conv2dGdwOp>())
@@ -73,7 +74,6 @@ struct EpilogueMatch {
     ClipBounds bounds{};
     ::pir::Value minimum{};
     ::pir::Value maximum{};
-    bool runtime{false};
 };
 
 class FoldEpilogue {
@@ -100,16 +100,9 @@ class FoldEpilogue {
             if (!::pir::IsNamed(match.q, "pd_op.quantize_linear") || match.q->HasAttribute("quantize_dtype") ||
                 match.q->num_operands() != 3 || match.q->operand_source(0) != clip->result(0)) return false;
         }
-        const auto status = ::pir::ReadClipBounds(clip.operation(), constants_, &match.bounds);
-        if (status == ::pir::ClipBoundsStatus::kInvalid) return false;
-        match.runtime = status == ::pir::ClipBoundsStatus::kRuntime;
-        if (match.runtime) {
-            if (clip->num_operands() > 1) match.minimum = clip->operand_source(1);
-            if (clip->num_operands() > 2) match.maximum = clip->operand_source(2);
-            // Forwarding runtime operands must not discard an attribute-only bound.
-            if ((!match.minimum && clip->HasAttribute("min")) || (!match.maximum && clip->HasAttribute("max")))
-                return false;
-        }
+        // Native algorithm epilogues require prepared constant bounds (and
+        // ordered finite/infinite endpoints); leave runtime-bounded Clip alone.
+        if (!::pir::ReadConstantClipBounds(clip.operation(), constants_, &match.bounds)) return false;
         return Rebuild(match, rewriter);
     }
 
@@ -126,9 +119,8 @@ class FoldEpilogue {
         const bool dequant = (producer->isa<::paddle::dialect::Conv2dIm2colMmt4dOp>() ||
                               producer->isa<::paddle::dialect::MatmulMmt4dConstantOp>()) &&
                              (epilogue & (SpineEpilogue::kDequant | SpineEpilogue::kHpDequant));
-        // DEQUANT has real bounds, with HP narrowing before clipping. A
-        // runtime bound or inexact HP endpoint stays on the standalone op.
-        if (dequant && match.runtime) return false;
+        // DEQUANT has real bounds, with HP narrowing before clipping. An
+        // inexact HP endpoint stays on the standalone op.
         if (dequant && (epilogue & SpineEpilogue::kHpDequant)) {
             for (float bound : {match.bounds.minimum, match.bounds.maximum}) {
                 if (static_cast<float>(static_cast<_spe_fp16_>(bound)) != bound) return false;
@@ -138,7 +130,7 @@ class FoldEpilogue {
         if (quantized) {
             // ReLU cannot cross output rounding. Clip needs equal, proven
             // input and output encodings and constant code-domain bounds.
-            if (relu || match.runtime || !EncodeClip(match)) return false;
+            if (relu || !EncodeClip(match)) return false;
         } else {
             const auto dtype = ::pir::ValueDtype(producer->result(0));
             if (match.dq || IsInt8(activation) ||
@@ -148,7 +140,6 @@ class FoldEpilogue {
         const auto old_max = producer->operand_source(EpilogueSlots::kMaximum);
         auto & bounds = match.bounds;
         if (old_min || old_max) {
-            if (match.runtime) return false;
             ClipBounds previous;
             if (quantized) previous = {-128.f, 127.f};
             if ((old_min && !::pir::ReadClipScalar(old_min, constants_, &previous.minimum)) ||
@@ -160,12 +151,14 @@ class FoldEpilogue {
                       std::clamp(previous.maximum, bounds.minimum, bounds.maximum)};
         }
 
-        // A runtime bound can be defined after the producer. Rebuild at the
-        // activation and preserve the complete algorithm and preparation ABI.
+        // Rebuild at the activation so newly materialized scalars and existing
+        // algorithm/preparation operands remain well-ordered in the block.
         rewriter.set_insertion_point(activation);
-        if (!match.runtime) {
+        if (bounds.minimum != -std::numeric_limits<float>::infinity()) {
             match.minimum = MaterializeScalar(rewriter, bounds.minimum);
-            if (!relu || old_max) match.maximum = MaterializeScalar(rewriter, bounds.maximum);
+        }
+        if (bounds.maximum != std::numeric_limits<float>::infinity()) {
+            match.maximum = MaterializeScalar(rewriter, bounds.maximum);
         }
         ::pir::OperationArgument argument(producer->info());
         for (uint32_t slot = 0; slot < producer->num_operands(); ++slot) {
@@ -173,8 +166,17 @@ class FoldEpilogue {
                               slot == EpilogueSlots::kMaximum ? match.maximum : producer->operand_source(slot));
         }
         auto attrs = producer->attributes();
-        attrs["epilogue"] = ::pir::Int64Attribute::get(producer->ir_context(),
-            epilogue | SpineEpilogue::kRelu);
+        int64_t next_epilogue = epilogue;
+        if (match.minimum || match.maximum) {
+            next_epilogue = (next_epilogue & ~SpineEpilogue::kNone) | SpineEpilogue::kRelu;
+            // Floating MMT4D kernels instantiate ADD_BIAS_MINMAXCLIP (with
+            // optional null bias), not standalone MINMAXCLIP.
+            if (producer->isa<::paddle::dialect::MatmulMmt4dConstantOp>() &&
+                !(next_epilogue & (SpineEpilogue::kAddBias | SpineEpilogue::kHpAddBias))) {
+                next_epilogue |= SpineEpilogue::kAddBias;
+            }
+        }
+        attrs["epilogue"] = ::pir::Int64Attribute::get(producer->ir_context(), next_epilogue);
         argument.AddAttributes(attrs);
         argument.AddOutput(producer->result(0).type());
         const auto result = rewriter.Build(std::move(argument))->result(0);
