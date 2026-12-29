@@ -287,7 +287,9 @@ PD 构造器将每个 `Tensor` 或 `Tensor[]` 参数计为一个常规输入。�
 | `pd_op.conv2d_dw` | 上述固定九项 → `out` | 卷积几何、`mb, nb, epilogue, precision` | 输入通道各自独立的二维 depthwise 卷积，消费 `[nc,kh,kw,nb]` 权重，结果沿用输入元素类型。 |
 | `pd_op.conv2d_gdw` | 上述固定九项 → `out` | 卷积几何、`mb, nb, multiplier, epilogue, precision` | 通道倍增 `multiplier ∈ {2, 4}` 的二维分组 depthwise 卷积（`group == cin`，`cout == cin * multiplier`），消费 `[nc,kh,kw,m,nb]` 权重，结果沿用输入元素类型；一维 NWC 同类卷积通过 `unsqueeze -> conv2d_gdw -> squeeze` 复用。 |
 | `pd_op.conv1d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NWC 上做一维分块转置卷积，计算后累加重叠窗口。 |
+| `pd_op.conv1d_transpose_subpixel_mmt4d` | `input, packed_weight, bias?, min?, max? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | Default 专用一维浮点多相位转置卷积：在 NWC 输入网格上以 `ceil(kw/sw)` 窗口做 `im2col + mmt4d`（融合 bias 与 clip epilogue），直接按 `sw` 子相位写回输出，消除 `col2im` 叠加。 |
 | `pd_op.conv2d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NHWC 上做二维分块转置卷积，计算后累加重叠窗口。 |
+| `pd_op.conv2d_transpose_subpixel_mmt4d` | `input, packed_weight, bias?, min?, max? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | Default 专用二维浮点多相位转置卷积：在输入网格上以 `ceil(kh/sh)×ceil(kw/sw)` 窗口做 `im2col + mmt4d`（融合 bias 与 clip epilogue），直接按 `sh×sw` 子相位写回输出，消除 `col2im` 叠加。 |
 | `pd_op.conv3d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NDHWC 上做三维分块转置卷积，计算后累加重叠窗口。 |
 | `pd_op.matmul_mmt4d_constant` | 上述固定九项 → `out` | `mb, nb, kb, epilogue, transB, perm_inner, precision` | 分块矩阵乘，右矩阵为预打包常量。逻辑结果 N 由结果类型给出，支持有尾块的 N。Default 的动态 INT8 路径可写 F16 或 F32 结果，并在运行时计算 `scale` 与 `col_sum`。 |
 | `pd_op.matmul_mmt4d_constant_with_binary` | 上述固定九项，再接 `residual, residual_scale?, residual_zp?, output_scale?, output_zp? → out` | `mb, nb, kb, epilogue, transB, perm_inner, precision, transA?, binary_type="add"` | 融合常量 RHS 分块矩阵乘与同形状残差相加（支持 INT8/FP16/FP32，不含广播，不覆盖运行时 RHS `matmul_mmt4d`）。无副作用，`residual` 只读，按 Clip-before-Add 语义通过 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2` 执行。 |
@@ -309,7 +311,9 @@ PD 构造器将每个 `Tensor` 或 `Tensor[]` 参数计为一个常规输入。�
 | `pd_op.conv2d_dw_pack_weight` | `weight → packed_weight` | `nb` | `[IC,1,KH,KW]` 或 `[IC,KH,KW]` → `[ceil(IC/nb),KH,KW,nb]`，通道尾块补零。 |
 | `pd_op.conv2d_gdw_pack_weight` | `weight → packed_weight` | `nb, multiplier` | `[IC*M,1,KH,KW]` 或 `[IC*M,1,KW]`（一维 `KH=1`）→ `[ceil(IC/nb),KH,KW,M,nb]`，`M ∈ {2, 4}`，输入通道尾块补零。 |
 | `pd_op.conv1d_transpose_mmt4d_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group` | IOW → `[G,KW,ceil(OCg/nb),ceil(ICg/kb),nb,kb]`，每个窗口位置独立分块。 |
+| `pd_op.conv1d_transpose_subpixel_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group, strides` | IOW → `[G,ceil(sw*OCg/nb),ceil(ceil(kw/sw)*ICg/kb),nb,kb]`，按 `sw` 输出子相位和等效子卷积核重排分块。 |
 | `pd_op.conv2d_transpose_mmt4d_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group` | IOHW → `[G,KH*KW,ceil(OCg/nb),ceil(ICg/kb),nb,kb]`。 |
+| `pd_op.conv2d_transpose_subpixel_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group, strides` | IOHW → `[G,ceil(sh*sw*OCg/nb),ceil(ceil(kh/sh)*ceil(kw/sw)*ICg/kb),nb,kb]`，按 `sh×sw` 输出子相位和等效子卷积核重排分块。 |
 | `pd_op.conv3d_transpose_mmt4d_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group` | IODHW → `[G,KD*KH*KW,ceil(OCg/nb),ceil(ICg/kb),nb,kb]`。 |
 | `pd_op.matmul_mmt4d_pack_weight` | `rhs → packed_rhs` | `nb, kb, transB, perm_inner` | 根据 `transB` 从 `[K,N]` 或 `[N,K]` 读取右矩阵，产生 `[ceil(N/nb),ceil(K/kb),nb,kb]`。 |
 

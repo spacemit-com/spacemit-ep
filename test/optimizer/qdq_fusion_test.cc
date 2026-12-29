@@ -457,7 +457,8 @@ TEST(OptimizerQdq, ConvTransposeAxisOverlapAndQuantizedReductionBoundary) {
             b.AddNode("q", "QuantizeLinear", { "real", "y_scale", "y_zero" }, { "codes" });
         }
         OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
-        const auto     algs = opt.Forward("pd_op.conv1d_transpose_mmt4d");
+        const auto     algs = opt.Forward(stride == 4 && add_q ? "pd_op.conv1d_transpose_subpixel_mmt4d" :
+                                                                 "pd_op.conv1d_transpose_mmt4d");
         ASSERT_EQ(algs.size(), 1u);
         auto * alg = algs.front();
         EXPECT_EQ(pir::ValueDtype(alg->operand_source(0)).isa<pir::Int8Type>(), stride == 4 && !add_q);

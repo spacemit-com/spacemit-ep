@@ -54,6 +54,10 @@ void RegisterOperatorDialect() {
         dialect->RegisterOp<Conv2dTransposeMmt4dPackWeightOp>();
         dialect->RegisterOp<Conv1dTransposeMmt4dPackWeightOp>();
         dialect->RegisterOp<Conv3dTransposeMmt4dPackWeightOp>();
+        dialect->RegisterOp<Conv2dTransposeSubpixelMmt4dOp>();
+        dialect->RegisterOp<Conv1dTransposeSubpixelMmt4dOp>();
+        dialect->RegisterOp<Conv2dTransposeSubpixelPackWeightOp>();
+        dialect->RegisterOp<Conv1dTransposeSubpixelPackWeightOp>();
         dialect->RegisterOp<Conv2dExpandIm2colMmt4dOp>();
         dialect->RegisterOp<Conv1dDirectOp>();
         dialect->RegisterOp<Conv2dDirectOp>();

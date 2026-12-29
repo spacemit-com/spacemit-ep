@@ -40,6 +40,7 @@
 #include "utils/node_helper.h"
 #include "paddle/common/pool_geometry.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
+#include "spe_kernel_op_types.h"
 
 namespace cinn::dialect::ir {
 namespace {
@@ -1200,9 +1201,77 @@ class OpSpecializationPass : public ::pir::Pass {
         auto bias = CastBiasToF32(builder, conv->num_operands() > 2 ? conv->operand_source(2) : ::pir::Value{});
         const auto activation = ResolveActivation(builder, conv);
         const auto strides = ReadIntVecOrDefault(conv, "strides", std::vector<int64_t>(spatial, 1));
+        const auto dilations = ReadIntVecOrDefault(conv, "dilations", std::vector<int64_t>(spatial, 1));
         const std::vector<int64_t> kernel_size(weight_shape.begin() + 2, weight_shape.end());
         const auto                 config     = hlir::framework::DecideConvTransposeMmt4d(caps_, type.dtype());
         const auto & tile = config.tile;
+        // The semantic schema permits one symmetric pad per spatial axis;
+        // algorithm operands always carry leading axes followed by trailing axes.
+        auto paddings = ReadIntVecOrDefault(conv, "paddings", std::vector<int64_t>(spatial, 0));
+        if (paddings.empty()) paddings.assign(spatial, 0);
+        if (paddings.size() == spatial) {
+            paddings.resize(2 * spatial);
+            for (size_t axis = 0; axis < spatial; ++axis) paddings[axis + spatial] = paddings[axis];
+        }
+        const auto algorithm   = ReadStrOrDefault(conv, "padding_algorithm", "NOTSET");
+        const auto output_size = ReadIntVecOrDefault(conv, "output_size", {});
+        if (!integer && (spatial == 1U || spatial == 2U) &&
+            policy_.conv_transpose == OpSpecializationPolicy::ConvTransposePlan::kRuntimeNd &&
+            dilations == std::vector<int64_t>(spatial, 1) && output_size.empty() &&
+            (algorithm == "NOTSET" || algorithm == "EXPLICIT" || algorithm == "VALID")) {
+            int64_t stride_prod = 1;
+            bool    geom_ok     = true;
+            bool    pad_ok      = true;
+            for (size_t axis = 0; axis < spatial; ++axis) {
+                geom_ok &= strides[axis] >= 1 && kernel_size[axis] >= strides[axis];
+                if (geom_ok) {
+                    stride_prod *= strides[axis];
+                    const int64_t k_sub = ::common::conv_transpose::CeilDiv(kernel_size[axis], strides[axis]);
+                    if (algorithm != "VALID") {
+                        pad_ok &= paddings[axis] >= 0 && paddings[axis] < strides[axis] * k_sub;
+                    }
+                }
+            }
+            geom_ok &= stride_prod > 1 && stride_prod <= 16;
+            const int dtype_id = type.dtype().isa<::pir::Float16Type>()
+                                     ? static_cast<int>(backends::SpeKernelDType::kFloat16)
+                                     : static_cast<int>(backends::SpeKernelDType::kFloat32);
+            if (geom_ok && pad_ok &&
+                backends::SupportsSpeMmt4d(caps_.KernelTarget(), dtype_id, dtype_id, tile.mb, tile.nb, tile.kb,
+                                           tile.perm_inner, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)) {
+                const auto pack =
+                    spatial == 1U
+                        ? builder
+                              .Build<::paddle::dialect::Conv1dTransposeSubpixelPackWeightOp>(
+                                  weight, tile.nb, tile.kb, tile.perm_inner, group, strides)
+                              .result(0)
+                        : builder
+                              .Build<::paddle::dialect::Conv2dTransposeSubpixelPackWeightOp>(
+                                  weight, tile.nb, tile.kb, tile.perm_inner, group, strides)
+                              .result(0);
+                auto * specialized =
+                    spatial == 1U
+                        ? builder
+                              .Build<::paddle::dialect::Conv1dTransposeSubpixelMmt4dOp>(
+                                  input, pack, bias, activation.min, activation.max, output_shape, tile.mb, tile.nb,
+                                  tile.kb, tile.perm_inner, strides, paddings, dilations, kernel_size, group,
+                                  config.matrix_kernel, config.pack_pad_row)
+                              .operation()
+                        : builder
+                              .Build<::paddle::dialect::Conv2dTransposeSubpixelMmt4dOp>(
+                                  input, pack, bias, activation.min, activation.max, output_shape, tile.mb, tile.nb,
+                                  tile.kb, tile.perm_inner, strides, paddings, dilations, kernel_size, group,
+                                  config.matrix_kernel, config.pack_pad_row)
+                              .operation();
+                for (const auto * name : {"output_padding", "output_size"}) {
+                    if (const auto value = conv->attribute(name)) specialized->set_attribute(name, value);
+                }
+                PreserveAlgorithmGeometry(conv, specialized);
+                ::pir::ReplaceValueAndOutputs(conv->result(0), specialized->result(0), outputs);
+                conv->Erase();
+                return;
+            }
+        }
         const auto build_pack = [&](auto tag) {
             return builder.Build<decltype(tag)>(weight, tile.nb, tile.kb, tile.perm_inner, group).result(0);
         };
@@ -1277,21 +1346,12 @@ class OpSpecializationPass : public ::pir::Pass {
                 bias = builder.Build<::paddle::dialect::ColScaleOp>(one, bias, output_scale, output_shape.back()).result(0);
             }
         }
-        // The semantic schema permits one symmetric pad per spatial axis;
-        // algorithm operands always carry leading axes followed by trailing axes.
-        auto paddings = ReadIntVecOrDefault(conv, "paddings", std::vector<int64_t>(spatial, 0));
-        if (paddings.empty()) paddings.assign(spatial, 0);
-        if (paddings.size() == spatial) {
-            paddings.resize(2 * spatial);
-            for (size_t axis = 0; axis < spatial; ++axis) paddings[axis + spatial] = paddings[axis];
-        }
         const auto build_algorithm = [&](auto tag) {
             return builder
                 .Build<decltype(tag)>(input, pack, bias, activation.min, activation.max, output_shape, tile.mb, tile.nb,
-                                      tile.kb, tile.perm_inner, strides, paddings,
-                                      ReadIntVecOrDefault(conv, "dilations", std::vector<int64_t>(spatial, 1)),
-                                      kernel_size, group, config.matrix_kernel, config.pack_pad_row, scale, correction,
-                                      input_zp, output_zp, output_dtype)
+                                      tile.kb, tile.perm_inner, strides, paddings, dilations, kernel_size, group,
+                                      config.matrix_kernel, config.pack_pad_row, scale, correction, input_zp, output_zp,
+                                      output_dtype)
                 .operation();
         };
         auto * specialized = spatial == 1 ? build_algorithm(::paddle::dialect::Conv1dTransposeMmt4dOp{}) :
