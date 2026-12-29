@@ -9,11 +9,13 @@ build/x86_64/Release/test/optimizer/spacemit_ep_test_optimizer \
   --gtest_filter='OptimizerConvMatmul.*:OptimizerQdq.*'
 ```
 
-用例按功能分为 5 个核心文件：
+主要用例按功能组织。
+
 - `conv_matmul_specialization_test.cc`：Conv1D/2D/3D、ConvAdd 原地残差边界、DW/GDW、ConvTranspose 与 Runtime MatMul 专化。
 - `qdq_fusion_test.cc`：QDQ 权重累加证明、HP 折叠偏置回退、实数输出 INT8 Conv、逐元素链式再量化与量化归约边界。
 - `pattern_fusion_test.cc`：SE 模块融合与幂等性、Attention 融合与 Cast 移动、SwiGLU/GeGLU 门控融合。
 - `canonicalization_test.cc`：Pool/LayerNorm/Normalization/LogSoftmax/Reduction 导入、Transpose/CSE/属性映射合并与 `module_init` 常量准备上提。
+- `slice_propagation_test.cc` 使用 `SlicePropagation.*` 过滤器，覆盖共享残差、广播、静态视图、激活 Q/DQ、INT8 MatMul 和不应裁剪的分支。
 - `symbolic_shape_test.cc`：动态符号身份规范化、Conv 动态空间与 SAME padding、YOLO Head 不等分 Split/Reshape、广播/Where/MatMul/Attention/LayerNorm 符号形状传播。
 
 每例都要先构造使变换合法或非法的条件，再检查变换后的数据依赖和可观察输出。导入与完整流水线测试应从源图开始。检查属性前先确认预期算子存在，避免因搜索结果为空而误判拒绝用例通过。

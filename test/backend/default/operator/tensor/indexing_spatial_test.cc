@@ -31,6 +31,35 @@ struct GatherCase {
 
 class OperatorGather : public ::testing::TestWithParam<GatherCase> {};
 
+TEST(OperatorGatherDense, ResidualRowsWithBatchAndNegativeIndex) {
+    GraphBuilder b("project_rows");
+    TensorMap    init;
+    const auto   f32 = core::dtype::kFloat32;
+    b.AddInput("x", { 2, 5, 3 }, f32);
+    b.AddInput("skip", { 2, 5, 2 }, f32);
+    AddInitializer(b, init, "w", f32, { 3, 2 }, { 1, -2, 3, 1, -1, 2 });
+    AddInitializer(b, init, "index", core::dtype::kInt64, {}, { -2 });
+    b.AddTensor("m", { 2, 5, 2 }, f32);
+    b.AddTensor("sum", { 2, 5, 2 }, f32);
+    b.AddOutput("y", { 2, 2 }, f32);
+    b.AddNode("mm", "MatMul", { "x", "w" }, { "m" });
+    b.AddNode("add", "Add", { "m", "skip" }, { "sum" });
+    b.AddNode("select", "Gather", { "sum", "index" }, { "y" }).AddAttribute("axis", 1);
+
+    std::vector<double> x(30), skip(20), expected;
+    std::iota(x.begin(), x.end(), -10.);
+    std::iota(skip.begin(), skip.end(), 2.);
+    for (const auto row : { 3, 8 }) {
+        expected.push_back(x[3 * row] + 3 * x[3 * row + 1] - x[3 * row + 2] + skip[2 * row]);
+        expected.push_back(-2 * x[3 * row] + x[3 * row + 1] + 2 * x[3 * row + 2] + skip[2 * row + 1]);
+    }
+    TensorMap inputs;
+    inputs["x"]       = MakeTensor(f32, { 2, 5, 3 }, x);
+    inputs["skip"]    = MakeTensor(f32, { 2, 5, 2 }, skip);
+    const auto actual = RunGraph(b.Build(), inputs, init, 3, "slice", 0);
+    ExpectTensorNear(actual.at("y"), f32, { 2, 2 }, expected, 0);
+}
+
 TEST(OperatorGatherDense, LastAxisRowsSplitAcrossWorkers) {
     GraphBuilder builder("gather_dense_rows");
     TensorMap    initializers;
