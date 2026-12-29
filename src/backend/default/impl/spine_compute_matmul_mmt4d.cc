@@ -122,19 +122,6 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
         return static_cast<size_t>(Add(schedule_.partials_bytes, Multiply(worker_bytes_, schedule_.workers)));
     }
 
-    DenseScheduleDebugInfo DebugDenseSchedule() const override {
-        return { static_cast<uint8_t>(schedule_.k_mode),
-                 schedule_.m_tile,
-                 schedule_.n_tile,
-                 schedule_.k_tile,
-                 schedule_.m_threads,
-                 schedule_.n_threads,
-                 schedule_.split_k,
-                 schedule_.fused_im2col_kslice,
-                 schedule_.m_macro,
-                 schedule_.n_macro };
-    }
-
     void ReDispatch(const OperatorItem &                 item,
                     const std::vector<SpineTensorInfo> & inputs,
                     const SpineTensorInfo &              output,

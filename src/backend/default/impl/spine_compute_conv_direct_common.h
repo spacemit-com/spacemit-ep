@@ -75,17 +75,6 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
 
     size_t WorkspaceBytes() const override { return size_t(schedule_.workspace_bytes); }
 
-    DenseScheduleDebugInfo DebugDenseSchedule() const override {
-        return { static_cast<uint8_t>(schedule_.k_mode),
-                 schedule_.m_tile,
-                 schedule_.n_tile,
-                 schedule_.k_tile,
-                 schedule_.m_threads,
-                 schedule_.n_threads,
-                 schedule_.split_k,
-                 false };
-    }
-
     void Run(const std::vector<DLTensor *> & inputs,
              std::vector<DLTensor *> &       outputs,
              void *                          workspace,

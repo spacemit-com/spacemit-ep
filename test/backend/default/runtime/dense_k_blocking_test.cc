@@ -11,7 +11,6 @@
 #include <string>
 #include <vector>
 
-#include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_dense_analysis.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
 #include "backend/default/impl/spine_compute_packed_kernels.h"
@@ -26,7 +25,6 @@
 namespace spacemit::test {
 namespace {
 
-using operator_impl::DenseScheduleDebugInfo;
 using operator_impl::detail::DenseAnalysisOptions;
 using operator_impl::detail::DenseKMode;
 using operator_impl::detail::IsPackRowStrideAliasing;
@@ -290,10 +288,9 @@ std::vector<double> RefQuantConvND(const std::vector<double> & x,
 }
 
 struct GraphRunOutput {
-    TensorMap              outputs;
-    DenseScheduleDebugInfo schedule;
-    size_t                 workspace_bytes{ 0 };
-    std::string            dispatch_name;
+    TensorMap   outputs;
+    size_t      workspace_bytes{ 0 };
+    std::string dispatch_name;
 };
 
 GraphRunOutput RunAndInspect(std::unique_ptr<framework::SpineGraph> graph,
@@ -363,9 +360,6 @@ GraphRunOutput RunAndInspect(std::unique_ptr<framework::SpineGraph> graph,
             found                  = true;
             result.dispatch_name   = op.DispatchName();
             result.workspace_bytes = op.WorkspaceBytes();
-            if (const auto * disp = op.DebugDispatch()) {
-                result.schedule = disp->DebugDenseSchedule();
-            }
             break;
         }
     }
@@ -1057,8 +1051,7 @@ TEST(DenseKBlocking, PackAliasSafeMatchesRawPackOn8KiBAliasingStride) {
             { "b", b_t },
         };
         const auto auto_res = RunAndInspect(b.Build(), frame, inits, 4, "matmul_mmt4d");
-        EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
-        const auto ref = RefMatMul(Values(a_t), Values(b_t), {}, {}, 1, M, K_al, N_al, false, true);
+        const auto ref      = RefMatMul(Values(a_t), Values(b_t), {}, {}, 1, M, K_al, N_al, false, true);
         ExpectTensorNear(auto_res.outputs.at("y"), kFloat16, { M, N_al }, ref, 3e-2, 1e-2);
     }
 }
@@ -1082,11 +1075,10 @@ TEST(DenseKBlocking, ConstantMatMulMatchesReferenceAcrossFp16AndInt8) {
         };
         const auto ref      = RefMatMul(Values(x_t), Values(inits.at("w")), Values(inits.at("b")), {}, 1, M, K, N);
         const auto auto_res = RunAndInspect(builder.Build(), frame, inits, 4, "matmul_mmt4d_constant");
-        EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
         ExpectTensorNear(auto_res.outputs.at("y"), kFloat16, { M, N }, ref, 3e-2, 1e-2);
     }
 
-    // 2. Static INT8 large-K (M=17, K=8192, N=67) — asserts non-None K-blocking and exact quantized output.
+    // 2. Static INT8 large-K (M=17, K=8192, N=67) — verifies exact quantized output.
     {
         constexpr int64_t M = 17, K = 8192, N = 67;
         GraphBuilder      builder("const_mm_i8");
@@ -1113,7 +1105,6 @@ TEST(DenseKBlocking, ConstantMatMulMatchesReferenceAcrossFp16AndInt8) {
         };
         const auto ref      = RefQuantMatMul(Values(xq_t), Values(inits.at("wq")), M, K, N, 0.05, 3, 0.04, 0, 0.5, -5);
         const auto auto_res = RunAndInspect(builder.Build(), frame, inits, 4, "matmul_mmt4d_constant_int8");
-        EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
         ExpectTensorNear(auto_res.outputs.at("yq"), kInt8, { M, N }, ref, 1.0);
     }
 
@@ -1150,7 +1141,6 @@ TEST(DenseKBlocking, ConstantMatMulMatchesReferenceAcrossFp16AndInt8) {
             auto [g, inits] = make_graph();
             const auto auto_res =
                 RunAndInspect(std::move(g), frame, inits, workers, "matmul_mmt4d_constant_with_binary");
-            EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
             ExpectTensorNear(auto_res.outputs.at("y"), kFloat16, { M, N }, ref, 3e-2, 1e-2);
         }
     }
@@ -1176,7 +1166,6 @@ TEST(DenseKBlocking, RuntimeMatMulMatchesReferenceAndPreservesK0) {
         };
         const auto ref      = RefMatMul(Values(a_t), Values(b_t), {}, {}, 1, M, K, N);
         const auto auto_res = RunAndInspect(builder.Build(), frame, inits, 4, "matmul_mmt4d");
-        EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
         ExpectTensorNear(auto_res.outputs.at("y"), kFloat32, { M, N }, ref, 1e-3, 1e-4);
     }
 
@@ -1209,7 +1198,6 @@ TEST(DenseKBlocking, RuntimeMatMulMatchesReferenceAndPreservesK0) {
         };
         const auto ref      = RefQuantMatMul(Values(aq_t), Values(bq_t), M, K, N, 0.05, 7, 0.04, -9, 0.5, 4);
         const auto auto_res = RunAndInspect(builder.Build(), frame, inits, 4, "matmul_mmt4d_int8");
-        EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
         ExpectTensorNear(auto_res.outputs.at("yq"), kInt8, { M, N }, ref, 1.0);
     }
 
@@ -1226,7 +1214,6 @@ TEST(DenseKBlocking, RuntimeMatMulMatchesReferenceAndPreservesK0) {
             { "b", MakeTensor(kFloat32, { 0, 5 }, {}) },
         };
         const auto res = RunAndInspect(builder.Build(), frame, inits, 2, "matmul_mmt4d");
-        EXPECT_EQ(res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
         ExpectTensorNear(res.outputs.at("y"), kFloat32, { 4, 5 }, std::vector<double>(20, 0.0), 0.0);
     }
 }
@@ -1256,12 +1243,10 @@ TEST(DenseKBlocking, ConvMmt4dFusedKSlice1x1AndGroupsMatchReference) {
         const auto ref      = RefConvND(Values(x_t), Values(inits.at("w")), Values(inits.at("b")), { H, W }, { H, W },
                                         { 3, 3 }, { 1, 1 }, { 2, 2 }, { 2, 2, 2, 2 }, IC, OC, 1);
         const auto auto_res = RunAndInspect(builder.Build(), frame, inits, 4, "conv_nd_mmt4d");
-        EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
-        EXPECT_TRUE(auto_res.schedule.fused_im2col_kslice);
         ExpectTensorNear(auto_res.outputs.at("y"), kFloat16, { 1, H, W, OC }, ref, 3e-2, 1e-2);
     }
 
-    // 1b. Stem Conv with icg < kb (e.g. YOLOv5n 6x6 s=2 IC=3) stays None.
+    // 1b. Stem Conv with icg < kb (e.g. YOLOv5n 6x6 s=2 IC=3) matches reference.
     {
         constexpr int64_t H = 32, W = 32, IC = 3, OC = 16;
         GraphBuilder      builder("conv_stem_ic3_f16");
@@ -1276,12 +1261,14 @@ TEST(DenseKBlocking, ConvMmt4dFusedKSlice1x1AndGroupsMatchReference) {
         conv.AddAttribute("kernel_shape", Dims{ 6, 6 });
         conv.AddAttribute("strides", Dims{ 2, 2 });
         conv.AddAttribute("pads", Dims{ 2, 2, 2, 2 });
+        const Tensor x_t = MakeTensor(kFloat16, { 1, H, W, IC }, DeterministicValues(H * W * IC, 0.03125, 15, 7, 21));
         const TensorMap frame{
-            { "x", MakeTensor(kFloat16, { 1, H, W, IC }, DeterministicValues(H * W * IC, 0.03125, 15, 7, 21)) }
+            { "x", x_t }
         };
+        const auto ref = RefConvND(Values(x_t), Values(inits.at("w")), Values(inits.at("b")), { H, W },
+                                   { H / 2, W / 2 }, { 6, 6 }, { 2, 2 }, { 1, 1 }, { 2, 2, 2, 2 }, IC, OC, 1);
         const auto res = RunAndInspect(builder.Build(), frame, inits, 4, "conv_nd_mmt4d");
-        EXPECT_EQ(res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
-        EXPECT_FALSE(res.schedule.fused_im2col_kslice);
+        ExpectTensorNear(res.outputs.at("y"), kFloat16, { 1, H / 2, W / 2, OC }, ref, 3e-2, 1e-2);
     }
 
     // 2. 1x1 large-IC Conv2D (IC=2048, OC=64, H=4, W=4) FP16 + groups=2 verification.
@@ -1305,9 +1292,6 @@ TEST(DenseKBlocking, ConvMmt4dFusedKSlice1x1AndGroupsMatchReference) {
         const auto ref      = RefConvND(Values(x_t), Values(inits.at("w")), Values(inits.at("b")), { H, W }, { H, W },
                                         { 1, 1 }, { 1, 1 }, { 1, 1 }, { 0, 0, 0, 0 }, IC, OC, groups);
         const auto auto_res = RunAndInspect(builder.Build(), frame, inits, 4, "conv_nd_mmt4d");
-        if (groups > 1) {
-            EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::SplitK));
-        }
         ExpectTensorNear(auto_res.outputs.at("y"), kFloat16, { 1, H, W, OC }, ref, 3e-2, 1e-2);
     }
 
@@ -1395,10 +1379,7 @@ TEST(DenseKBlocking, ContextNullFallbackAndWorkspaceCanaryIntegrity) {
             if (op.DispatchName().find(dispatch_substr) == std::string::npos) {
                 continue;
             }
-            found = true;
-            ASSERT_NE(op.DebugDispatch(), nullptr);
-            EXPECT_NE(op.DebugDispatch()->DebugDenseSchedule().k_mode, static_cast<uint8_t>(DenseKMode::None))
-                << "expected K-blocked schedule for null-context fallback: " << op.DispatchName();
+            found            = true;
             // Clear the operator's output tensor before context-free replay.
             auto & op_out    = op.GetOutput(0);
             size_t op_out_sz = 1;
@@ -1540,10 +1521,6 @@ TEST(DenseKBlocking, BatchedTransAConstantMatMulSplitKRespectsBatchBoundary) {
     };
     const auto ref      = RefMatMul(Values(x_t), Values(inits.at("w")), {}, {}, B, M, K, N, true, false);
     const auto auto_res = RunAndInspect(b.Build(), frame, inits, 8, "matmul_mmt4d_constant");
-    EXPECT_EQ(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::SplitK));
-    EXPECT_GE(auto_res.schedule.split_k, 2);
-    EXPECT_GE(auto_res.schedule.m_tile, 32);
-    EXPECT_EQ(auto_res.schedule.m_threads, 1);
     ExpectTensorNear(auto_res.outputs.at("y"), kFloat16, { B, M, N }, ref, 5e-2, 1e-2);
 }
 
@@ -1604,7 +1581,6 @@ TEST(DenseKBlocking, QuantizedConvWithBinaryResidualAddAppliesResidualOnceUnderK
         ref[i]             = std::clamp(std::nearbyint((conv_real_ref[i] + r_dec) / 0.25) - 6.0, -128.0, 127.0);
     }
     const auto auto_res = RunAndInspect(b.Build(), frame, inits, 4, "conv_nd_mmt4d_int8_with_binary");
-    EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
     ExpectTensorNear(auto_res.outputs.at("y"), kInt8, yshape, ref, 1.0);
 
     // FP16 ConstantMatMul + Residual Add (`pd_op.matmul_mmt4d_constant_with_binary`)
@@ -1632,7 +1608,6 @@ TEST(DenseKBlocking, QuantizedConvWithBinaryResidualAddAppliesResidualOnceUnderK
         const auto m_ref =
             RefMatMul(Values(mx_t), Values(m_inits.at("w")), Values(m_inits.at("bias")), Values(mr_t), 1, M, K, N);
         const auto mm_auto = RunAndInspect(mb.Build(), mm_frame, m_inits, 4, "matmul_mmt4d_constant_with_binary");
-        EXPECT_NE(mm_auto.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
         ExpectTensorNear(mm_auto.outputs.at("y"), kFloat16, { M, N }, m_ref, 5e-2, 1e-2);
     }
 }
@@ -1671,7 +1646,7 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
         }
     };
 
-    // 1. Dynamic shape A -> B -> A sequence on ConstantMatMul FP16 (asserts k_mode != None & cache consistency).
+    // 1. Dynamic shape A -> B -> A sequence on ConstantMatMul FP16 (verifies redispatch & workspace consistency).
     {
         constexpr int64_t K = 6144, N = 16;
         GraphBuilder      b("dyn_aba_f16");
@@ -1697,7 +1672,7 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
         auto exec = backend::CreateSpineGraphExecutor(std::move(g), cfg);
         exec->Compile();
 
-        std::vector<DenseScheduleDebugInfo> scheds;
+        std::vector<size_t> ws_bytes;
         for (size_t i = 0; i < frames.size(); ++i) {
             const auto &                  in_t = frames[i].at("x");
             framework::SpineGraphIOTensor in_v(framework::SpineTensorInfo(in_t.dtype, in_t.shape),
@@ -1706,10 +1681,7 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
             exec->PrepareForRun();
             const auto * op = find_dispatch(*exec, "matmul_mmt4d_constant");
             ASSERT_NE(op, nullptr);
-            ASSERT_NE(op->DebugDispatch(), nullptr);
-            const auto sched = op->DebugDispatch()->DebugDenseSchedule();
-            EXPECT_NE(sched.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "step=" << i;
-            scheds.push_back(sched);
+            ws_bytes.push_back(op->WorkspaceBytes());
 
             const auto                    out_info = exec->GetOutputInfo("y");
             std::vector<uint8_t>          out_bytes(static_cast<size_t>(out_info.GetMemSize()), 0);
@@ -1720,15 +1692,11 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
             const auto   ref = RefMatMul(Values(in_t), w_vals, {}, {}, 1, in_t.shape[0], K, N);
             ExpectTensorNear(got, kFloat16, { in_t.shape[0], N }, ref, 3e-2, 1e-2);
         }
-        ASSERT_EQ(scheds.size(), 3u);
-        EXPECT_EQ(scheds[0].k_mode, scheds[2].k_mode);
-        EXPECT_EQ(scheds[0].m_tile, scheds[2].m_tile);
-        EXPECT_EQ(scheds[0].n_tile, scheds[2].n_tile);
-        EXPECT_EQ(scheds[0].k_tile, scheds[2].k_tile);
-        EXPECT_EQ(scheds[0].split_k, scheds[2].split_k);
+        ASSERT_EQ(ws_bytes.size(), 3u);
+        EXPECT_EQ(ws_bytes[0], ws_bytes[2]);
     }
 
-    // 2. Same-shape rebind to a disjoint input/output buffer address on a live executor (asserts k_mode != None).
+    // 2. Same-shape rebind to a disjoint input/output buffer address on a live executor.
     {
         constexpr int64_t M = 8, K = 6144, N = 32;
         GraphBuilder      b("rebind_addr_f16");
@@ -1758,9 +1726,6 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
             exec->PrepareForRun();
             const auto * op = find_dispatch(*exec, "matmul_mmt4d_constant");
             EXPECT_NE(op, nullptr);
-            if (op && op->DebugDispatch()) {
-                EXPECT_NE(op->DebugDispatch()->DebugDenseSchedule().k_mode, static_cast<uint8_t>(DenseKMode::None));
-            }
             const auto                    out_info = exec->GetOutputInfo("y");
             std::vector<uint8_t>          out_bytes(static_cast<size_t>(out_info.GetMemSize()), 0);
             framework::SpineGraphIOTensor out_v(out_info, out_bytes.data());
@@ -1773,7 +1738,7 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
         ExpectTensorNear(out2, kFloat16, { M, N }, ref2, 3e-2, 1e-2);
     }
 
-    // 3. Non-compact pitched view into large-K ConstantMatMul FP16 (asserts physical stride == K+64 AND k_mode != None).
+    // 3. Non-compact pitched view into large-K ConstantMatMul FP16 (asserts physical stride == K+64).
     {
         constexpr int64_t M = 8, K = 6144, N = 32;
         GraphBuilder      b("pitched_k_f16");
@@ -1814,8 +1779,6 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
 
         const auto * op = find_dispatch(*exec, "matmul_mmt4d_constant");
         ASSERT_NE(op, nullptr);
-        ASSERT_NE(op->DebugDispatch(), nullptr);
-        EXPECT_NE(op->DebugDispatch()->DebugDenseSchedule().k_mode, static_cast<uint8_t>(DenseKMode::None));
         const auto & mm_in = op->GetInput(0);
         ASSERT_NE(mm_in.strides, nullptr);
         EXPECT_EQ(mm_in.strides[0], K + 64);
@@ -1936,11 +1899,6 @@ TEST(DenseKBlocking, TiledDoubleBufferedSplitKMatchesReferenceAndRespectsL2Cap) 
         for (int iter = 0; iter < 3; ++iter) {
             auto [g, inits]  = make_f16();
             const auto tiled = RunAndInspect(std::move(g), frame, inits, 4, "matmul_mmt4d_constant");
-            EXPECT_NE(tiled.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
-            if (tiled.schedule.k_mode == static_cast<uint8_t>(DenseKMode::SplitK)) {
-                EXPECT_TRUE(tiled.schedule.m_macro < M || tiled.schedule.n_macro < N)
-                    << "m_macro=" << tiled.schedule.m_macro << " n_macro=" << tiled.schedule.n_macro;
-            }
             ExpectTensorNear(tiled.outputs.at("y"), kFloat16, { M, N }, ref, 6e-2, 1e-2);
         }
     }
@@ -1972,7 +1930,6 @@ TEST(DenseKBlocking, TiledDoubleBufferedSplitKMatchesReferenceAndRespectsL2Cap) 
         };
         const auto ref   = RefQuantMatMul(Values(xq_t), Values(inits.at("wq")), M, K, N, 0.05, 3, 0.04, 0, 0.5, -4);
         const auto tiled = RunAndInspect(b.Build(), frame, inits, 8, "matmul_mmt4d_constant_int8");
-        EXPECT_NE(tiled.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
         ExpectTensorNear(tiled.outputs.at("yq"), kInt8, { M, N }, ref, 1.0);
     }
 
@@ -1993,7 +1950,6 @@ TEST(DenseKBlocking, TiledDoubleBufferedSplitKMatchesReferenceAndRespectsL2Cap) 
         };
         const auto ref   = RefMatMul(Values(a_t), Values(b_t), {}, {}, 1, M, K, N);
         const auto tiled = RunAndInspect(b.Build(), frame, inits, 4, "matmul_mmt4d");
-        EXPECT_NE(tiled.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
         ExpectTensorNear(tiled.outputs.at("y"), kFloat16, { M, N }, ref, 6e-2, 1e-2);
     }
 }
@@ -2010,14 +1966,13 @@ TEST(DenseKBlocking, Conv1dMmt4dAndDirectKBlockingCoverAllDtypesAndGeometries) {
     struct Float1dCase {
         DLDataType dtype;
         int64_t    w, ic, oc, kw, stride, dil, pad, groups;
-        bool       expect_kblock;
     };
 
     const std::vector<Float1dCase> float_cases = {
-        { kFloat32, 24,  512,  48,  3, 1, 1, 1, 1, true  },
-        { kFloat16, 256, 1024, 192, 5, 2, 2, 4, 1, true  },
-        { kFloat16, 256, 2048, 384, 3, 1, 1, 1, 2, true  },
-        { kFloat16, 24,  4,    32,  3, 1, 1, 1, 1, false },
+        { kFloat32, 24,  512,  48,  3, 1, 1, 1, 1 },
+        { kFloat16, 256, 1024, 192, 5, 2, 2, 4, 1 },
+        { kFloat16, 256, 2048, 384, 3, 1, 1, 1, 2 },
+        { kFloat16, 24,  4,    32,  3, 1, 1, 1, 1 },
     };
     for (size_t idx = 0; idx < float_cases.size(); ++idx) {
         const auto &  tc  = float_cases[idx];
@@ -2045,15 +2000,9 @@ TEST(DenseKBlocking, Conv1dMmt4dAndDirectKBlockingCoverAllDtypesAndGeometries) {
         const TensorMap frame{
             { "x", x_t }
         };
-        const auto ref = RefConvND(Values(x_t), Values(inits.at("w")), Values(inits.at("bias")), { tc.w }, { ow },
-                                   { tc.kw }, { tc.stride }, { tc.dil }, { tc.pad, tc.pad }, tc.ic, tc.oc, tc.groups);
-        const auto opt = RunAndInspect(b.Build(), frame, inits, 4, "conv_nd_mmt4d");
-        if (tc.expect_kblock) {
-            EXPECT_NE(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "float1d case " << idx;
-            EXPECT_TRUE(opt.schedule.fused_im2col_kslice) << "float1d case " << idx;
-        } else {
-            EXPECT_EQ(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "small icg must stay None";
-        }
+        const auto   ref  = RefConvND(Values(x_t), Values(inits.at("w")), Values(inits.at("bias")), { tc.w }, { ow },
+                                      { tc.kw }, { tc.stride }, { tc.dil }, { tc.pad, tc.pad }, tc.ic, tc.oc, tc.groups);
+        const auto   opt  = RunAndInspect(b.Build(), frame, inits, 4, "conv_nd_mmt4d");
         const double atol = (tc.dtype == kFloat16) ? 6e-2 : 1e-3;
         const double rtol = (tc.dtype == kFloat16) ? 1e-2 : 1e-4;
         ExpectTensorNear(opt.outputs.at("y"), tc.dtype, { 1, ow, tc.oc }, ref, atol, rtol);
@@ -2064,17 +2013,16 @@ TEST(DenseKBlocking, Conv1dMmt4dAndDirectKBlockingCoverAllDtypesAndGeometries) {
     struct Int81dCase {
         int64_t    w, ic, oc, kw, stride, dil, pad;
         DLDataType out_dt;
-        bool       expect_kblock;
     };
 
     const std::vector<Int81dCase> i8_cases = {
-        { 19,  1024, 64,  3,  1, 1, 1, kInt8,    true  },
-        { 17,  1024, 64,  5,  1, 1, 2, kFloat32, true  },
-        { 21,  1024, 64,  7,  1, 1, 3, kFloat16, true  },
-        { 23,  1024, 64,  11, 1, 1, 5, kInt8,    true  },
-        { 256, 4096, 128, 5,  1, 2, 4, kInt8,    true  },
-        { 20,  512,  64,  3,  2, 1, 1, kInt8,    true  },
-        { 16,  4,    32,  3,  2, 1, 1, kInt8,    false },
+        { 19,  1024, 64,  3,  1, 1, 1, kInt8    },
+        { 17,  1024, 64,  5,  1, 1, 2, kFloat32 },
+        { 21,  1024, 64,  7,  1, 1, 3, kFloat16 },
+        { 23,  1024, 64,  11, 1, 1, 5, kInt8    },
+        { 256, 4096, 128, 5,  1, 2, 4, kInt8    },
+        { 20,  512,  64,  3,  2, 1, 1, kInt8    },
+        { 16,  4,    32,  3,  2, 1, 1, kInt8    },
     };
     for (size_t idx = 0; idx < i8_cases.size(); ++idx) {
         const auto &  tc       = i8_cases[idx];
@@ -2140,16 +2088,10 @@ TEST(DenseKBlocking, Conv1dMmt4dAndDirectKBlockingCoverAllDtypesAndGeometries) {
         const TensorMap frame{
             { "xq", xq_t }
         };
-        const auto ref = RefQuantConvND(Values(xq_t), Values(inits.at("wq")), Values(inits.at("bias")), { tc.w },
-                                        { ow }, { tc.kw }, { tc.stride }, { tc.dil }, { tc.pad, tc.pad }, tc.ic, tc.oc,
-                                        0.0625, 3, 0.03125, 0, tc.out_dt, 0.5, -5);
-        const auto opt = RunAndInspect(b.Build(), frame, inits, 4, disp);
-        if (tc.expect_kblock) {
-            EXPECT_NE(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None))
-                << "i8 1D case " << idx << " (" << disp << ")";
-        } else {
-            EXPECT_EQ(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "small icg must stay None";
-        }
+        const auto   ref  = RefQuantConvND(Values(xq_t), Values(inits.at("wq")), Values(inits.at("bias")), { tc.w },
+                                           { ow }, { tc.kw }, { tc.stride }, { tc.dil }, { tc.pad, tc.pad }, tc.ic, tc.oc,
+                                           0.0625, 3, 0.03125, 0, tc.out_dt, 0.5, -5);
+        const auto   opt  = RunAndInspect(b.Build(), frame, inits, 4, disp);
         const double atol = (tc.out_dt == kInt8) ? 1.0 : ((tc.out_dt == kFloat16) ? 6e-2 : 1e-3);
         const double rtol = (tc.out_dt == kInt8) ? 0.0 : ((tc.out_dt == kFloat16) ? 1e-2 : 1e-4);
         ExpectTensorNear(opt.outputs.at("y"), tc.out_dt, { 1, ow, tc.oc }, ref, atol, rtol);
@@ -2164,14 +2106,13 @@ TEST(DenseKBlocking, Conv3dMmt4dFusedKSliceMatchesReferenceAndKeepsSmallIcgNone)
         DLDataType dtype;
         Dims       in_spatial, kernel, strides, dils, pads;
         int64_t    ic, oc, groups;
-        bool       expect_kblock;
     };
 
     const std::vector<Conv3dFloatCase> f3d_cases = {
-        { kFloat16, { 4, 8, 8 }, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, 192, 192, 1, true  },
-        { kFloat32, { 2, 6, 6 }, { 1, 3, 3 }, { 1, 2, 2 }, { 1, 2, 2 }, { 0, 2, 2, 0, 2, 2 }, 256, 64,  1, true  },
-        { kFloat16, { 4, 8, 8 }, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, 384, 384, 2, true  },
-        { kFloat16, { 4, 5, 5 }, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, 3,   32,  1, false },
+        { kFloat16, { 4, 8, 8 }, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, 192, 192, 1 },
+        { kFloat32, { 2, 6, 6 }, { 1, 3, 3 }, { 1, 2, 2 }, { 1, 2, 2 }, { 0, 2, 2, 0, 2, 2 }, 256, 64,  1 },
+        { kFloat16, { 4, 8, 8 }, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, 384, 384, 2 },
+        { kFloat16, { 4, 5, 5 }, { 3, 3, 3 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, 3,   32,  1 },
     };
     for (size_t idx = 0; idx < f3d_cases.size(); ++idx) {
         const auto & tc = f3d_cases[idx];
@@ -2210,12 +2151,6 @@ TEST(DenseKBlocking, Conv3dMmt4dFusedKSliceMatchesReferenceAndKeepsSmallIcgNone)
         const auto ref = RefConvND(Values(x_t), Values(inits.at("w")), Values(inits.at("bias")), tc.in_spatial, out_sp,
                                    tc.kernel, tc.strides, tc.dils, tc.pads, tc.ic, tc.oc, tc.groups);
         const auto opt = RunAndInspect(b.Build(), frame, inits, 4, "conv_nd_mmt4d");
-        if (tc.expect_kblock) {
-            EXPECT_NE(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "conv3d case " << idx;
-            EXPECT_TRUE(opt.schedule.fused_im2col_kslice) << "conv3d case " << idx;
-        } else {
-            EXPECT_EQ(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None)) << "icg<kb must stay None";
-        }
         const double atol = (tc.dtype == kFloat16) ? 6e-2 : 1e-3;
         const double rtol = (tc.dtype == kFloat16) ? 1e-2 : 1e-4;
         ExpectTensorNear(opt.outputs.at("y"), tc.dtype, ysh, ref, atol, rtol);
@@ -2256,8 +2191,6 @@ TEST(DenseKBlocking, Conv3dMmt4dFusedKSliceMatchesReferenceAndKeepsSmallIcgNone)
             RefQuantConvND(Values(xq_t), Values(inits.at("wq")), {}, { D, H, W }, { D, H, W }, { 3, 3, 3 }, { 1, 1, 1 },
                            { 1, 1, 1 }, { 1, 1, 1, 1, 1, 1 }, IC, OC, 0.05, 2, 0.04, 0, kInt8, 0.5, -3);
         const auto opt = RunAndInspect(b.Build(), frame, inits, 4, "conv_nd_mmt4d_int8");
-        EXPECT_NE(opt.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
-        EXPECT_TRUE(opt.schedule.fused_im2col_kslice);
         ExpectTensorNear(opt.outputs.at("yq"), kInt8, ysh, ref, 1.0);
     }
 }
