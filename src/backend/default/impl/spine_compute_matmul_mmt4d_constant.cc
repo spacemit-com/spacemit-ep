@@ -133,7 +133,10 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         k_cfg.allow_seq_k         = kchunk_.available && m > 0 && packed_.k > config_.kb;
         k_cfg.allow_split_k       = k_cfg.allow_seq_k && options.workers > 1 && config_.groups == 1 && uniform_m_tiles;
         k_cfg.allow_tiled_split_k = k_cfg.allow_split_k;
-        k_cfg.acc_tile_bytes      = kchunk_.acc_tile_bytes;
+        k_cfg.allow_shared_packed_a = k_cfg.allow_seq_k && input_layout_.Compact() && output_layout_.Compact() &&
+                                      residual_compact && !trans_a_ && total_packed_a >= kMinSharedPackedABytes &&
+                                      total_packed_a <= detail::kDenseKChunkSharedABudget;
+        k_cfg.acc_tile_bytes          = kchunk_.acc_tile_bytes;
         k_cfg.split_k_partials_budget = kSplitKPartialsBudget;
 
         schedule_ = detail::MakeDenseSchedule(
@@ -178,16 +181,39 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         // K-blocked execution paths (SeqK and SplitK).
         if (schedule_.k_mode != detail::DenseKMode::None) {
             if ((input_layout_.count && !detail::BufferData(inputs[0])) || !detail::BufferData(inputs[1]) ||
-                !detail::BufferData(outputs[0]) || !workspace || !detail::BufferData(inputs[5])) {
+                !detail::BufferData(outputs[0]) || !workspace || !detail::BufferData(inputs[5]) ||
+                (epilogue_.residual_add && !detail::BufferData(inputs[9]))) {
                 SPINE_THROW_INVALID_ARGUMENT("missing prepared dense algorithm buffers");
             }
+            bool has_shared_a = false;
+            if (schedule_.shared_a_bytes > 0) {
+                const bool needs_sync = schedule_.k_mode == detail::DenseKMode::SplitK || schedule_.n_threads > 1;
+                if (needs_sync) {
+                    if (context != nullptr) {
+                        const int64_t mc          = CeilDivide(schedule_.m, config_.mb);
+                        const int64_t panel_begin = detail::PartitionStart(mc, worker_id, worker_num);
+                        const int64_t panel_end   = detail::PartitionStart(mc, worker_id + 1, worker_num);
+                        PackSharedAPanels(inputs, workspace, worker_id, panel_begin, panel_end);
+                        SPINE_EXPECT(context->sync() == spert::Status::Ok,
+                                     "K-blocked shared packed A synchronization failed");
+                        has_shared_a = true;
+                    }
+                } else {
+                    const auto range = detail::GetDenseWorkerRange(schedule_, worker_id);
+                    if (range.m_begin < range.m_end && range.n_begin < range.n_end && range.group_begin < 1) {
+                        PackSharedAPanels(inputs, workspace, worker_id, range.m_begin / config_.mb,
+                                          CeilDivide(range.m_end, config_.mb));
+                    }
+                    has_shared_a = true;
+                }
+            }
             if (schedule_.k_mode == detail::DenseKMode::SplitK) {
-                RunSplitK(inputs, outputs, workspace, worker_id, worker_num, context);
+                RunSplitK(inputs, outputs, workspace, worker_id, worker_num, context, has_shared_a);
             } else {
                 const auto range = detail::GetDenseWorkerRange(schedule_, worker_id);
                 if (range.m_begin < range.m_end && range.n_begin < range.n_end && range.group_begin < 1) {
                     RunSeqK(inputs, outputs, workspace, worker_id, context, range.m_begin, range.m_end, range.n_begin,
-                            range.n_end);
+                            range.n_end, has_shared_a);
                 }
             }
             return;
@@ -203,19 +229,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
             const int64_t mc          = CeilDivide(schedule_.m, config_.mb);
             const int64_t panel_begin = detail::PartitionStart(mc, worker_id, worker_num);
             const int64_t panel_end   = detail::PartitionStart(mc, worker_id + 1, worker_num);
-            if (panel_begin < panel_end) {
-                const int64_t row_begin = panel_begin * config_.mb;
-                const int64_t rows      = std::min(panel_end * config_.mb, schedule_.m) - row_begin;
-                const auto *  x         = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
-                auto *        dst       = static_cast<uint8_t *>(workspace) + panel_begin * packed_.a_row;
-                auto *        worker_scratch =
-                    static_cast<uint8_t *>(workspace) + schedule_.shared_a_bytes + worker_id * worker_bytes_;
-                detail::PackAliasSafe(pack_, x, input_layout_.Offset(row_begin * packed_.ic), input_layout_.RowStride(),
-                                      packed_.bytes, dst, 0, packed_.a_row, packed_.a_block, rows, packed_.k,
-                                      config_.mb, config_.kb, packed_.bytes, detail::BufferData(inputs[5]),
-                                      core_arch_id_, worker_scratch + alias_stage_offset_,
-                                      static_cast<size_t>(alias_stage_bytes_));
-            }
+            PackSharedAPanels(inputs, workspace, worker_id, panel_begin, panel_end);
             SPINE_EXPECT(context->sync() == spert::Status::Ok, "shared packed A synchronization failed");
         }
         const auto range = detail::GetDenseWorkerRange(schedule_, worker_id);
@@ -322,6 +336,26 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
     }
 
   private:
+    void PackSharedAPanels(const std::vector<DLTensor *> & inputs,
+                           void *                          workspace,
+                           int64_t                         worker_id,
+                           int64_t                         panel_begin,
+                           int64_t                         panel_end) const {
+        if (panel_begin >= panel_end) {
+            return;
+        }
+        const int64_t shared_prefix  = Add(schedule_.shared_a_bytes, schedule_.partials_bytes);
+        const int64_t row_begin      = panel_begin * config_.mb;
+        const int64_t rows           = std::min(panel_end * config_.mb, schedule_.m) - row_begin;
+        const auto *  x              = static_cast<const uint8_t *>(detail::BufferData(inputs[0]));
+        auto *        dst            = static_cast<uint8_t *>(workspace) + panel_begin * packed_.a_row;
+        auto *        worker_scratch = static_cast<uint8_t *>(workspace) + shared_prefix + worker_id * worker_bytes_;
+        detail::PackAliasSafe(pack_, x, input_layout_.Offset(row_begin * packed_.ic), input_layout_.RowStride(),
+                              packed_.bytes, dst, 0, packed_.a_row, packed_.a_block, rows, packed_.k, config_.mb,
+                              config_.kb, packed_.bytes, detail::BufferData(inputs[5]), core_arch_id_,
+                              worker_scratch + alias_stage_offset_, static_cast<size_t>(alias_stage_bytes_));
+    }
+
     void PackAChunk(const std::vector<DLTensor *> & inputs,
                     uint8_t *                       scratch,
                     int64_t                         linear_m,
@@ -366,20 +400,23 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                  int64_t                         m_begin,
                  int64_t                         m_end,
                  int64_t                         n_begin,
-                 int64_t                         n_end) const {
+                 int64_t                         n_end,
+                 bool                            has_shared_a) const {
         const int64_t shared_prefix = Add(schedule_.shared_a_bytes, schedule_.partials_bytes);
         auto *        scratch       = static_cast<uint8_t *>(workspace) + shared_prefix + worker_id * worker_bytes_;
         auto *        shared        = context ? static_cast<uint8_t *>(context->shared_buffer().data) : nullptr;
         const bool    tcm = detail::CanUseDenseTcm(schedule_.tcm, shared, context ? context->shared_buffer().size : 0);
-        auto *        a_buf =
-            tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
-        auto * b_tcm = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
-        auto * acc_buf =
+        const bool    a_in_tcm      = tcm && schedule_.tcm.a_offset >= 0;
+        const bool    copy_sh_a_tcm = a_in_tcm && schedule_.tcm.has_hardware_tcm;
+        auto *        a_buf         = a_in_tcm ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
+        auto *        b_tcm         = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
+        auto *        acc_buf =
             tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : scratch + schedule_.acc_offset;
         auto * metadata = tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
                                                                   scratch + schedule_.bias_offset;
         epilogue_.CopyGroup(metadata, 0, inputs);
 
+        const auto *  sh_a_root  = static_cast<const uint8_t *>(workspace);
         const auto *  b_root     = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
         const int64_t tile_bytes = schedule_.acc_tile_bytes;
         const auto    matrix_m   = output_layout_.shape[output_layout_.shape.size() - 2];
@@ -392,6 +429,8 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
             if (trans_a_) {
                 rows = std::min(rows, matrix_m - mi % matrix_m);
             }
+            const int64_t m_panels = CeilDivide(rows, config_.mb);
+            const auto *  a_m_base = sh_a_root + (mi / config_.mb) * packed_.a_row;
             for (int64_t ni = n_begin; ni < n_end; ni += schedule_.n_tile) {
                 const int64_t                cols       = std::min(schedule_.n_tile, n_end - ni);
                 const int64_t                n_panels   = CeilDivide(cols, config_.nb);
@@ -403,9 +442,22 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                     const int64_t kc_local    = CeilDivide(k_valid, config_.kb);
                     const int64_t a_row_local = kc_local * packed_.a_block;
                     const int64_t b_row_local = kc_local * packed_.b_block;
+                    const int64_t a_chunk_off = (k_begin / config_.kb) * packed_.a_block;
                     const int64_t b_chunk_off = (k_begin / config_.kb) * packed_.b_block;
 
-                    PackAChunk(inputs, scratch, mi, rows, k_begin, k_valid, a_buf, a_row_local);
+                    const uint8_t * a_ptr    = a_buf;
+                    int64_t         a_stride = a_row_local;
+                    if (has_shared_a) {
+                        if (copy_sh_a_tcm) {
+                            detail::CopyPackedBChunk(a_buf, a_m_base, m_panels, packed_.a_row, a_chunk_off,
+                                                     a_row_local);
+                        } else {
+                            a_ptr    = a_m_base + a_chunk_off;
+                            a_stride = packed_.a_row;
+                        }
+                    } else {
+                        PackAChunk(inputs, scratch, mi, rows, k_begin, k_valid, a_buf, a_row_local);
+                    }
                     const uint8_t * b_ptr    = b_n_base + b_chunk_off;
                     int64_t         b_stride = packed_.b_row;
                     if (b_tcm) {
@@ -413,7 +465,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                         b_ptr    = b_tcm;
                         b_stride = b_row_local;
                     }
-                    kchunk_.mmt4d_acc(a_buf, { a_row_local, packed_.a_block }, b_ptr, { b_stride, packed_.b_block },
+                    kchunk_.mmt4d_acc(a_ptr, { a_stride, packed_.a_block }, b_ptr, { b_stride, packed_.b_block },
                                       acc_buf, acc_stride, rows, cols, kc_local, k_begin == 0);
                 }
                 auto                         ep       = epilogue_.Bind(inputs, ni, config_.nb, metadata);
@@ -441,7 +493,8 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                    void *                          workspace,
                    int64_t                         worker_id,
                    int64_t                         worker_num,
-                   spert::Context *                context) const {
+                   spert::Context *                context,
+                   bool                            has_shared_a) const {
         // P0-7 context-free fallback: deterministic barrier-free SeqK across workers.
         if (context == nullptr) {
             const int64_t m_blocks = CeilDivide(schedule_.m, config_.mb);
@@ -455,12 +508,13 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                 n_end = std::min(detail::PartitionStart(n_blocks, worker_id + 1, worker_num) * config_.nb, schedule_.n);
             }
             if (m_begin < m_end && n_begin < n_end) {
-                RunSeqK(inputs, outputs, workspace, worker_id, nullptr, m_begin, m_end, n_begin, n_end);
+                RunSeqK(inputs, outputs, workspace, worker_id, nullptr, m_begin, m_end, n_begin, n_end, false);
             }
             return;
         }
 
         const int64_t shared_prefix = Add(schedule_.shared_a_bytes, schedule_.partials_bytes);
+        const auto *  sh_a_root     = static_cast<const uint8_t *>(workspace);
         auto *        partials_base = static_cast<uint8_t *>(workspace) + schedule_.shared_a_bytes;
         auto *        scratch       = static_cast<uint8_t *>(workspace) + shared_prefix + worker_id * worker_bytes_;
 
@@ -491,12 +545,13 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                 const std::array<int64_t, 2> macro_acc_stride = { macro_nc * tile_bytes, tile_bytes };
 
                 // Re-acquire thread-local shared_buffer() at Phase 1 entry (safe across prior sync()).
-                auto *     shared = static_cast<uint8_t *>(context->shared_buffer().data);
-                const bool tcm    = detail::CanUseDenseTcm(schedule_.tcm, shared, context->shared_buffer().size);
-                auto *     a_buf =
-                    tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
-                auto * b_tcm   = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
-                auto * acc_tcm = tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
+                auto *     shared        = static_cast<uint8_t *>(context->shared_buffer().data);
+                const bool tcm           = detail::CanUseDenseTcm(schedule_.tcm, shared, context->shared_buffer().size);
+                const bool a_in_tcm      = tcm && schedule_.tcm.a_offset >= 0;
+                const bool copy_sh_a_tcm = a_in_tcm && schedule_.tcm.has_hardware_tcm;
+                auto *     a_buf         = a_in_tcm ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
+                auto *     b_tcm   = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
+                auto *     acc_tcm = tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
 
                 // Phase 1: Parallel K-split accumulation into cur_partials[k_tid].
                 const auto range = detail::GetDenseMacroWorkerRange(schedule_, worker_id, m0, m1, n0, n1);
@@ -510,6 +565,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                             rows = std::min(rows, matrix_m - mi % matrix_m);
                         }
                         const int64_t m_panels = CeilDivide(rows, config_.mb);
+                        const auto *  a_m_base = sh_a_root + (mi / config_.mb) * packed_.a_row;
                         for (int64_t ni = range.n_begin; ni < range.n_end; ni += schedule_.n_tile) {
                             const int64_t                cols          = std::min(schedule_.n_tile, range.n_end - ni);
                             const int64_t                n_panels      = CeilDivide(cols, config_.nb);
@@ -524,9 +580,22 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                                 const int64_t kc_local    = CeilDivide(k_valid, config_.kb);
                                 const int64_t a_row_local = kc_local * packed_.a_block;
                                 const int64_t b_row_local = kc_local * packed_.b_block;
+                                const int64_t a_chunk_off = (k_begin / config_.kb) * packed_.a_block;
                                 const int64_t b_chunk_off = (k_begin / config_.kb) * packed_.b_block;
 
-                                PackAChunk(inputs, scratch, mi, rows, k_begin, k_valid, a_buf, a_row_local);
+                                const uint8_t * a_ptr    = a_buf;
+                                int64_t         a_stride = a_row_local;
+                                if (has_shared_a) {
+                                    if (copy_sh_a_tcm) {
+                                        detail::CopyPackedBChunk(a_buf, a_m_base, m_panels, packed_.a_row, a_chunk_off,
+                                                                 a_row_local);
+                                    } else {
+                                        a_ptr    = a_m_base + a_chunk_off;
+                                        a_stride = packed_.a_row;
+                                    }
+                                } else {
+                                    PackAChunk(inputs, scratch, mi, rows, k_begin, k_valid, a_buf, a_row_local);
+                                }
                                 const uint8_t * b_ptr    = b_n_base + b_chunk_off;
                                 int64_t         b_stride = packed_.b_row;
                                 if (b_tcm) {
@@ -536,11 +605,11 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                                     b_stride = b_row_local;
                                 }
                                 if (stage_in_tcm) {
-                                    kchunk_.mmt4d_acc(a_buf, { a_row_local, packed_.a_block }, b_ptr,
+                                    kchunk_.mmt4d_acc(a_ptr, { a_stride, packed_.a_block }, b_ptr,
                                                       { b_stride, packed_.b_block }, acc_tcm, local_acc_str, rows, cols,
                                                       kc_local, k_begin == range.k_begin);
                                 } else {
-                                    kchunk_.mmt4d_acc(a_buf, { a_row_local, packed_.a_block }, b_ptr,
+                                    kchunk_.mmt4d_acc(a_ptr, { a_stride, packed_.a_block }, b_ptr,
                                                       { b_stride, packed_.b_block }, cur_partials + partial_offset,
                                                       macro_acc_stride, rows, cols, kc_local, k_begin == range.k_begin);
                                 }

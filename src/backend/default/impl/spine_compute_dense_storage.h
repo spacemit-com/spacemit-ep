@@ -146,12 +146,16 @@ inline void PackAliasSafe(const mlir::speir::spekernel::spe_pack_function_def & 
             }
             const int64_t k_byte_off = k0 * elem_bytes;
             for (int64_t r = 0; r < r_count; ++r) {
-                std::memcpy(stage + r * stage_stride, panel_in + r * src_row_stride + k_byte_off,
-                            static_cast<size_t>(k_bytes));
+                spe_memcpy(stage + r * stage_stride, panel_in + r * src_row_stride + k_byte_off,
+                           static_cast<size_t>(k_bytes));
             }
             const int64_t kc_local = CeilDivide(k_valid, kb);
+            // Each call packs a single M-panel strip (out_size[0] == 1), so pass
+            // `kc_local * dst_block_stride` as out_stride[0] to satisfy upstream
+            // `is_row_contiguous_pack` and stay on the IME2/RVV fast path.
             pack_fn(stage, 0, { stage_stride, elem_bytes }, panel_o + (k0 / kb) * dst_block_stride, 0,
-                    { dst_row_stride, dst_block_stride }, { r_count, k_valid }, { 1, kc_local, mb, kb }, pad);
+                    { kc_local * dst_block_stride, dst_block_stride }, { r_count, k_valid }, { 1, kc_local, mb, kb },
+                    pad);
         }
     }
 }

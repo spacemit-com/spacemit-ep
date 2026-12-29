@@ -6,7 +6,9 @@
 namespace spacemit::operator_impl::detail {
 enum class DenseLoopOrder { MN, NM };
 
-inline constexpr int64_t kDensePackedACacheBudget = 4 * 1024 * 1024;
+inline constexpr int64_t kDensePackedACacheBudget  = 4 * 1024 * 1024;
+// Workspace cap for full-K pre-packed A reused across K-chunks under SeqK/SplitK.
+inline constexpr int64_t kDenseKChunkSharedABudget = 8 * 1024 * 1024;
 int64_t                  DensePackedACacheBytes(int64_t a_tile_bytes, int64_t m_loops, int64_t n_loops);
 
 // Global runtime/test toggles (honor SPINE_DISABLE_DENSE_K_BLOCKING=1 and
@@ -20,6 +22,7 @@ struct DenseKChunkConfig {
     bool    allow_seq_k{ false };
     bool    allow_split_k{ false };
     bool    allow_tiled_split_k{ false };
+    bool    allow_shared_packed_a{ false };
     bool    fused_im2col_kslice{ false };
     int64_t acc_tile_bytes{ 0 };
     int64_t split_k_partials_budget{ 4 * 1024 * 1024 };

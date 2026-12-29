@@ -1557,6 +1557,102 @@ TEST(SpeDenseKChunkTest, RvvKChunkAccFinalizeAndIm2colMatchScalar) {
         EXPECT_EQ(rhs_pitched, rhs_orig);
     }
 
+    // 1b. FP32 m8n32k8 perm_inner=true (K3 A100 VLEN=1024 e32m1 hand-scheduled asm & generic fallback):
+    // Cover kc=1 (tail-only), kc=2 (1 loop + tail), and kc=9 multi-chunk SeqK/SplitK + residual add
+    // with both full and tail M/N tiles.
+    for (const int64_t K : { int64_t{ 8 }, int64_t{ 16 }, int64_t{ 72 } }) {
+        constexpr int64_t M = 13, N = 59;
+        constexpr int64_t mb = 8, nb = 32, kb = 8;
+        const int64_t     mc = (M + mb - 1) / mb;
+        const int64_t     nc = (N + nb - 1) / nb;
+        const int64_t     kc = K / kb;
+
+        std::vector<float> a_raw(M * K), b_raw(N * K), bias(nc * nb, 0.25f);
+        for (size_t i = 0; i < a_raw.size(); ++i) {
+            a_raw[i] = static_cast<float>(static_cast<int>((i * 11 + 3) % 23) - 11) * 0.125f;
+        }
+        for (size_t i = 0; i < b_raw.size(); ++i) {
+            b_raw[i] = static_cast<float>(static_cast<int>((i * 7 + 5) % 19) - 9) * 0.0625f;
+        }
+        std::vector<float> a_pack, b_pack;
+        PackMatrixA(a_raw, M, K, mb, kb, a_pack);
+        PackMatrixB(b_raw, N, K, nb, kb, true, b_pack);
+
+        const auto acc_art = get_spe_mmt4d_kchunk_acc_function<ConstPackedPtr<float, Tile2D<mb, kb>>,
+                                                               ConstPackedPtr<float, Tile2D_T<nb, kb>>>(rvv_arch);
+        ASSERT_NE(acc_art.fn, nullptr);
+        EXPECT_EQ(acc_art.arch, static_cast<uint8_t>(SpeKernelArch::kRvv));
+
+        const int64_t                tile_bytes      = acc_art.acc_tile_bytes;
+        const std::array<int64_t, 2> acc_tile_stride = { nc * tile_bytes, tile_bytes };
+        const int64_t                split_stride    = mc * nc * tile_bytes;
+        const int64_t                splits          = kc >= 3 ? 3 : (kc >= 2 ? 2 : 1);
+        std::vector<uint8_t>         partials(static_cast<size_t>(splits * split_stride), 0xAB);
+        std::vector<uint8_t>         seq_acc(static_cast<size_t>(split_stride), 0xCC);
+        for (int64_t s = 0; s < splits; ++s) {
+            const int64_t k0  = (s * kc) / splits;
+            const int64_t k1  = ((s + 1) * kc) / splits;
+            const int64_t lk  = k1 - k0;
+            auto          a_c = SlicePackedKChunk(a_pack, mc, kc, k0, lk, mb * kb);
+            auto          b_c = SlicePackedKChunk(b_pack, nc, kc, k0, lk, nb * kb);
+            acc_art.fn(a_c.data(), { lk * mb * kb * 4, mb * kb * 4 }, b_c.data(), { lk * nb * kb * 4, nb * kb * 4 },
+                       partials.data() + s * split_stride, acc_tile_stride, M, N, lk, true);
+            acc_art.fn(a_c.data(), { lk * mb * kb * 4, mb * kb * 4 }, b_c.data(), { lk * nb * kb * 4, nb * kb * 4 },
+                       seq_acc.data(), acc_tile_stride, M, N, lk, s == 0);
+        }
+
+        spe_epilogue_params_t<float> ep{};
+        ep.parameters.AddBias.bias           = bias.data();
+        ep.parameters.AddBias.bias_stride_0  = nb * 4;
+        ep.parameters.MinMaxClip.f_min_value = -2.5f;
+        ep.parameters.MinMaxClip.f_max_value = 3.5f;
+
+        const auto fin_art = get_spe_dense_epilogue_finalize_function(
+            rvv_arch, acc_art.acc_type, typeid(PackedPtr<float, Tile2D<1, 1>>), EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+        ASSERT_NE(fin_art.fn, nullptr);
+        EXPECT_EQ(fin_art.arch, static_cast<uint8_t>(SpeKernelArch::kRvv));
+
+        std::vector<float>           got_split(M * N, 0.0f), got_seq(M * N, 0.0f), ref(M * N, 0.0f);
+        const std::array<int64_t, 2> out_stride = { mb * N * 4, N * 4 };
+        fin_art.fn(partials.data(), acc_tile_stride, split_stride, splits, nullptr, { 0, 0 }, got_split.data(),
+                   out_stride, M, N, 0, 0, &ep);
+        fin_art.fn(seq_acc.data(), acc_tile_stride, 0, 1, nullptr, { 0, 0 }, got_seq.data(), out_stride, M, N, 0, 0,
+                   &ep);
+        mlir::speir::spekernel::scalar::spe_mmt4d_v2<ConstPackedPtr<float, Tile2D<mb, kb>>,
+                                                     ConstPackedPtr<float, Tile2D_T<nb, kb>>,
+                                                     PackedPtr<float, Tile2D<1, 1>>, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+            ConstPackedPtr<float, Tile2D<mb, kb>>(a_pack.data()), { kc * mb * kb * 4, mb * kb * 4 },
+            ConstPackedPtr<float, Tile2D_T<nb, kb>>(b_pack.data()), { kc * nb * kb * 4, nb * kb * 4 },
+            PackedPtr<float, Tile2D<1, 1>>(ref.data()), out_stride, M, N, K, 0, 0, &ep);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            EXPECT_NEAR(got_split[i], ref[i], 1e-5f) << "RVV FP32 m8n32k8 SplitK mismatch K=" << K << " at " << i;
+            EXPECT_NEAR(got_seq[i], ref[i], 1e-5f) << "RVV FP32 m8n32k8 SeqK mismatch K=" << K << " at " << i;
+        }
+
+        // Residual add check (out-of-place pitched)
+        const int64_t      rhs_pitch = N + 7;
+        std::vector<float> ref_add(M * N, 0.0f), got_oop(M * N, -77.0f);
+        std::vector<float> rhs_pitched(static_cast<size_t>(M * rhs_pitch), 99.0f);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < N; ++c) {
+                rhs_pitched[r * rhs_pitch + c] = static_cast<float>(static_cast<int>((r * N + c) * 3 % 17) - 8) * 0.25f;
+            }
+        }
+        const std::array<int64_t, 2> rhs_stride = { mb * rhs_pitch * 4, rhs_pitch * 4 };
+        mlir::speir::spekernel::scalar::spe_mmt4d_add_v2<
+            ConstPackedPtr<float, Tile2D<mb, kb>>, ConstPackedPtr<float, Tile2D_T<nb, kb>>,
+            PackedPtr<float, Tile2D<1, 1>>, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+            ConstPackedPtr<float, Tile2D<mb, kb>>(a_pack.data()), { kc * mb * kb * 4, mb * kb * 4 },
+            ConstPackedPtr<float, Tile2D_T<nb, kb>>(b_pack.data()), { kc * nb * kb * 4, nb * kb * 4 },
+            ConstPackedPtr<float, Tile2D<1, 1>>(rhs_pitched.data()), rhs_stride,
+            PackedPtr<float, Tile2D<1, 1>>(ref_add.data()), out_stride, M, N, K, 0, 0, &ep);
+        fin_art.fn(partials.data(), acc_tile_stride, split_stride, splits, rhs_pitched.data(), rhs_stride,
+                   got_oop.data(), out_stride, M, N, 0, 0, &ep);
+        for (size_t i = 0; i < ref_add.size(); ++i) {
+            EXPECT_NEAR(got_oop[i], ref_add[i], 1e-5f) << "RVV FP32 m8n32k8 add mismatch K=" << K << " at " << i;
+        }
+    }
+
     // 2. FP16 m8n16k8 perm_inner=true (native RVV finalize, SeqK init_zero=false + SplitK vs independent reference).
     {
         constexpr int64_t M = 13, N = 29, K = 48;

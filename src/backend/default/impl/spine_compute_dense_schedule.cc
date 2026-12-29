@@ -303,7 +303,8 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
             (with_im2col ? 1u : 0u) | (config.perm_inner ? 2u : 0u) | (allow_shared_packed_a ? 4u : 0u) |
             (allow_a_cache ? 8u : 0u) | (k_enabled ? 16u : 0u) | (k_chunk.allow_seq_k ? 32u : 0u) |
             (k_chunk.allow_split_k ? 64u : 0u) | (k_chunk.fused_im2col_kslice ? 128u : 0u) |
-            (k_chunk.need_b_scratch ? 256u : 0u) | (tiled_split_k ? 512u : 0u));
+            (k_chunk.need_b_scratch ? 256u : 0u) | (tiled_split_k ? 512u : 0u) |
+            (k_chunk.allow_shared_packed_a ? 1024u : 0u));
         cache_key = { m,
                       n,
                       k,
@@ -329,6 +330,7 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
     analysis_options.element_bytes           = element_bytes;
     analysis_options.ops_per_mnk             = 2.0;
     analysis_options.allow_shared_packed_a   = allow_shared_packed_a && groups == 1;
+    analysis_options.allow_k_shared_packed_a = k_enabled && k_chunk.allow_shared_packed_a && groups == 1;
     analysis_options.allow_a_cache           = allow_a_cache;
     analysis_options.allow_2d_grid           = !with_im2col;
     analysis_options.with_im2col             = with_im2col;
@@ -376,7 +378,8 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
     const int64_t max_m_tiles = CeilDivide(per_m, p.m_tile);
     const int64_t n_loops     = CeilDivide(per_n, p.n_tile);
 
-    // P0-4: disable shared_a_bytes and a_cache_bytes under SeqK / SplitK.
+    // Under SeqK/SplitK, disable per-worker a_cache_bytes, and allocate full-K
+    // shared_a_bytes only when the cost model explicitly selected shared A pre-packing.
     if (p.k_mode == DenseKMode::None) {
         if (allow_shared_packed_a && groups == 1 && active_n > 1) {
             p.shared_a_bytes =
@@ -389,8 +392,13 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
                                    0;
         }
     } else {
-        p.shared_a_bytes = 0;
-        p.a_cache_bytes  = 0;
+        if (tile.use_shared_a && analysis_options.allow_k_shared_packed_a) {
+            p.shared_a_bytes =
+                Align(Multiply(CeilDivide(m, config.mb), Multiply(Multiply(config.mb, k_aligned), element_bytes)));
+        } else {
+            p.shared_a_bytes = 0;
+        }
+        p.a_cache_bytes = 0;
     }
 
     if (p.k_mode == DenseKMode::SplitK) {

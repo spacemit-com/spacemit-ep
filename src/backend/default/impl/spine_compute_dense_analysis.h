@@ -22,6 +22,9 @@ struct MatMulTileConfig {
     // Optional macro-block bounds for double-buffered tiled Split-K (0 = full M/N).
     int64_t    m_macro{ 0 };
     int64_t    n_macro{ 0 };
+    // True when K-blocked schedules (SeqK/SplitK) pre-pack A once over full K
+    // into shared workspace and gather K-chunks via CopyPackedBChunk.
+    bool       use_shared_a{ false };
 };
 
 struct DenseAnalysisOptions {
@@ -31,6 +34,9 @@ struct DenseAnalysisOptions {
     // ceil(ow / mb) for DirectConv2D where M iterates over output height only).
     int64_t                                         b_reuse_per_m_block{ 1 };
     bool                                            allow_shared_packed_a{ false };
+    // Allow K-blocked schedules (SeqK/SplitK) to pre-pack A once over full K into
+    // shared workspace, avoiding strided K-slice TLB thrashing and N-loop repacking.
+    bool                                            allow_k_shared_packed_a{ false };
     bool                                            allow_a_cache{ false };
     bool                                            allow_nm{ true };
     bool                                            allow_2d_grid{ false };

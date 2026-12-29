@@ -512,6 +512,58 @@ TEST(DenseKBlocking, RooflineSelectsNoneSeqKAndSplitKAcrossTargets) {
         const auto yolo_direct = analyze_k3_direct(20, 20, 512, 512, 8);
         EXPECT_EQ(yolo_direct.k_mode, DenseKMode::SeqK);
         EXPECT_LE(yolo_direct.k_tile, 64);
+
+        // Regression guard (K3 A100 FP16 Qwen3.5-2B/4B MLP-FC2: M=576, N=1024, K=4096):
+        // Selects SeqK with full-K shared A pre-packing and keeps A+B+acc all TCM-resident
+        // (never spilling an oversized accumulator tile to cluster L2/DDR).
+        for (const int64_t th : { int64_t{ 4 }, int64_t{ 8 } }) {
+            DenseAnalysisOptions qwen_opts    = se_opts;
+            qwen_opts.allow_shared_packed_a   = false;
+            qwen_opts.allow_k_shared_packed_a = true;
+            MatMulTileAnalysis qwen_an(
+                576, 1024, 4096, th, a_f16, b_f16, 384 * 1024, SpineCoreArchID::CoreArchA100,
+                [](int64_t, int64_t) { return int64_t{ 1024 * 4 }; }, {}, qwen_opts);
+            MatMulTileConfig qwen_cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
+            qwen_an.BestTileConfig(qwen_cfg);
+            EXPECT_EQ(qwen_cfg.k_mode, DenseKMode::SeqK);
+            EXPECT_TRUE(qwen_cfg.use_shared_a);
+            const int64_t acc_b =
+                detail::Align(detail::CeilDivide(qwen_cfg.m_tile, mb) * detail::CeilDivide(qwen_cfg.n_tile, nb) * 2048);
+            const auto plc = PlaceDenseStorageWithAcc(a_f16(qwen_cfg.m_tile, qwen_cfg.k_tile),
+                                                      b_f16(qwen_cfg.n_tile, qwen_cfg.k_tile), acc_b, 1024 * 4,
+                                                      384 * 1024, SpineCoreArchID::CoreArchA100);
+            EXPECT_GE(plc.a_offset, 0);
+            EXPECT_GE(plc.b_offset, 0);
+            EXPECT_GE(plc.acc_offset, 0);
+        }
+
+        // Regression guard (K3 A100 FP32 ViT-B/16 MLP-FC2: M=197, N=768, K=3072):
+        // Compute-bound RVV FP32 retains None at both t4 and t8.
+        auto a_f32 = [](int64_t mt, int64_t kt) {
+            return detail::Align(mt * detail::CeilDivide(kt, 8) * 8 * 4);
+        };
+        auto b_f32 = [](int64_t nt, int64_t kt) {
+            return detail::Align(detail::CeilDivide(nt, 32) * 32 * detail::CeilDivide(kt, 8) * 8 * 4);
+        };
+        for (const int64_t th : { int64_t{ 4 }, int64_t{ 8 } }) {
+            DenseAnalysisOptions vit32_opts;
+            vit32_opts.element_bytes           = 4;
+            vit32_opts.allow_2d_grid           = true;
+            vit32_opts.allow_a_cache           = true;
+            vit32_opts.allow_shared_packed_a   = true;
+            vit32_opts.allow_k_shared_packed_a = true;
+            vit32_opts.allow_seq_k             = true;
+            vit32_opts.allow_split_k           = true;
+            vit32_opts.acc_tile_bytes          = 1024;
+            vit32_opts.split_k_partials_budget = 4 * 1024 * 1024;
+            vit32_opts.k_align                 = 8;
+            MatMulTileAnalysis vit32_an(
+                197, 768, 3072, th, a_f32, b_f32, 384 * 1024, SpineCoreArchID::CoreArchA100,
+                [](int64_t, int64_t) { return int64_t{ 768 * 4 }; }, {}, vit32_opts);
+            MatMulTileConfig vit32_cfg{ 8, 32, 8, 1, 1, 1, DenseKMode::None, false };
+            vit32_an.BestTileConfig(vit32_cfg);
+            EXPECT_EQ(vit32_cfg.k_mode, DenseKMode::None);
+        }
     }
 
     // 3. P0-8 / P0-9: Non-hardware-TCM target (K3 X100) never copies B into cacheable scratch
@@ -661,8 +713,22 @@ TEST(DenseKBlocking, PackAliasSafeMatchesRawPackOn8KiBAliasingStride) {
     const int64_t a_block = mb * kb * 2;
     const int64_t a_row   = kc * a_block;
     pack(src.data(), 0, { K * 2, 2 }, raw_dst.data(), 0, { a_row, a_block }, { M, K }, { mc, kc, mb, kb }, pad.data());
-    PackAliasSafe(pack, src.data(), 0, K * 2, 2, safe_dst.data(), 0, a_row, a_block, M, K, mb, kb, 2, pad.data(),
-                  SpineCoreArchID::CoreArchA100, stage_buf.data() + guard, stage_bytes);
+    int64_t                                       strip_calls = 0;
+    mlir::speir::spekernel::spe_pack_function_def checked_pack =
+        [&](void * in, int64_t in_off, std::array<int64_t, 2> in_s, void * out, int64_t out_off,
+            std::array<int64_t, 2> out_s, std::array<int64_t, 2> in_sz, std::array<int64_t, 4> out_sz, void * pad_p) {
+            // Regression guard: every staged strip must satisfy upstream
+            // `is_row_contiguous_pack` (out_stride[0] == out_size[1] * tile_bytes)
+            // so IME2/RVV spe_pack_v2 never silently falls back to scalar::spe_pack_v2.
+            EXPECT_EQ(out_sz[0], 1);
+            EXPECT_EQ(out_s[1], a_block);
+            EXPECT_EQ(out_s[0], out_sz[1] * a_block);
+            ++strip_calls;
+            pack(in, in_off, in_s, out, out_off, out_s, in_sz, out_sz, pad_p);
+        };
+    PackAliasSafe(checked_pack, src.data(), 0, K * 2, 2, safe_dst.data(), 0, a_row, a_block, M, K, mb, kb, 2,
+                  pad.data(), SpineCoreArchID::CoreArchA100, stage_buf.data() + guard, stage_bytes);
+    EXPECT_GT(strip_calls, mc);
     EXPECT_TRUE(std::all_of(stage_buf.begin(), stage_buf.begin() + guard, [](uint8_t x) { return x == 0xa5; }));
     EXPECT_TRUE(std::all_of(stage_buf.end() - guard, stage_buf.end(), [](uint8_t x) { return x == 0xa5; }));
     EXPECT_EQ(std::memcmp(raw_dst.data(), safe_dst.data(), raw_dst.size() * 2), 0);
@@ -854,6 +920,49 @@ TEST(DenseKBlocking, ConstantMatMulAutoMatchesForcedNoneAcrossFp16AndInt8) {
             EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
         }
         ExpectTensorNear(auto_res.outputs.at("yq"), kInt8, { M, N }, Values(baseline.outputs.at("yq")), 0.0);
+    }
+
+    // 3. Large-K FP16 with residual add and 8 KiB row-stride aliasing (M=129, K=4096, N=512):
+    // exercises SeqK with full-K shared_a pre-packing + PackAliasSafe + residual add tail rows.
+    {
+        constexpr int64_t M = 129, K = 4096, N = 512;
+        auto              make_graph = [&]() {
+            GraphBuilder builder("const_mm_f16_k4096_res");
+            TensorMap    inits;
+            builder.AddInput("x", { M, K }, kFloat16);
+            builder.AddInput("res", { M, N }, kFloat16);
+            AddInitializer(builder, inits, "w", kFloat16, { K, N }, DeterministicValues(K * N, 0.015625, 17, 8, 9));
+            AddInitializer(builder, inits, "b", kFloat16, { N }, DeterministicValues(N, 0.0625, 11, 5, 10));
+            builder.AddTensor("mm_out", { M, N }, kFloat16);
+            builder.AddTensor("bias_out", { M, N }, kFloat16);
+            builder.AddOutput("y", { M, N }, kFloat16);
+            builder.AddNode("mm", "MatMul", { "x", "w" }, { "mm_out" });
+            builder.AddNode("add_b", "Add", { "mm_out", "b" }, { "bias_out" });
+            builder.AddNode("add_r", "Add", { "bias_out", "res" }, { "y" });
+            return std::make_pair(builder.Build(), std::move(inits));
+        };
+        const TensorMap frame{
+            { "x",   MakeTensor(kFloat16, { M, K }, DeterministicValues(M * K, 0.015625, 19, 9, 11)) },
+            { "res", MakeTensor(kFloat16, { M, N }, DeterministicValues(M * N, 0.0625,   13, 6, 12)) },
+        };
+
+        for (const int64_t workers : { int64_t{ 1 }, int64_t{ 4 } }) {
+            GraphRunOutput baseline, auto_res;
+            {
+                ScopedKBlockingToggle off(false);
+                auto [g, inits] = make_graph();
+                baseline = RunAndInspect(std::move(g), frame, inits, workers, "matmul_mmt4d_constant_with_binary");
+                EXPECT_EQ(baseline.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+            }
+            {
+                ScopedKBlockingToggle on(true);
+                auto [g, inits] = make_graph();
+                auto_res = RunAndInspect(std::move(g), frame, inits, workers, "matmul_mmt4d_constant_with_binary");
+                EXPECT_NE(auto_res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+            }
+            ExpectTensorNear(auto_res.outputs.at("y"), kFloat16, { M, N }, Values(baseline.outputs.at("y")), 2e-2,
+                             1e-2);
+        }
     }
 }
 
