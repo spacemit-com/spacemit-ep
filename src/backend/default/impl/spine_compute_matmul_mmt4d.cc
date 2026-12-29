@@ -652,11 +652,9 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
             use_tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
         auto * packed_b =
             use_tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : scratch + schedule_.b_offset;
-        auto * acc_tcm  = use_tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
-        auto * metadata = use_tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
-                                                                      scratch + schedule_.bias_offset;
-        auto * pad_a    = scratch + pad_offset_;
-        auto * pad_b    = pad_a + pad_bytes_;
+        auto * acc_tcm = use_tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
+        auto * pad_a   = scratch + pad_offset_;
+        auto * pad_b   = pad_a + pad_bytes_;
 
         const auto   lhs_zp        = dequant_ ? *static_cast<const int8_t *>(detail::BufferData(inputs[4])) : lhs_zp_;
         const auto   rhs_zp        = dequant_ ? *static_cast<const int8_t *>(detail::BufferData(inputs[6])) : rhs_zp_;
@@ -735,11 +733,16 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
         if (t_begin >= t_end) {
             return;
         }
-        const int64_t np     = config_.nb;
-        auto *        cols   = quantized_ ? reinterpret_cast<int32_t *>(metadata) : nullptr;
-        auto *        scales = quantized_ ? reinterpret_cast<float *>(cols + np) : nullptr;
-        auto *        biases = has_bias_ ? (quantized_ ? scales + np : reinterpret_cast<float *>(metadata)) : nullptr;
-        auto *        rows   = rhs_zp != 0 ? reinterpret_cast<int32_t *>(scales + 2 * np) : nullptr;
+        // Re-acquire thread-local shared_buffer() after context->sync() in case the fiber migrated workers.
+        auto *        p2_shared  = static_cast<uint8_t *>(context->shared_buffer().data);
+        const bool    p2_use_tcm = detail::CanUseDenseTcm(schedule_.tcm, p2_shared, context->shared_buffer().size);
+        auto *        metadata = p2_use_tcm && schedule_.tcm.bias_offset >= 0 ? p2_shared + schedule_.tcm.bias_offset :
+                                                                                scratch + schedule_.bias_offset;
+        const int64_t np       = config_.nb;
+        auto *        cols     = quantized_ ? reinterpret_cast<int32_t *>(metadata) : nullptr;
+        auto *        scales   = quantized_ ? reinterpret_cast<float *>(cols + np) : nullptr;
+        auto *        biases   = has_bias_ ? (quantized_ ? scales + np : reinterpret_cast<float *>(metadata)) : nullptr;
+        auto *        rows     = rhs_zp != 0 ? reinterpret_cast<int32_t *>(scales + 2 * np) : nullptr;
         if (quantized_ && !rows && !has_bias_) {
             biases = scales + np;
         }

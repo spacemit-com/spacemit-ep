@@ -19,9 +19,14 @@
 #include "spe_kernel_ext.h"
 #include "spert.hpp"
 #include "spert_arch_info.h"
+#if defined(__riscv)
+#include "core/core.h"
+#include <riscv_vector.h>
+#endif
 
 namespace {
 
+using cinn::backends::kSpeKernelIme1;
 using cinn::backends::kSpeKernelIme2;
 using cinn::backends::kSpeKernelRvv;
 using cinn::backends::SelectSpeDenseEpilogueFinalizeNs;
@@ -42,6 +47,7 @@ using mlir::speir::Tile2D_T;
 using mlir::speir::TileLayout;
 using mlir::speir::spekernel::spe_epilogue_params_t;
 
+using Ime1AccTile = TileLayout<R<2>, C<4>, R<4>, C<4>>;
 using Ime2AccTile = TileLayout<R<2>, C<4>, R<8>, C<8>>;
 
 using namespace mlir::speir::spekernel_ext;
@@ -206,10 +212,11 @@ std::vector<T> SliceDirectFeatureKChunk(const std::vector<T> & feat_packed,
 TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues) {
     const uint64_t k3_a100 = MakeArch(true, 2U, 128);
     const uint64_t k3_x100 = MakeArch(true, 1U, 32);
+    const uint64_t k1_a60  = MakeArch(true, 1U, 32);
     const uint64_t k1_x60  = MakeArch(true, 0U, 32);
     const uint64_t scalar  = MakeArch(false, 0U, 0);
 
-    const uint32_t all_caps = kSpeKernelRvv | kSpeKernelIme2;
+    const uint32_t all_caps = kSpeKernelRvv | kSpeKernelIme1 | kSpeKernelIme2;
 
     // IME2 selected on K3 A100 (VLEN=1024, ime=2).
     EXPECT_EQ(SelectSpeMmt4dKChunkAccNs(SpeKernelTarget(k3_a100, all_caps), static_cast<int>(SpeKernelDType::kFloat16),
@@ -228,10 +235,15 @@ TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues)
                                                static_cast<int>(SpeKernelDType::kInt8), 16, 32, 16, 3, 3, 1, 1)
                   .arch,
               SpeKernelArch::kIme2);
+    using Ime1I32Acc = ConstPackedPtr<int32_t, Ime1AccTile>;
     using Ime2F32Acc = ConstPackedPtr<float, Ime2AccTile>;
     using Ime2I32Acc = ConstPackedPtr<int32_t, Ime2AccTile>;
     using F16Out     = PackedPtr<_spe_fp16_, Tile2D<1, 1>>;
+    using F32Out     = PackedPtr<float, Tile2D<1, 1>>;
     using I8Out      = PackedPtr<int8_t, Tile2D<1, 1>>;
+    using I32Out     = PackedPtr<int32_t, Tile2D<1, 1>>;
+    static_assert(mlir::speir::is_layout_equivalent_v<Ime1AccTile, TileLayout<R<2>, C<4>, R<2>, R<2>, C<4>>>);
+    static_assert(Ime1I32Acc::tile_r == 8 && Ime1I32Acc::tile_c == 16 && Ime1I32Acc::tile_bytes == 512);
     static_assert(mlir::speir::is_layout_equivalent_v<Ime2AccTile, TileLayout<R<2>, C<4>, R<2>, R<4>, C<8>>>);
     static_assert(Ime2F32Acc::tile_r == 16 && Ime2F32Acc::tile_c == 32 && Ime2F32Acc::tile_bytes == 2048);
 
@@ -239,6 +251,46 @@ TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues)
                                                EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP)
                   .arch,
               SpeKernelArch::kIme2);
+
+    // IME1 selected on K1 A60 & K3 X100 (VLEN=256, ime=1) for INT8 m8n16k8 MMT4D, DirectConv2D, and all 7 finalizes.
+    for (uint64_t ime1_arch : { k1_a60, k3_x100 }) {
+        EXPECT_EQ(SelectSpeMmt4dKChunkAccNs(SpeKernelTarget(ime1_arch, all_caps),
+                                            static_cast<int>(SpeKernelDType::kInt8), 8, 16, 8, false)
+                      .arch,
+                  SpeKernelArch::kIme1);
+        EXPECT_EQ(SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget(ime1_arch, all_caps),
+                                                   static_cast<int>(SpeKernelDType::kInt8), 8, 16, 8, 3, 3, 1, 1)
+                      .arch,
+                  SpeKernelArch::kIme1);
+        EXPECT_EQ(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(ime1_arch, all_caps), typeid(Ime1I32Acc),
+                                                   typeid(I8Out), EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
+                      .arch,
+                  SpeKernelArch::kIme1);
+        EXPECT_EQ(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(ime1_arch, all_caps), typeid(Ime1I32Acc),
+                                                   typeid(I8Out), EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT)
+                      .arch,
+                  SpeKernelArch::kIme1);
+        EXPECT_EQ(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(ime1_arch, all_caps), typeid(Ime1I32Acc),
+                                                   typeid(F32Out), EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)
+                      .arch,
+                  SpeKernelArch::kIme1);
+        EXPECT_EQ(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(ime1_arch, all_caps), typeid(Ime1I32Acc),
+                                                   typeid(F32Out), EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT)
+                      .arch,
+                  SpeKernelArch::kIme1);
+        EXPECT_EQ(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(ime1_arch, all_caps), typeid(Ime1I32Acc),
+                                                   typeid(F16Out), EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)
+                      .arch,
+                  SpeKernelArch::kIme1);
+        EXPECT_EQ(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(ime1_arch, all_caps), typeid(Ime1I32Acc),
+                                                   typeid(F16Out), EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT)
+                      .arch,
+                  SpeKernelArch::kIme1);
+        EXPECT_EQ(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(ime1_arch, all_caps), typeid(Ime1I32Acc),
+                                                   typeid(I32Out), EPILOGUE_TYPE_NONE)
+                      .arch,
+                  SpeKernelArch::kIme1);
+    }
 
     // RVV selected on K3 X100 / K1 X60 for FP32/FP16 perm_inner=true and fused im2col.
     EXPECT_EQ(SelectSpeMmt4dKChunkAccNs(SpeKernelTarget(k3_x100, all_caps), static_cast<int>(SpeKernelDType::kFloat32),
@@ -254,13 +306,13 @@ TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues)
                   .arch,
               SpeKernelArch::kRvv);
 
-    // INT8 m8n16k8 has only scalar fallback (not IME1), preventing accidental IME1 regression.
-    EXPECT_EQ(SelectSpeMmt4dKChunkAccNs(SpeKernelTarget(k3_x100, all_caps), static_cast<int>(SpeKernelDType::kInt8), 8,
+    // K1 X60 (no IME1) falls back cleanly to scalar for INT8 m8n16k8.
+    EXPECT_EQ(SelectSpeMmt4dKChunkAccNs(SpeKernelTarget(k1_x60, all_caps), static_cast<int>(SpeKernelDType::kInt8), 8,
                                         16, 8, false)
                   .arch,
               SpeKernelArch::kScalar);
 
-    // Scalar fallback when capabilities omit RVV/IME2.
+    // Scalar fallback when capabilities omit RVV/IME1/IME2.
     EXPECT_EQ(SelectSpeMmt4dKChunkAccNs(SpeKernelTarget(scalar, 0U), static_cast<int>(SpeKernelDType::kFloat16), 16, 32,
                                         8, false)
                   .arch,
@@ -274,9 +326,17 @@ TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues)
     EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(scalar, 0U), typeid(Ime2F32Acc), typeid(F16Out),
                                                   EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP),
                  std::invalid_argument);
+    EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(scalar, 0U), typeid(Ime1I32Acc), typeid(I8Out),
+                                                  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT),
+                 std::invalid_argument);
+    EXPECT_NE(std::type_index(typeid(Ime1I32Acc)), std::type_index(typeid(ConstPackedPtr<int32_t, Tile2D<8, 16>>)));
     EXPECT_NE(std::type_index(typeid(Ime2F32Acc)), std::type_index(typeid(ConstPackedPtr<float, Tile2D<16, 32>>)));
     EXPECT_EQ(
         (get_spe_dense_epilogue_finalize_function<Ime2F32Acc, F16Out>(scalar, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP).fn),
+        nullptr);
+    EXPECT_EQ(
+        (get_spe_dense_epilogue_finalize_function<Ime1I32Acc, I8Out>(scalar, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
+             .fn),
         nullptr);
     // Physically equivalent folded spellings canonicalize to the same finalize entry.
     EXPECT_EQ(
@@ -285,8 +345,15 @@ TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues)
              k3_a100, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
              .fn),
         (get_spe_dense_epilogue_finalize_function<Ime2F32Acc, F16Out>(k3_a100, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP).fn));
+    EXPECT_EQ(
+        (get_spe_dense_epilogue_finalize_function<
+             PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<2>, R<2>, C<4>>, RowMajor, 64>, I8Out>(
+             k1_a60, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
+             .fn),
+        (get_spe_dense_epilogue_finalize_function<Ime1I32Acc, I8Out>(k1_a60, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
+             .fn));
 
-    // Pruned epilogues must be rejected across scalar, RVV, and IME2.
+    // Pruned epilogues must be rejected across scalar, RVV, IME1, and IME2.
     for (uint64_t pruned_f : { EPILOGUE_TYPE_MULSCALAR, EPILOGUE_TYPE_ADD_BIAS_PRELU_MINMAXCLIP,
                                EPILOGUE_TYPE_ADD_BIAS_LEAKYRELU_MINMAXCLIP }) {
         EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(k3_a100, all_caps), typeid(Ime2F32Acc),
@@ -304,6 +371,9 @@ TEST(SpeDenseKChunkTest, InventorySelectorsCoverTargetsAndRejectPrunedEpilogues)
     for (uint64_t pruned_q :
          { EPILOGUE_TYPE_ADD_BIAS_PRELU_MINMAXCLIP_REQUANT, EPILOGUE_TYPE_ADD_BIAS_SWISH_MINMAXCLIP_REQUANT }) {
         EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(k3_a100, all_caps), typeid(Ime2I32Acc),
+                                                      typeid(I8Out), pruned_q),
+                     std::invalid_argument);
+        EXPECT_THROW(SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget(k1_a60, all_caps), typeid(Ime1I32Acc),
                                                       typeid(I8Out), pruned_q),
                      std::invalid_argument);
         EXPECT_EQ(
@@ -827,6 +897,110 @@ TEST(SpeDenseKChunkTest, ScalarMmt4dInt8AllRetainedEpiloguesMatchUpstreamBitExac
             PackedPtr<int32_t, Tile2D<1, 1>>(got.data()), out_stride, M, N, 0, 0, &ep);
         EXPECT_EQ(got, ref);
     }
+
+    // 6. HP quantized epilogues (HP_REQUANT, HP_DEQUANT f32/f16, plain + residual add).
+    {
+        std::vector<_spe_fp16_> hp_scales(nc * nb, static_cast<_spe_fp16_>(0.0f));
+        std::vector<_spe_fp16_> hp_bias(nc * nb, static_cast<_spe_fp16_>(0.0f));
+        for (int64_t i = 0; i < N; ++i) {
+            hp_scales[i] = static_cast<_spe_fp16_>(0.0078125f + 0.001953125f * static_cast<float>(i % 4));
+            hp_bias[i]   = static_cast<_spe_fp16_>(-1.5f + 0.25f * static_cast<float>(i % 7));
+        }
+        spe_epilogue_params_t<float> ep_hp                = ep;
+        ep_hp.parameters.ReQuantAndDeQuant.scale          = reinterpret_cast<float *>(hp_scales.data());
+        ep_hp.parameters.ReQuantAndDeQuant.scale_stride_0 = nb * 2;
+        ep_hp.parameters.AddBias.bias                     = reinterpret_cast<float *>(hp_bias.data());
+        ep_hp.parameters.AddBias.bias_stride_0            = nb * 2;
+
+        std::vector<int8_t>     got_hprq(M * N, 0), got_hprq_add(M * N, 0);
+        std::vector<float>      got_hpdq32(M * N, 0.0f), got_hpdq32_add(M * N, 0.0f);
+        std::vector<_spe_fp16_> got_hpdq16(M * N, static_cast<_spe_fp16_>(0.0f));
+        std::vector<_spe_fp16_> got_hpdq16_add(M * N, static_cast<_spe_fp16_>(0.0f));
+        std::vector<int8_t>     rhs_i8(M * N, 0);
+        std::vector<float>      rhs_f32(M * N, 0.0f);
+        std::vector<_spe_fp16_> rhs_f16(M * N, static_cast<_spe_fp16_>(0.0f));
+        for (int64_t i = 0; i < M * N; ++i) {
+            rhs_i8[i]  = static_cast<int8_t>(static_cast<int>(i * 3 % 25) - 12);
+            rhs_f32[i] = static_cast<float>(static_cast<int>(i * 5 % 19) - 9) * 0.25f;
+            rhs_f16[i] = static_cast<_spe_fp16_>(rhs_f32[i]);
+        }
+
+        scalar::spe_dense_epilogue_finalize<CAcc, PackedPtr<int8_t, Tile2D<1, 1>>,
+                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
+            CAcc::from_raw(static_cast<const void *>(partials.data())), acc_tile_stride, split_stride,
+            static_cast<int64_t>(splits.size()), ConstPackedPtr<int8_t, Tile2D<1, 1>>(nullptr), { 0, 0 },
+            PackedPtr<int8_t, Tile2D<1, 1>>(got_hprq.data()), { mb * N, N }, M, N, 0, 0, &ep_hp);
+        scalar::spe_dense_epilogue_finalize<CAcc, PackedPtr<int8_t, Tile2D<1, 1>>,
+                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
+            CAcc::from_raw(static_cast<const void *>(partials.data())), acc_tile_stride, split_stride,
+            static_cast<int64_t>(splits.size()), ConstPackedPtr<int8_t, Tile2D<1, 1>>(rhs_i8.data()), { mb * N, N },
+            PackedPtr<int8_t, Tile2D<1, 1>>(got_hprq_add.data()), { mb * N, N }, M, N, 0, 0, &ep_hp);
+        scalar::spe_dense_epilogue_finalize<CAcc, PackedPtr<float, Tile2D<1, 1>>,
+                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+            CAcc::from_raw(static_cast<const void *>(partials.data())), acc_tile_stride, split_stride,
+            static_cast<int64_t>(splits.size()), ConstPackedPtr<float, Tile2D<1, 1>>(nullptr), { 0, 0 },
+            PackedPtr<float, Tile2D<1, 1>>(got_hpdq32.data()), { mb * N * 4, N * 4 }, M, N, 0, 0, &ep_hp);
+        scalar::spe_dense_epilogue_finalize<CAcc, PackedPtr<float, Tile2D<1, 1>>,
+                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+            CAcc::from_raw(static_cast<const void *>(partials.data())), acc_tile_stride, split_stride,
+            static_cast<int64_t>(splits.size()), ConstPackedPtr<float, Tile2D<1, 1>>(rhs_f32.data()),
+            { mb * N * 4, N * 4 }, PackedPtr<float, Tile2D<1, 1>>(got_hpdq32_add.data()), { mb * N * 4, N * 4 }, M, N,
+            0, 0, &ep_hp);
+        scalar::spe_dense_epilogue_finalize<CAcc, PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+            CAcc::from_raw(static_cast<const void *>(partials.data())), acc_tile_stride, split_stride,
+            static_cast<int64_t>(splits.size()), ConstPackedPtr<_spe_fp16_, Tile2D<1, 1>>(nullptr), { 0, 0 },
+            PackedPtr<_spe_fp16_, Tile2D<1, 1>>(got_hpdq16.data()), { mb * N * 2, N * 2 }, M, N, 0, 0, &ep_hp);
+        scalar::spe_dense_epilogue_finalize<CAcc, PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                                            EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+            CAcc::from_raw(static_cast<const void *>(partials.data())), acc_tile_stride, split_stride,
+            static_cast<int64_t>(splits.size()), ConstPackedPtr<_spe_fp16_, Tile2D<1, 1>>(rhs_f16.data()),
+            { mb * N * 2, N * 2 }, PackedPtr<_spe_fp16_, Tile2D<1, 1>>(got_hpdq16_add.data()), { mb * N * 2, N * 2 }, M,
+            N, 0, 0, &ep_hp);
+
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < N; ++c) {
+                int32_t dot = 0;
+                for (int64_t k = 0; k < K; ++k) {
+                    dot += static_cast<int32_t>(a_raw[r * K + k]) * static_cast<int32_t>(b_raw[c * K + k]);
+                }
+                const _spe_fp16_ scaled =
+                    static_cast<_spe_fp16_>(static_cast<float>(dot) * static_cast<float>(hp_scales[c]));
+                const _spe_fp16_ biased =
+                    static_cast<_spe_fp16_>(static_cast<float>(scaled) + static_cast<float>(hp_bias[c]));
+                const _spe_fp16_ h_rq =
+                    std::min(std::max(biased, static_cast<_spe_fp16_>(ep_hp.parameters.MinMaxClip.min_value)),
+                             static_cast<_spe_fp16_>(ep_hp.parameters.MinMaxClip.max_value));
+                const int8_t exp_hprq = static_cast<int8_t>(
+                    std::clamp<int>(static_cast<int>(std::nearbyint(static_cast<float>(h_rq))), -128, 127));
+                EXPECT_EQ(got_hprq[r * N + c], exp_hprq);
+
+                const _spe_fp16_ h_dq =
+                    std::min(std::max(biased, static_cast<_spe_fp16_>(ep_hp.parameters.MinMaxClip.f_min_value)),
+                             static_cast<_spe_fp16_>(ep_hp.parameters.MinMaxClip.f_max_value));
+                EXPECT_FLOAT_EQ(got_hpdq32[r * N + c], static_cast<float>(h_dq));
+                EXPECT_FLOAT_EQ(got_hpdq32_add[r * N + c], static_cast<float>(h_dq) + rhs_f32[r * N + c]);
+                EXPECT_FLOAT_EQ(static_cast<float>(got_hpdq16[r * N + c]), static_cast<float>(h_dq));
+                EXPECT_FLOAT_EQ(static_cast<float>(got_hpdq16_add[r * N + c]),
+                                static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(h_dq) +
+                                                                           static_cast<float>(rhs_f16[r * N + c]))));
+                const _spe_fp16_ rhs_h = static_cast<_spe_fp16_>(
+                    (static_cast<float>(static_cast<_spe_fp16_>(rhs_i8[r * N + c])) -
+                     static_cast<float>(static_cast<_spe_fp16_>(ep_hp.parameters.InplaceAddOrMul.rhs_zero_point))) *
+                    static_cast<float>(static_cast<_spe_fp16_>(ep_hp.parameters.InplaceAddOrMul.rhs_scale)));
+                _spe_fp16_ sum_h = static_cast<_spe_fp16_>(static_cast<float>(h_dq) + static_cast<float>(rhs_h));
+                sum_h            = static_cast<_spe_fp16_>(
+                    static_cast<float>(sum_h) *
+                    static_cast<float>(static_cast<_spe_fp16_>(ep_hp.parameters.InplaceAddOrMul.out_scale)));
+                sum_h = static_cast<_spe_fp16_>(
+                    static_cast<float>(sum_h) +
+                    static_cast<float>(static_cast<_spe_fp16_>(ep_hp.parameters.InplaceAddOrMul.out_zero_point)));
+                const int8_t exp_add = static_cast<int8_t>(
+                    std::clamp<int>(static_cast<int>(std::nearbyint(static_cast<float>(sum_h))), -128, 127));
+                EXPECT_EQ(got_hprq_add[r * N + c], exp_add);
+            }
+        }
+    }
 }
 
 TEST(SpeDenseKChunkTest, ScalarDirectConv2d3x3S1SeqICAndSplitICMatchNaive) {
@@ -1320,8 +1494,432 @@ TEST(SpeDenseKChunkTest, RvvKChunkAccFinalizeAndIm2colMatchScalar) {
 }
 #endif
 
+#if defined(SPACEMIT_SPEKERNEL_TEST_IME1)
+TEST(SpeDenseKChunkTest, Ime1Mmt4dAndDirectConvInt8MatchUpstream) {
+    auto backend = spert::default_backend();
+    if (backend.valid() && spert::backend_info(backend).vlen == 128) {
+        backend = spert::backend("spacemit-k3-x100");
+    }
+    if (!backend.valid()) {
+        GTEST_SKIP() << "No IME1 worker";
+    }
+    const auto       info = spert::backend_info(backend);
+    SpineArchInfoDef arch_info{};
+    SpineCoreInfo::GetSpineCoreArchInfo(arch_info, static_cast<SpineCoreArchID>(info.core_arch_id));
+    if (!(arch_info.fields.core_ext_info.fields.ime & 1) || info.vlen != 32) {
+        GTEST_SKIP() << "Requires IME1 and VLEN=256";
+    }
+    spert::Stream stream{ backend, 1 };
+    ASSERT_TRUE(stream.valid());
+    auto run_on_ime1_worker = [&](auto && fn) {
+        auto fut = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
+            ASSERT_EQ(__riscv_vlenb(), size_t{ 32 });
+            fn();
+        });
+        ASSERT_TRUE(fut.valid());
+        ASSERT_EQ(fut.sync(), spert::Status::Ok);
+    };
+    const uint64_t ime1_arch = MakeArch(true, 1U, 32);
+
+    // 1. IME1 INT8 MMT4D m8n16k8 (SeqK init_zero=false + SplitK, all 7 epilogues + in-place/out-of-place add).
+    {
+        constexpr int64_t M = 19, N = 37, K = 56;
+        constexpr int64_t mb = 8, nb = 16, kb = 8;
+        const int64_t     mc = (M + mb - 1) / mb;
+        const int64_t     nc = (N + nb - 1) / nb;
+        const int64_t     kc = K / kb;  // 7
+
+        std::vector<int8_t> a_raw(M * K), b_raw(N * K);
+        for (size_t i = 0; i < a_raw.size(); ++i) {
+            a_raw[i] = static_cast<int8_t>(static_cast<int>(i * 7 % 25) - 12);
+        }
+        for (size_t i = 0; i < b_raw.size(); ++i) {
+            b_raw[i] = static_cast<int8_t>(static_cast<int>(i * 11 % 21) - 10);
+        }
+        std::vector<int8_t> a_pack, b_pack;
+        PackMatrixA(a_raw, M, K, mb, kb, a_pack);
+        PackMatrixB(b_raw, N, K, nb, kb, false, b_pack);
+
+        std::vector<int32_t>    cols_sum(nc * nb, 0), rows_sum(mc * mb, 0);
+        std::vector<float>      scales(nc * nb, 0.005f), bias(nc * nb, 0.1f);
+        std::vector<_spe_fp16_> hp_scales(nc * nb, static_cast<_spe_fp16_>(0.0078125f));
+        std::vector<_spe_fp16_> hp_bias(nc * nb, static_cast<_spe_fp16_>(0.25f));
+        for (int64_t i = 0; i < N; ++i) {
+            cols_sum[i]  = static_cast<int32_t>((i % 7) * 19 - 50);
+            scales[i]    = 0.005f + 0.0005f * static_cast<float>(i % 5);
+            bias[i]      = -0.3f + 0.07f * static_cast<float>(i % 9);
+            hp_scales[i] = static_cast<_spe_fp16_>(0.0078125f + 0.001953125f * static_cast<float>(i % 4));
+            hp_bias[i]   = static_cast<_spe_fp16_>(-1.5f + 0.25f * static_cast<float>(i % 7));
+        }
+        for (int64_t i = 0; i < M; ++i) {
+            rows_sum[i] = static_cast<int32_t>((i % 5) * 13 - 25);
+        }
+
+        spe_epilogue_params_t<float> ep{};
+        ep.parameters.MMT4D.cols_sum                   = cols_sum.data();
+        ep.parameters.MMT4D.cols_sum_stride_0          = nb * 4;
+        ep.parameters.MMT4D.rows_sum                   = rows_sum.data();
+        ep.parameters.MMT4D.rows_sum_stride_0          = mb * 4;
+        ep.parameters.ReQuantAndDeQuant.scale          = scales.data();
+        ep.parameters.ReQuantAndDeQuant.scale_stride_0 = nb * 4;
+        ep.parameters.ReQuantAndDeQuant.zero_point     = -3;
+        ep.parameters.AddBias.bias                     = bias.data();
+        ep.parameters.AddBias.bias_stride_0            = nb * 4;
+        ep.parameters.MinMaxClip.min_value             = -120;
+        ep.parameters.MinMaxClip.max_value             = 120;
+        ep.parameters.MinMaxClip.f_min_value           = -3.0f;
+        ep.parameters.MinMaxClip.f_max_value           = 4.0f;
+        ep.parameters.InplaceAddOrMul.rhs_scale        = 0.04f;
+        ep.parameters.InplaceAddOrMul.rhs_zero_point   = 2;
+        ep.parameters.InplaceAddOrMul.out_scale        = 10.0f;
+        ep.parameters.InplaceAddOrMul.out_zero_point   = -6;
+
+        spe_epilogue_params_t<float> ep_hp                = ep;
+        ep_hp.parameters.ReQuantAndDeQuant.scale          = reinterpret_cast<float *>(hp_scales.data());
+        ep_hp.parameters.ReQuantAndDeQuant.scale_stride_0 = nb * 2;
+        ep_hp.parameters.AddBias.bias                     = reinterpret_cast<float *>(hp_bias.data());
+        ep_hp.parameters.AddBias.bias_stride_0            = nb * 2;
+
+        const auto acc_art = get_spe_mmt4d_kchunk_acc_function<ConstPackedPtr<int8_t, Tile2D<mb, kb>>,
+                                                               ConstPackedPtr<int8_t, Tile2D<nb, kb>>>(ime1_arch);
+        ASSERT_NE(acc_art.fn, nullptr);
+        EXPECT_EQ(acc_art.arch, static_cast<uint8_t>(SpeKernelArch::kIme1));
+        EXPECT_EQ(acc_art.acc_tile_bytes, 512);
+        EXPECT_EQ(acc_art.acc_type, std::type_index(typeid(ConstPackedPtr<int32_t, Ime1AccTile>)));
+
+        const auto fin_rq     = get_spe_dense_epilogue_finalize_function(ime1_arch, acc_art.acc_type,
+                                                                         typeid(PackedPtr<int8_t, Tile2D<1, 1>>),
+                                                                         EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
+        const auto fin_hprq   = get_spe_dense_epilogue_finalize_function(ime1_arch, acc_art.acc_type,
+                                                                         typeid(PackedPtr<int8_t, Tile2D<1, 1>>),
+                                                                         EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+        const auto fin_dq32   = get_spe_dense_epilogue_finalize_function(ime1_arch, acc_art.acc_type,
+                                                                         typeid(PackedPtr<float, Tile2D<1, 1>>),
+                                                                         EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+        const auto fin_hpdq32 = get_spe_dense_epilogue_finalize_function(ime1_arch, acc_art.acc_type,
+                                                                         typeid(PackedPtr<float, Tile2D<1, 1>>),
+                                                                         EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT);
+        const auto fin_dq16   = get_spe_dense_epilogue_finalize_function(ime1_arch, acc_art.acc_type,
+                                                                         typeid(PackedPtr<_spe_fp16_, Tile2D<1, 1>>),
+                                                                         EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT);
+        const auto fin_hpdq16 = get_spe_dense_epilogue_finalize_function(ime1_arch, acc_art.acc_type,
+                                                                         typeid(PackedPtr<_spe_fp16_, Tile2D<1, 1>>),
+                                                                         EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT);
+        const auto fin_i32    = get_spe_dense_epilogue_finalize_function(
+            ime1_arch, acc_art.acc_type, typeid(PackedPtr<int32_t, Tile2D<1, 1>>), EPILOGUE_TYPE_NONE);
+        ASSERT_NE(fin_rq.fn, nullptr);
+        ASSERT_NE(fin_hprq.fn, nullptr);
+        ASSERT_NE(fin_dq32.fn, nullptr);
+        ASSERT_NE(fin_hpdq32.fn, nullptr);
+        ASSERT_NE(fin_dq16.fn, nullptr);
+        ASSERT_NE(fin_hpdq16.fn, nullptr);
+        ASSERT_NE(fin_i32.fn, nullptr);
+
+        const int64_t       rhs_pitch = N + 9;
+        std::vector<int8_t> ref_rq(M * N), got_rq_split(M * N), got_rq_seq(M * N);
+        std::vector<int8_t> ref_rq_add(M * N), got_rq_ip(M * N), got_rq_oop(M * N, -77);
+        std::vector<int8_t> ref_hprq(M * N), got_hprq(M * N), ref_hprq_add(M * N), got_hprq_ip(M * N),
+            got_hprq_oop(M * N, -77);
+        std::vector<int8_t> rhs_i8_pitched(static_cast<size_t>(M * rhs_pitch), 99);
+        std::vector<float>  ref_dq32(M * N), got_dq32(M * N), ref_dq32_add(M * N), got_dq32_ip(M * N),
+            got_dq32_oop(M * N, -77.0f);
+        std::vector<float> ref_hpdq32(M * N), got_hpdq32(M * N), ref_hpdq32_add(M * N), got_hpdq32_ip(M * N),
+            got_hpdq32_oop(M * N, -77.0f);
+        std::vector<float>      rhs_f32_pitched(static_cast<size_t>(M * rhs_pitch), 99.0f);
+        std::vector<_spe_fp16_> ref_dq16(M * N), got_dq16(M * N), ref_dq16_add(M * N), got_dq16_ip(M * N),
+            got_dq16_oop(M * N, static_cast<_spe_fp16_>(-77.0f));
+        std::vector<_spe_fp16_> ref_hpdq16(M * N), got_hpdq16(M * N), ref_hpdq16_add(M * N), got_hpdq16_ip(M * N),
+            got_hpdq16_oop(M * N, static_cast<_spe_fp16_>(-77.0f));
+        std::vector<_spe_fp16_> rhs_f16_pitched(static_cast<size_t>(M * rhs_pitch), static_cast<_spe_fp16_>(99.0f));
+        std::vector<int32_t>    ref_i32(M * N), got_i32(M * N);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < N; ++c) {
+                const auto  vi         = static_cast<int8_t>(static_cast<int>((r * N + c) * 3 % 27) - 13);
+                const float vf         = static_cast<float>(static_cast<int>((r * N + c) * 5 % 21) - 10) * 0.25f;
+                const auto  vh         = static_cast<_spe_fp16_>(vf);
+                got_rq_ip[r * N + c]   = vi;
+                got_hprq_ip[r * N + c] = vi;
+                rhs_i8_pitched[r * rhs_pitch + c]  = vi;
+                got_dq32_ip[r * N + c]             = vf;
+                got_hpdq32_ip[r * N + c]           = vf;
+                rhs_f32_pitched[r * rhs_pitch + c] = vf;
+                got_dq16_ip[r * N + c]             = vh;
+                got_hpdq16_ip[r * N + c]           = vh;
+                rhs_f16_pitched[r * rhs_pitch + c] = vh;
+            }
+        }
+        const auto rhs_i8_orig  = rhs_i8_pitched;
+        const auto rhs_f32_orig = rhs_f32_pitched;
+        const auto rhs_f16_orig = rhs_f16_pitched;
+
+        const int64_t                tile_bytes      = acc_art.acc_tile_bytes;
+        const std::array<int64_t, 2> acc_tile_stride = { nc * tile_bytes, tile_bytes };
+        const int64_t                split_stride    = mc * nc * tile_bytes;
+        const std::array<int64_t, 3> splits          = { 3, 2, 2 };
+        std::vector<uint8_t>         partials(static_cast<size_t>(splits.size() * split_stride), 0);
+        std::vector<uint8_t>         seq_acc(static_cast<size_t>(split_stride), 0xCC);
+        using I8LhsV = ConstPackedPtr<int8_t, Tile2D<mb, kb>>;
+        using I8RhsV = ConstPackedPtr<int8_t, Tile2D<nb, kb>>;
+
+        run_on_ime1_worker([&]() {
+            mlir::speir::spekernel::ime1::spe_mmt4d_quantize_v2<I8LhsV, I8RhsV, PackedPtr<int8_t, Tile2D<1, 1>>,
+                                                                EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                PackedPtr<int8_t, Tile2D<1, 1>>(ref_rq.data()), { mb * N, N }, M, N, K, 0, 0, &ep);
+            mlir::speir::spekernel::ime1::spe_mmt4d_add_quantize_v2<I8LhsV, I8RhsV, PackedPtr<int8_t, Tile2D<1, 1>>,
+                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                ConstPackedPtr<int8_t, Tile2D<1, 1>>(rhs_i8_pitched.data()), { mb * rhs_pitch, rhs_pitch },
+                PackedPtr<int8_t, Tile2D<1, 1>>(ref_rq_add.data()), { mb * N, N }, M, N, K, 0, 0, &ep);
+            mlir::speir::spekernel::ime1::spe_mmt4d_quantize_v2<I8LhsV, I8RhsV, PackedPtr<int8_t, Tile2D<1, 1>>,
+                                                                EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                PackedPtr<int8_t, Tile2D<1, 1>>(ref_hprq.data()), { mb * N, N }, M, N, K, 0, 0, &ep_hp);
+            mlir::speir::spekernel::ime1::spe_mmt4d_add_quantize_v2<I8LhsV, I8RhsV, PackedPtr<int8_t, Tile2D<1, 1>>,
+                                                                    EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                ConstPackedPtr<int8_t, Tile2D<1, 1>>(rhs_i8_pitched.data()), { mb * rhs_pitch, rhs_pitch },
+                PackedPtr<int8_t, Tile2D<1, 1>>(ref_hprq_add.data()), { mb * N, N }, M, N, K, 0, 0, &ep_hp);
+            mlir::speir::spekernel::ime1::spe_mmt4d_quantize_v2<I8LhsV, I8RhsV, PackedPtr<float, Tile2D<1, 1>>,
+                                                                EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                PackedPtr<float, Tile2D<1, 1>>(ref_dq32.data()), { mb * N * 4, N * 4 }, M, N, K, 0, 0, &ep);
+            mlir::speir::spekernel::ime1::spe_mmt4d_add_quantize_v2<I8LhsV, I8RhsV, PackedPtr<float, Tile2D<1, 1>>,
+                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                ConstPackedPtr<float, Tile2D<1, 1>>(rhs_f32_pitched.data()), { mb * rhs_pitch * 4, rhs_pitch * 4 },
+                PackedPtr<float, Tile2D<1, 1>>(ref_dq32_add.data()), { mb * N * 4, N * 4 }, M, N, K, 0, 0, &ep);
+            mlir::speir::spekernel::ime1::spe_mmt4d_quantize_v2<I8LhsV, I8RhsV, PackedPtr<float, Tile2D<1, 1>>,
+                                                                EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                PackedPtr<float, Tile2D<1, 1>>(ref_hpdq32.data()), { mb * N * 4, N * 4 }, M, N, K, 0, 0, &ep_hp);
+            mlir::speir::spekernel::ime1::spe_mmt4d_add_quantize_v2<I8LhsV, I8RhsV, PackedPtr<float, Tile2D<1, 1>>,
+                                                                    EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                ConstPackedPtr<float, Tile2D<1, 1>>(rhs_f32_pitched.data()), { mb * rhs_pitch * 4, rhs_pitch * 4 },
+                PackedPtr<float, Tile2D<1, 1>>(ref_hpdq32_add.data()), { mb * N * 4, N * 4 }, M, N, K, 0, 0, &ep_hp);
+            mlir::speir::spekernel::ime1::spe_mmt4d_quantize_v2<I8LhsV, I8RhsV, PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                                                                EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                PackedPtr<_spe_fp16_, Tile2D<1, 1>>(ref_dq16.data()), { mb * N * 2, N * 2 }, M, N, K, 0, 0, &ep);
+            mlir::speir::spekernel::ime1::spe_mmt4d_add_quantize_v2<I8LhsV, I8RhsV, PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                ConstPackedPtr<_spe_fp16_, Tile2D<1, 1>>(rhs_f16_pitched.data()), { mb * rhs_pitch * 2, rhs_pitch * 2 },
+                PackedPtr<_spe_fp16_, Tile2D<1, 1>>(ref_dq16_add.data()), { mb * N * 2, N * 2 }, M, N, K, 0, 0, &ep);
+            mlir::speir::spekernel::ime1::spe_mmt4d_quantize_v2<I8LhsV, I8RhsV, PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                                                                EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                PackedPtr<_spe_fp16_, Tile2D<1, 1>>(ref_hpdq16.data()), { mb * N * 2, N * 2 }, M, N, K, 0, 0, &ep_hp);
+            mlir::speir::spekernel::ime1::spe_mmt4d_add_quantize_v2<I8LhsV, I8RhsV, PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                                                                    EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                ConstPackedPtr<_spe_fp16_, Tile2D<1, 1>>(rhs_f16_pitched.data()), { mb * rhs_pitch * 2, rhs_pitch * 2 },
+                PackedPtr<_spe_fp16_, Tile2D<1, 1>>(ref_hpdq16_add.data()), { mb * N * 2, N * 2 }, M, N, K, 0, 0,
+                &ep_hp);
+            mlir::speir::spekernel::scalar::spe_mmt4d_quantize_v2<I8LhsV, I8RhsV, PackedPtr<int32_t, Tile2D<1, 1>>,
+                                                                  EPILOGUE_TYPE_NONE>(
+                I8LhsV(a_pack.data()), { kc * mb * kb, mb * kb }, I8RhsV(b_pack.data()), { kc * nb * kb, nb * kb },
+                PackedPtr<int32_t, Tile2D<1, 1>>(ref_i32.data()), { mb * N * 4, N * 4 }, M, N, K, 0, 0, &ep);
+
+            int64_t k_off = 0;
+            for (size_t s = 0; s < splits.size(); ++s) {
+                auto a_c = SlicePackedKChunk(a_pack, mc, kc, k_off, splits[s], mb * kb);
+                auto b_c = SlicePackedKChunk(b_pack, nc, kc, k_off, splits[s], nb * kb);
+                acc_art.fn(a_c.data(), { splits[s] * mb * kb, mb * kb }, b_c.data(), { splits[s] * nb * kb, nb * kb },
+                           partials.data() + static_cast<int64_t>(s) * split_stride, acc_tile_stride, M, N, splits[s],
+                           true);
+                acc_art.fn(a_c.data(), { splits[s] * mb * kb, mb * kb }, b_c.data(), { splits[s] * nb * kb, nb * kb },
+                           seq_acc.data(), acc_tile_stride, M, N, splits[s], s == 0);
+                k_off += splits[s];
+            }
+            const int64_t n_sp = static_cast<int64_t>(splits.size());
+            fin_rq.fn(partials.data(), acc_tile_stride, split_stride, n_sp, nullptr, { 0, 0 }, got_rq_split.data(),
+                      { mb * N, N }, M, N, 0, 0, &ep);
+            fin_rq.fn(seq_acc.data(), acc_tile_stride, 0, 1, nullptr, { 0, 0 }, got_rq_seq.data(), { mb * N, N }, M, N,
+                      0, 0, &ep);
+            fin_rq.fn(partials.data(), acc_tile_stride, split_stride, n_sp, got_rq_ip.data(), { mb * N, N },
+                      got_rq_ip.data(), { mb * N, N }, M, N, 0, 0, &ep);
+            fin_rq.fn(partials.data(), acc_tile_stride, split_stride, n_sp, rhs_i8_pitched.data(),
+                      { mb * rhs_pitch, rhs_pitch }, got_rq_oop.data(), { mb * N, N }, M, N, 0, 0, &ep);
+
+            fin_hprq.fn(partials.data(), acc_tile_stride, split_stride, n_sp, nullptr, { 0, 0 }, got_hprq.data(),
+                        { mb * N, N }, M, N, 0, 0, &ep_hp);
+            fin_hprq.fn(partials.data(), acc_tile_stride, split_stride, n_sp, got_hprq_ip.data(), { mb * N, N },
+                        got_hprq_ip.data(), { mb * N, N }, M, N, 0, 0, &ep_hp);
+            fin_hprq.fn(partials.data(), acc_tile_stride, split_stride, n_sp, rhs_i8_pitched.data(),
+                        { mb * rhs_pitch, rhs_pitch }, got_hprq_oop.data(), { mb * N, N }, M, N, 0, 0, &ep_hp);
+
+            fin_dq32.fn(partials.data(), acc_tile_stride, split_stride, n_sp, nullptr, { 0, 0 }, got_dq32.data(),
+                        { mb * N * 4, N * 4 }, M, N, 0, 0, &ep);
+            fin_dq32.fn(partials.data(), acc_tile_stride, split_stride, n_sp, got_dq32_ip.data(), { mb * N * 4, N * 4 },
+                        got_dq32_ip.data(), { mb * N * 4, N * 4 }, M, N, 0, 0, &ep);
+            fin_dq32.fn(partials.data(), acc_tile_stride, split_stride, n_sp, rhs_f32_pitched.data(),
+                        { mb * rhs_pitch * 4, rhs_pitch * 4 }, got_dq32_oop.data(), { mb * N * 4, N * 4 }, M, N, 0, 0,
+                        &ep);
+
+            fin_hpdq32.fn(partials.data(), acc_tile_stride, split_stride, n_sp, nullptr, { 0, 0 }, got_hpdq32.data(),
+                          { mb * N * 4, N * 4 }, M, N, 0, 0, &ep_hp);
+            fin_hpdq32.fn(partials.data(), acc_tile_stride, split_stride, n_sp, got_hpdq32_ip.data(),
+                          { mb * N * 4, N * 4 }, got_hpdq32_ip.data(), { mb * N * 4, N * 4 }, M, N, 0, 0, &ep_hp);
+            fin_hpdq32.fn(partials.data(), acc_tile_stride, split_stride, n_sp, rhs_f32_pitched.data(),
+                          { mb * rhs_pitch * 4, rhs_pitch * 4 }, got_hpdq32_oop.data(), { mb * N * 4, N * 4 }, M, N, 0,
+                          0, &ep_hp);
+
+            fin_dq16.fn(partials.data(), acc_tile_stride, split_stride, n_sp, nullptr, { 0, 0 }, got_dq16.data(),
+                        { mb * N * 2, N * 2 }, M, N, 0, 0, &ep);
+            fin_dq16.fn(partials.data(), acc_tile_stride, split_stride, n_sp, got_dq16_ip.data(), { mb * N * 2, N * 2 },
+                        got_dq16_ip.data(), { mb * N * 2, N * 2 }, M, N, 0, 0, &ep);
+            fin_dq16.fn(partials.data(), acc_tile_stride, split_stride, n_sp, rhs_f16_pitched.data(),
+                        { mb * rhs_pitch * 2, rhs_pitch * 2 }, got_dq16_oop.data(), { mb * N * 2, N * 2 }, M, N, 0, 0,
+                        &ep);
+
+            fin_hpdq16.fn(partials.data(), acc_tile_stride, split_stride, n_sp, nullptr, { 0, 0 }, got_hpdq16.data(),
+                          { mb * N * 2, N * 2 }, M, N, 0, 0, &ep_hp);
+            fin_hpdq16.fn(partials.data(), acc_tile_stride, split_stride, n_sp, got_hpdq16_ip.data(),
+                          { mb * N * 2, N * 2 }, got_hpdq16_ip.data(), { mb * N * 2, N * 2 }, M, N, 0, 0, &ep_hp);
+            fin_hpdq16.fn(partials.data(), acc_tile_stride, split_stride, n_sp, rhs_f16_pitched.data(),
+                          { mb * rhs_pitch * 2, rhs_pitch * 2 }, got_hpdq16_oop.data(), { mb * N * 2, N * 2 }, M, N, 0,
+                          0, &ep_hp);
+
+            fin_i32.fn(partials.data(), acc_tile_stride, split_stride, n_sp, nullptr, { 0, 0 }, got_i32.data(),
+                       { mb * N * 4, N * 4 }, M, N, 0, 0, &ep);
+        });
+        EXPECT_EQ(got_rq_split, ref_rq);
+        EXPECT_EQ(got_rq_seq, ref_rq);
+        EXPECT_EQ(got_rq_ip, ref_rq_add);
+        EXPECT_EQ(got_rq_oop, ref_rq_add);
+        EXPECT_EQ(got_hprq, ref_hprq);
+        EXPECT_EQ(got_hprq_ip, ref_hprq_add);
+        EXPECT_EQ(got_hprq_oop, ref_hprq_add);
+        EXPECT_EQ(rhs_i8_pitched, rhs_i8_orig);
+        EXPECT_EQ(got_dq32, ref_dq32);
+        EXPECT_EQ(got_dq32_ip, ref_dq32_add);
+        EXPECT_EQ(got_dq32_oop, ref_dq32_add);
+        EXPECT_EQ(got_hpdq32, ref_hpdq32);
+        EXPECT_EQ(got_hpdq32_ip, ref_hpdq32_add);
+        EXPECT_EQ(got_hpdq32_oop, ref_hpdq32_add);
+        EXPECT_EQ(rhs_f32_pitched, rhs_f32_orig);
+        EXPECT_EQ(std::memcmp(got_dq16.data(), ref_dq16.data(), ref_dq16.size() * 2), 0);
+        EXPECT_EQ(std::memcmp(got_dq16_ip.data(), ref_dq16_add.data(), ref_dq16_add.size() * 2), 0);
+        EXPECT_EQ(std::memcmp(got_dq16_oop.data(), ref_dq16_add.data(), ref_dq16_add.size() * 2), 0);
+        EXPECT_EQ(std::memcmp(got_hpdq16.data(), ref_hpdq16.data(), ref_hpdq16.size() * 2), 0);
+        EXPECT_EQ(std::memcmp(got_hpdq16_ip.data(), ref_hpdq16_add.data(), ref_hpdq16_add.size() * 2), 0);
+        EXPECT_EQ(std::memcmp(got_hpdq16_oop.data(), ref_hpdq16_add.data(), ref_hpdq16_add.size() * 2), 0);
+        EXPECT_EQ(std::memcmp(rhs_f16_pitched.data(), rhs_f16_orig.data(), rhs_f16_orig.size() * 2), 0);
+        EXPECT_EQ(got_i32, ref_i32);
+
+        // Verify raw v16..v31 dump matches standard PackedPtr<int32_t, TileLayout<R<2>, C<4>, R<4>, C<4>>> bit-for-bit.
+        std::vector<int32_t> unpacked_i32(static_cast<size_t>(M * N), 0);
+        mlir::speir::unpack_matrix_ref(
+            ConstPackedPtr<int32_t, Ime1AccTile>(reinterpret_cast<const int32_t *>(seq_acc.data())),
+            static_cast<size_t>(M), static_cast<size_t>(N), static_cast<size_t>(N), unpacked_i32.data());
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < N; ++c) {
+                int32_t ref_dot = 0;
+                for (int64_t k = 0; k < K; ++k) {
+                    ref_dot += static_cast<int32_t>(a_raw[r * K + k]) * static_cast<int32_t>(b_raw[c * K + k]);
+                }
+                EXPECT_EQ(unpacked_i32[r * N + c], ref_dot)
+                    << "IME1 INT8 TileLayout<R<2>,C<4>,R<4>,C<4>> unpack mismatch at (" << r << "," << c << ")";
+            }
+        }
+    }
+
+    // 2. IME1 DirectConv2D 3x3 s1 INT8 m8n16k8 across W = 5, 7, 8, 9, 13 (SeqIC + SplitIC, BIT-EXACT!).
+    for (int64_t W : { int64_t{ 5 }, int64_t{ 7 }, int64_t{ 8 }, int64_t{ 9 }, int64_t{ 13 } }) {
+        constexpr int64_t H = 3, OC = 21, mb = 8, nb = 16, kb = 8, IC = 48;
+        const int64_t     kc     = IC / kb;  // 6
+        const int64_t     ih     = H + 2;
+        const int64_t     iw     = W + 2;
+        const int64_t     wtiles = (iw + mb - 1) / mb;
+        const int64_t     out_wt = (W + mb - 1) / mb;
+        const int64_t     nc     = (OC + nb - 1) / nb;
+
+        std::vector<int8_t> feat_nhwc(ih * iw * IC), w_ohwi(OC * 9 * IC);
+        for (size_t i = 0; i < feat_nhwc.size(); ++i) {
+            feat_nhwc[i] = static_cast<int8_t>(static_cast<int>(i * 5 % 17) - 8);
+        }
+        for (size_t i = 0; i < w_ohwi.size(); ++i) {
+            w_ohwi[i] = static_cast<int8_t>(static_cast<int>(i * 9 % 19) - 9);
+        }
+        std::vector<int32_t> cols_sum(nc * nb, 7);
+        std::vector<int8_t>  feat_packed, w_packed;
+        PackDirectConvInputs(feat_nhwc, w_ohwi, ih, iw, IC, OC, mb, nb, kb, feat_packed, w_packed);
+
+        const auto acc_art =
+            get_spe_direct_conv2d_kchunk_acc_function<ConstPackedPtr<int8_t, Tile2D<mb, kb>>,
+                                                      ConstPackedPtr<int8_t, Tile2D<nb, kb>>, 3, 3, 1, 1>(ime1_arch);
+        ASSERT_NE(acc_art.fn, nullptr);
+        EXPECT_EQ(acc_art.arch, static_cast<uint8_t>(SpeKernelArch::kIme1));
+        const auto fin_art = get_spe_dense_epilogue_finalize_function(
+            ime1_arch, acc_art.acc_type, typeid(PackedPtr<int32_t, Tile2D<1, 1>>), EPILOGUE_TYPE_NONE);
+        ASSERT_NE(fin_art.fn, nullptr);
+
+        const int64_t                tile_bytes   = acc_art.acc_tile_bytes;
+        const std::array<int64_t, 3> acc_stride   = { out_wt * nc * tile_bytes, nc * tile_bytes, tile_bytes };
+        const int64_t                split_stride = H * out_wt * nc * tile_bytes;
+        const std::array<int64_t, 3> splits       = { 1, 2, 3 };
+        std::vector<uint8_t>         partials(static_cast<size_t>(splits.size() * split_stride), 0);
+        std::vector<uint8_t>         seq_acc(static_cast<size_t>(split_stride), 0xCD);
+        spe_epilogue_params_t<float> ep{};
+        ep.parameters.MMT4D.cols_sum          = cols_sum.data();
+        ep.parameters.MMT4D.cols_sum_stride_0 = nb * 4;
+        std::vector<int32_t> got_split(H * W * OC, 0), got_seq(H * W * OC, 0);
+        run_on_ime1_worker([&]() {
+            int64_t k_off = 0;
+            for (size_t s = 0; s < splits.size(); ++s) {
+                const int64_t kc_l = splits[s];
+                auto          f_c  = SliceDirectFeatureKChunk(feat_packed, ih, wtiles, kc, k_off, kc_l, mb, kb);
+                auto          w_c  = SlicePackedKChunk(w_packed, nc, kc, k_off, kc_l, 9 * nb * kb);
+                const std::array<int64_t, 3> f_st = { wtiles * kc_l * mb * kb, kc_l * mb * kb, mb * kb };
+                const std::array<int64_t, 4> w_st = { kc_l * 9 * nb * kb, 9 * nb * kb, 3 * nb * kb, nb * kb };
+                acc_art.fn(f_c.data(), f_st, w_c.data(), w_st, partials.data() + static_cast<int64_t>(s) * split_stride,
+                           acc_stride, H, W, OC, kc_l, true);
+                acc_art.fn(f_c.data(), f_st, w_c.data(), w_st, seq_acc.data(), acc_stride, H, W, OC, kc_l, s == 0);
+                k_off += kc_l;
+            }
+            for (int64_t h = 0; h < H; ++h) {
+                fin_art.fn(partials.data() + h * acc_stride[0], { acc_stride[1], acc_stride[2] }, split_stride,
+                           static_cast<int64_t>(splits.size()), nullptr, { 0, 0 }, got_split.data() + h * W * OC,
+                           { mb * OC * 4, OC * 4 }, W, OC, 0, 0, &ep);
+                fin_art.fn(seq_acc.data() + h * acc_stride[0], { acc_stride[1], acc_stride[2] }, 0, 1, nullptr,
+                           { 0, 0 }, got_seq.data() + h * W * OC, { mb * OC * 4, OC * 4 }, W, OC, 0, 0, &ep);
+            }
+        });
+
+        for (int64_t h = 0; h < H; ++h) {
+            for (int64_t w = 0; w < W; ++w) {
+                for (int64_t oc = 0; oc < OC; ++oc) {
+                    int32_t expected = cols_sum[oc];
+                    for (int64_t kh = 0; kh < 3; ++kh) {
+                        for (int64_t kw = 0; kw < 3; ++kw) {
+                            for (int64_t ic = 0; ic < IC; ++ic) {
+                                expected += static_cast<int32_t>(feat_nhwc[((h + kh) * iw + (w + kw)) * IC + ic]) *
+                                            static_cast<int32_t>(w_ohwi[((oc * 3 + kh) * 3 + kw) * IC + ic]);
+                            }
+                        }
+                    }
+                    EXPECT_EQ(got_split[(h * W + w) * OC + oc], expected)
+                        << "IME1 DirectConv INT8 SplitIC W=" << W << " h=" << h << " w=" << w << " oc=" << oc;
+                    EXPECT_EQ(got_seq[(h * W + w) * OC + oc], expected)
+                        << "IME1 DirectConv INT8 SeqIC W=" << W << " h=" << h << " w=" << w << " oc=" << oc;
+                }
+            }
+        }
+    }
+}
+#endif
+
 #if defined(SPACEMIT_SPEKERNEL_TEST_IME2)
 TEST(SpeDenseKChunkTest, Ime2Mmt4dAndDirectConvFp16AndInt8MatchUpstream) {
+    const auto       backend = spert::default_backend();
+    const auto       info    = spert::backend_info(backend);
+    SpineArchInfoDef arch_info{};
+    SpineCoreInfo::GetSpineCoreArchInfo(arch_info, static_cast<SpineCoreArchID>(info.core_arch_id));
+    if (!(arch_info.fields.core_ext_info.fields.ime & 2) || info.vlen != 128) {
+        GTEST_SKIP() << "Requires IME2 and VLEN=1024";
+    }
     // K3 A100 IME2 cores are managed by spert; execute IME2 instructions on a spert worker.
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());

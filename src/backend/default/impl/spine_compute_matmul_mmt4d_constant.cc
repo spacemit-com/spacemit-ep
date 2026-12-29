@@ -464,10 +464,8 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         const bool    tcm           = detail::CanUseDenseTcm(schedule_.tcm, shared, context->shared_buffer().size);
         auto *        a_buf =
             tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
-        auto * b_tcm    = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
-        auto * acc_tcm  = tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
-        auto * metadata = tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
-                                                                  scratch + schedule_.bias_offset;
+        auto * b_tcm   = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
+        auto * acc_tcm = tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
 
         const int64_t                total_mc          = CeilDivide(schedule_.m, config_.mb);
         const int64_t                total_nc          = CeilDivide(schedule_.n, config_.nb);
@@ -544,6 +542,11 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
         if (t_begin >= t_end) {
             return;
         }
+        // Re-acquire thread-local shared_buffer() after context->sync() in case the fiber migrated workers.
+        auto *     p2_shared = static_cast<uint8_t *>(context->shared_buffer().data);
+        const bool p2_tcm    = detail::CanUseDenseTcm(schedule_.tcm, p2_shared, context->shared_buffer().size);
+        auto *     metadata  = p2_tcm && schedule_.tcm.bias_offset >= 0 ? p2_shared + schedule_.tcm.bias_offset :
+                                                                          scratch + schedule_.bias_offset;
         epilogue_.CopyGroup(metadata, 0, inputs);
         const int64_t                out_row_stride = output_layout_.RowStride();
         const std::array<int64_t, 2> out_str        = { config_.mb * out_row_stride, out_row_stride };

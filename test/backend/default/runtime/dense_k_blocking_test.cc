@@ -236,6 +236,7 @@ TEST(DenseKBlocking, RooflineSelectsNoneSeqKAndSplitKAcrossTargets) {
         opts.element_bytes           = 2;
         opts.ops_per_mnk             = 2.0 * static_cast<double>(ow) * 9.0;
         opts.b_reuse_per_m_block     = detail::CeilDivide(ow, mb);
+        opts.allow_2d_grid           = true;
         opts.allow_a_cache           = true;
         opts.allow_seq_k             = true;
         opts.allow_split_k           = true;
@@ -259,10 +260,248 @@ TEST(DenseKBlocking, RooflineSelectsNoneSeqKAndSplitKAcrossTargets) {
     EXPECT_EQ(conv_14.k_mode, DenseKMode::SeqK);
     EXPECT_LT(conv_14.k_tile, 1024);
 
-    // 7x7 IC=1024 OC=64: small output (partials <= 512 KiB) + H=7 < 8 threads -> SplitIC!
-    const auto conv_7_oc64 = analyze_k3_direct(7, 7, 1024, 64, 8);
-    EXPECT_EQ(conv_7_oc64.k_mode, DenseKMode::SplitK);
-    EXPECT_GE(conv_7_oc64.split_k, 2);
+    // 7x7 IC=1024 OC=64 at t4 (intra-cluster barrier): small output + H=7 < 8 -> SplitIC!
+    const auto conv_7_oc64_t4 = analyze_k3_direct(7, 7, 1024, 64, 4);
+    EXPECT_EQ(conv_7_oc64_t4.k_mode, DenseKMode::SplitK);
+    EXPECT_GE(conv_7_oc64_t4.split_k, 2);
+
+    // 7x7 IC=2048 OC=64 at t8 (cross-cluster barrier): large IC amortizes 2-cluster sync -> SplitIC!
+    const auto conv_7_oc64_t8 = analyze_k3_direct(7, 7, 2048, 64, 8);
+    EXPECT_EQ(conv_7_oc64_t8.k_mode, DenseKMode::SplitK);
+    EXPECT_GE(conv_7_oc64_t8.split_k, 2);
+
+    // Regression guard (Bug 2): RepVGG 7x7 INT8 (IC=512, OC=512, t8) must NOT trigger cross-cluster SplitK.
+    {
+        constexpr int64_t mb = 16, nb = 32, kb = 16, ow = 7;
+        const int64_t     wt   = detail::CeilDivide(ow + 2, mb);
+        auto              a_sz = [=](int64_t mt, int64_t kt) {
+            return detail::Align((mt + 2) * wt * mb * detail::CeilDivide(kt, kb) * kb) + 4096;
+        };
+        auto b_sz = [=](int64_t nt, int64_t kt) {
+            return detail::Align(detail::CeilDivide(nt, nb) * nb * detail::CeilDivide(kt, kb) * kb * 9);
+        };
+        auto meta = [](int64_t, int64_t) {
+            return detail::Align(512 * 12);
+        };
+        DenseAnalysisOptions opts;
+        opts.element_bytes           = 1;
+        opts.ops_per_mnk             = 2.0 * static_cast<double>(ow) * 9.0;
+        opts.b_reuse_per_m_block     = detail::CeilDivide(ow, mb);
+        opts.allow_seq_k             = true;
+        opts.allow_split_k           = true;
+        opts.acc_tile_bytes          = 2048;
+        opts.acc_tiles_per_m_block   = detail::CeilDivide(ow, mb);
+        opts.split_k_partials_budget = 512 * 1024;
+        opts.k_align                 = kb;
+        MatMulTileAnalysis analysis(7, 512, 512, 8, a_sz, b_sz, 384 * 1024, SpineCoreArchID::CoreArchA100, meta, {},
+                                    opts);
+        MatMulTileConfig   cfg{ 1, nb, kb, 1, 1, 1, DenseKMode::None, false };
+        analysis.BestTileConfig(cfg);
+        EXPECT_NE(cfg.k_mode, DenseKMode::SplitK);
+    }
+
+    // Regression guard (Bug 2): Inception-v3 1x1 INT8 (M=64, OC=320, K=2048, t8) must stay None.
+    {
+        constexpr int64_t mb = 16, nb = 32, kb = 16;
+        auto              a_sz = [=](int64_t mt, int64_t kt) {
+            return detail::Align(mt * detail::CeilDivide(kt, kb) * kb);
+        };
+        auto b_sz = [=](int64_t nt, int64_t kt) {
+            return detail::Align(detail::CeilDivide(nt, nb) * nb * detail::CeilDivide(kt, kb) * kb);
+        };
+        auto meta = [](int64_t, int64_t) {
+            return detail::Align(320 * 12);
+        };
+        DenseAnalysisOptions opts;
+        opts.element_bytes           = 1;
+        opts.allow_2d_grid           = true;
+        opts.allow_a_cache           = true;
+        opts.allow_seq_k             = true;
+        opts.allow_split_k           = true;
+        opts.acc_tile_bytes          = 2048;
+        opts.split_k_partials_budget = 4 * 1024 * 1024;
+        opts.k_align                 = kb;
+        MatMulTileAnalysis analysis(64, 320, 2048, 8, a_sz, b_sz, 384 * 1024, SpineCoreArchID::CoreArchA100, meta, {},
+                                    opts);
+        MatMulTileConfig   cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
+        analysis.BestTileConfig(cfg);
+        EXPECT_EQ(cfg.k_mode, DenseKMode::None);
+    }
+
+    // Regression guard (Bug 1): Inception-v3 1x7 FP16 with L2-resident OutLoop im2col stays None at t1.
+    {
+        constexpr int64_t mb = 16, nb = 32, kb = 8;
+        auto              a_sz = [=](int64_t mt, int64_t kt) {
+            return detail::Align(mt * detail::CeilDivide(kt, kb) * kb * 2);
+        };
+        auto b_sz = [=](int64_t nt, int64_t kt) {
+            return detail::Align(detail::CeilDivide(nt, nb) * nb * detail::CeilDivide(kt, kb) * kb * 2);
+        };
+        auto meta = [](int64_t, int64_t) {
+            return detail::Align(192 * 4);
+        };
+        DenseAnalysisOptions opts;
+        opts.element_bytes           = 2;
+        opts.with_im2col             = true;
+        opts.fused_im2col_kslice     = true;
+        opts.allow_2d_grid           = true;
+        opts.allow_a_cache           = true;
+        opts.allow_seq_k             = true;
+        opts.allow_split_k           = false;
+        opts.acc_tile_bytes          = 2048;
+        opts.split_k_partials_budget = 4 * 1024 * 1024;
+        opts.k_align                 = kb;
+        MatMulTileAnalysis analysis(289, 192, 1344, 1, a_sz, b_sz, 384 * 1024, SpineCoreArchID::CoreArchA100, meta, {},
+                                    opts);
+        MatMulTileConfig   cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
+        analysis.BestTileConfig(cfg);
+        EXPECT_EQ(cfg.k_mode, DenseKMode::None);
+    }
+
+    // Unified K1 A60 (128 KiB TCM, 4 cores, IME1 m8n16k8, acc_tile_bytes=512):
+    // MMT4D INT8 selects None for small K, SeqK for large K/M, SplitK for large K + tiny M/N;
+    // DirectConv 3x3 s1 INT8 selects SeqIC when B overflows 128 KiB TCM.
+    {
+        constexpr int64_t mb = 8, nb = 16, kb = 8;
+        auto              a_sz = [=](int64_t mt, int64_t kt) {
+            return detail::Align(mt * detail::CeilDivide(kt, kb) * kb);
+        };
+        auto b_sz = [=](int64_t nt, int64_t kt) {
+            return detail::Align(detail::CeilDivide(nt, nb) * nb * detail::CeilDivide(kt, kb) * kb);
+        };
+        auto meta = [](int64_t, int64_t) {
+            return detail::Align(256 * 12);
+        };
+        auto run_k1_mm = [&](int64_t m, int64_t n, int64_t k) {
+            DenseAnalysisOptions opts;
+            opts.element_bytes           = 1;
+            opts.allow_2d_grid           = true;
+            opts.allow_a_cache           = true;
+            opts.allow_seq_k             = true;
+            opts.allow_split_k           = true;
+            opts.acc_tile_bytes          = 512;
+            opts.split_k_partials_budget = 4 * 1024 * 1024;
+            opts.k_align                 = kb;
+            MatMulTileAnalysis analysis(m, n, k, 4, a_sz, b_sz, 128 * 1024, SpineCoreArchID::CoreArchA60, meta, {},
+                                        opts);
+            MatMulTileConfig   cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
+            analysis.BestTileConfig(cfg);
+            return cfg;
+        };
+        EXPECT_EQ(run_k1_mm(64, 128, 256).k_mode, DenseKMode::None);
+        const auto k1_seq = run_k1_mm(128, 256, 8192);
+        EXPECT_EQ(k1_seq.k_mode, DenseKMode::SeqK);
+        EXPECT_LT(k1_seq.k_tile, 8192);
+        const auto k1_split = run_k1_mm(8, 16, 4096);
+        EXPECT_EQ(k1_split.k_mode, DenseKMode::SplitK);
+        EXPECT_GE(k1_split.split_k, 2);
+
+        // K1 A60 DirectConv 3x3 s1 INT8 (14x14, IC=1024, OC=256): b_panel = 144 KiB > 128 KiB TCM -> SeqIC!
+        const int64_t wt    = detail::CeilDivide(14 + 2, mb);
+        auto          da_sz = [=](int64_t mt, int64_t kt) {
+            return detail::Align((mt + 2) * wt * mb * detail::CeilDivide(kt, kb) * kb) + 4096;
+        };
+        auto db_sz = [=](int64_t nt, int64_t kt) {
+            return detail::Align(detail::CeilDivide(nt, nb) * nb * detail::CeilDivide(kt, kb) * kb * 9);
+        };
+        DenseAnalysisOptions dopts;
+        dopts.element_bytes           = 1;
+        dopts.ops_per_mnk             = 2.0 * 14.0 * 9.0;
+        dopts.b_reuse_per_m_block     = detail::CeilDivide(14, mb);
+        dopts.allow_seq_k             = true;
+        dopts.allow_split_k           = true;
+        dopts.acc_tile_bytes          = 512;
+        dopts.acc_tiles_per_m_block   = detail::CeilDivide(14, mb);
+        dopts.split_k_partials_budget = 512 * 1024;
+        dopts.k_align                 = kb;
+        MatMulTileAnalysis d_analysis(14, 256, 1024, 4, da_sz, db_sz, 128 * 1024, SpineCoreArchID::CoreArchA60, meta,
+                                      {}, dopts);
+        MatMulTileConfig   d_cfg{ 1, nb, kb, 1, 1, 1, DenseKMode::None, false };
+        d_analysis.BestTileConfig(d_cfg);
+        EXPECT_EQ(d_cfg.k_mode, DenseKMode::SeqK);
+        EXPECT_LT(d_cfg.k_tile, 1024);
+
+        // Regression guards (K1 RVV FP16):
+        // - ViT-B/16 FFN (197x768x3072, non-im2col) stays None at both t1 and t4 (avoids strided A repack overhead).
+        // - RepVGG 3x3s1 (196x192x1728, fused im2col K-slice) selects SeqK (not SplitK) at t4.
+        auto a_f16 = [=](int64_t mt, int64_t kt) {
+            return detail::Align(mt * detail::CeilDivide(kt, kb) * kb * 2);
+        };
+        auto b_f16 = [=](int64_t nt, int64_t kt) {
+            return detail::Align(detail::CeilDivide(nt, nb) * nb * detail::CeilDivide(kt, kb) * kb * 2);
+        };
+        auto meta_f16 = [](int64_t, int64_t) {
+            return detail::Align(768 * 4);
+        };
+        for (const int64_t th : { int64_t{ 1 }, int64_t{ 4 } }) {
+            DenseAnalysisOptions vit_opts;
+            vit_opts.element_bytes           = 2;
+            vit_opts.allow_2d_grid           = true;
+            vit_opts.allow_a_cache           = true;
+            vit_opts.allow_shared_packed_a   = true;
+            vit_opts.allow_seq_k             = true;
+            vit_opts.allow_split_k           = true;
+            vit_opts.acc_tile_bytes          = 512;
+            vit_opts.split_k_partials_budget = 4 * 1024 * 1024;
+            vit_opts.k_align                 = kb;
+            MatMulTileAnalysis vit_an(197, 768, 3072, th, a_f16, b_f16, 128 * 1024, SpineCoreArchID::CoreArchA60,
+                                      meta_f16, {}, vit_opts);
+            MatMulTileConfig   vit_cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
+            vit_an.BestTileConfig(vit_cfg);
+            EXPECT_EQ(vit_cfg.k_mode, DenseKMode::None);
+        }
+        {
+            DenseAnalysisOptions rep_opts;
+            rep_opts.element_bytes           = 2;
+            rep_opts.with_im2col             = true;
+            rep_opts.fused_im2col_kslice     = true;
+            rep_opts.allow_2d_grid           = true;
+            rep_opts.allow_a_cache           = true;
+            rep_opts.allow_seq_k             = true;
+            rep_opts.allow_split_k           = true;
+            rep_opts.acc_tile_bytes          = 512;
+            rep_opts.split_k_partials_budget = 4 * 1024 * 1024;
+            rep_opts.k_align                 = kb;
+            MatMulTileAnalysis rep_an(196, 192, 1728, 4, a_f16, b_f16, 128 * 1024, SpineCoreArchID::CoreArchA60,
+                                      meta_f16, {}, rep_opts);
+            MatMulTileConfig   rep_cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
+            rep_an.BestTileConfig(rep_cfg);
+            EXPECT_EQ(rep_cfg.k_mode, DenseKMode::SeqK);
+        }
+    }
+
+    // Regression guards (K3 A100 FP16):
+    // - EfficientNetV2-S SE (M=1, N=64, K=1536, t4) stays None (2-phase SplitK barrier > op latency).
+    // - YOLOv6s 3x3s1 DirectConv (20x20, IC=512, OC=512, t8) selects SeqK with full-TCM kt <= 64.
+    {
+        constexpr int64_t mb = 16, nb = 32, kb = 8;
+        auto              a_f16 = [=](int64_t mt, int64_t kt) {
+            return detail::Align(mt * detail::CeilDivide(kt, kb) * kb * 2);
+        };
+        auto b_f16 = [=](int64_t nt, int64_t kt) {
+            return detail::Align(detail::CeilDivide(nt, nb) * nb * detail::CeilDivide(kt, kb) * kb * 2);
+        };
+        DenseAnalysisOptions se_opts;
+        se_opts.element_bytes           = 2;
+        se_opts.allow_2d_grid           = true;
+        se_opts.allow_a_cache           = true;
+        se_opts.allow_shared_packed_a   = true;
+        se_opts.allow_seq_k             = true;
+        se_opts.allow_split_k           = true;
+        se_opts.acc_tile_bytes          = 2048;
+        se_opts.split_k_partials_budget = 4 * 1024 * 1024;
+        se_opts.k_align                 = kb;
+        MatMulTileAnalysis se_an(
+            1, 64, 1536, 4, a_f16, b_f16, 384 * 1024, SpineCoreArchID::CoreArchA100,
+            [](int64_t, int64_t) { return int64_t{ 0 }; }, {}, se_opts);
+        MatMulTileConfig se_cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
+        se_an.BestTileConfig(se_cfg);
+        EXPECT_EQ(se_cfg.k_mode, DenseKMode::None);
+
+        const auto yolo_direct = analyze_k3_direct(20, 20, 512, 512, 8);
+        EXPECT_EQ(yolo_direct.k_mode, DenseKMode::SeqK);
+        EXPECT_LE(yolo_direct.k_tile, 64);
+    }
 
     // 3. P0-8 / P0-9: Non-hardware-TCM target (K3 X100) never copies B into cacheable scratch
     // (b_offset == -1), and shrunk TCM cleanly falls back to DDR (-1) without overlap.
@@ -710,9 +949,10 @@ TEST(DenseKBlocking, RuntimeMatMulAutoMatchesForcedNoneAndPreservesK0) {
 TEST(DenseKBlocking, ConvMmt4dFusedKSlice1x1AndGroupsMatchForcedNone) {
     using namespace core::dtype;
 
-    // 1. 3x3 dilated (d=2) Conv2D with K = 9 * 256 = 2304 -> Fused 2D K-Slice with 0 full-matrix im2col!
+    // 1. 3x3 dilated (d=2) Conv2D with K = 9 * 384 = 3456 (1.77 MiB im2col > 1 MiB L2,
+    //    multi-N grid triggers OutLoop im2col in None) -> Fused 2D K-Slice with 0 full-matrix im2col!
     {
-        constexpr int64_t H = 6, W = 6, IC = 256, OC = 64;
+        constexpr int64_t H = 16, W = 16, IC = 384, OC = 192;
         auto              make_graph = [&]() {
             GraphBuilder builder("conv_dil_f16");
             TensorMap    inits;
@@ -749,6 +989,30 @@ TEST(DenseKBlocking, ConvMmt4dFusedKSlice1x1AndGroupsMatchForcedNone) {
         }
         ExpectTensorNear(auto_res.outputs.at("y"), kFloat16, { 1, H, W, OC }, Values(baseline.outputs.at("y")), 3e-2,
                          1e-2);
+    }
+
+    // 1b. Regression guard (Bug 1): stem Conv with icg < kb (e.g. YOLOv5n 6x6 s=2 IC=3) stays None.
+    {
+        constexpr int64_t H = 32, W = 32, IC = 3, OC = 16;
+        GraphBuilder      builder("conv_stem_ic3_f16");
+        TensorMap         inits;
+        builder.AddInput("x", { 1, H, W, IC }, kFloat16);
+        AddInitializer(builder, inits, "w", kFloat16, { OC, IC, 6, 6 },
+                       DeterministicValues(OC * IC * 36, 0.03125, 13, 6, 19));
+        AddInitializer(builder, inits, "b", kFloat16, { OC }, DeterministicValues(OC, 0.125, 9, 4, 20));
+        builder.AddOutput("y", { 1, H / 2, W / 2, OC }, kFloat16);
+        auto & conv     = builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", Dims{ 6, 6 });
+        conv.AddAttribute("strides", Dims{ 2, 2 });
+        conv.AddAttribute("pads", Dims{ 2, 2, 2, 2 });
+        const TensorMap frame{
+            { "x", MakeTensor(kFloat16, { 1, H, W, IC }, DeterministicValues(H * W * IC, 0.03125, 15, 7, 21)) }
+        };
+        ScopedKBlockingToggle on(true);
+        const auto            res = RunAndInspect(builder.Build(), frame, inits, 4, "conv_nd_mmt4d");
+        EXPECT_EQ(res.schedule.k_mode, static_cast<uint8_t>(DenseKMode::None));
+        EXPECT_FALSE(res.schedule.fused_im2col_kslice);
     }
 
     // 2. 1x1 large-IC Conv2D (IC=2048, OC=64, H=4, W=4) FP16 + groups=2 verification!
@@ -886,7 +1150,10 @@ TEST(DenseKBlocking, ContextNullFallbackAndWorkspaceCanaryIntegrity) {
             if (op.DispatchName().find(dispatch_substr) == std::string::npos) {
                 continue;
             }
-            found            = true;
+            found = true;
+            ASSERT_NE(op.DebugDispatch(), nullptr);
+            EXPECT_NE(op.DebugDispatch()->DebugDenseSchedule().k_mode, static_cast<uint8_t>(DenseKMode::None))
+                << "expected K-blocked schedule for null-context fallback: " << op.DispatchName();
             // Clear the operator's output tensor before context-free replay.
             auto & op_out    = op.GetOutput(0);
             size_t op_out_sz = 1;
@@ -931,9 +1198,9 @@ TEST(DenseKBlocking, ContextNullFallbackAndWorkspaceCanaryIntegrity) {
         EXPECT_TRUE(found) << "missing dispatch matching: " << dispatch_substr;
     };
 
-    // 1. ConstantMatMul FP16 large-K (SplitK / SeqK -> context == nullptr).
+    // 1. ConstantMatMul FP16 large-K (M=8, N=32 <= 2 MN tiles -> SplitK on all targets -> context == nullptr).
     {
-        constexpr int64_t M = 16, K = 4096, N = 64;
+        constexpr int64_t M = 8, K = 4096, N = 32;
         GraphBuilder      b("null_ctx_const_mm");
         TensorMap         inits;
         b.AddInput("x", { M, K }, kFloat16);
@@ -962,9 +1229,9 @@ TEST(DenseKBlocking, ContextNullFallbackAndWorkspaceCanaryIntegrity) {
         verify_null_context_and_canary(b.Build(), frame, inits, 4, "matmul_mmt4d");
     }
 
-    // 3. Conv-MMT4D Fused 2D K-Slice (3x3 d=2 -> context == nullptr).
+    // 3. Conv-MMT4D Fused 2D K-Slice (3x3 d=2, 1.77 MiB im2col > L2 -> context == nullptr).
     {
-        constexpr int64_t H = 6, W = 6, IC = 256, OC = 64;
+        constexpr int64_t H = 16, W = 16, IC = 384, OC = 192;
         GraphBuilder      b("null_ctx_conv_mmt4d");
         TensorMap         inits;
         b.AddInput("x", { 1, H, W, IC }, kFloat16);
@@ -981,9 +1248,9 @@ TEST(DenseKBlocking, ContextNullFallbackAndWorkspaceCanaryIntegrity) {
         verify_null_context_and_canary(b.Build(), frame, inits, 4, "conv_nd_mmt4d");
     }
 
-    // 4. 3x3 s1 large-IC Conv2D (DirectConv2D on K3 A100, Conv-MMT4D on host -> context == nullptr).
+    // 4. 3x3 s1 large-IC Conv2D (DirectConv2D on K3 A100, Fused 2D K-Slice on K1/X100/host -> context == nullptr).
     {
-        constexpr int64_t H = 4, W = 7, IC = 512, OC = 64;
+        constexpr int64_t H = 8, W = 15, IC = 512, OC = 128;
         GraphBuilder      b("null_ctx_conv_3x3");
         TensorMap         inits;
         b.AddInput("x", { 1, H, W, IC }, kFloat16);
@@ -1115,9 +1382,9 @@ TEST(DenseKBlocking, QuantizedConvWithBinaryResidualAddAppliesResidualOnceUnderK
     ExpectTensorNear(auto_res.outputs.at("y"), kInt8, yshape, Values(baseline.outputs.at("y")), 0.0);
 
     // Authentic FP16 ConstantMatMul + Residual Add (`pd_op.matmul_mmt4d_constant_with_binary`)
-    // with large K = 4096: asserts dispatch == matmul_mmt4d_constant_with_binary, non-None K-blocking, and match!
+    // with large K = 6144 and small M/N (guaranteed SplitK across K1/K3/host).
     {
-        constexpr int64_t M = 16, K = 4096, N = 64;
+        constexpr int64_t M = 8, K = 6144, N = 32;
         auto              make_mm_add = [&]() {
             GraphBuilder b("matmul_add_f16");
             TensorMap    inits;
@@ -1190,7 +1457,7 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
 
     // 1. Dynamic shape A -> B -> A sequence on ConstantMatMul FP16 (asserts k_mode != None & cache consistency).
     {
-        constexpr int64_t K = 4096, N = 64;
+        constexpr int64_t K = 6144, N = 16;
         auto              make_graph = [&]() {
             GraphBuilder b("dyn_aba_f16");
             TensorMap    inits;
@@ -1201,9 +1468,9 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
             return std::make_pair(b.Build(), std::move(inits));
         };
         const std::vector<TensorMap> frames{
-            { { "x", MakeTensor(kFloat16, { 16, K }, DeterministicValues(16 * K, 0.03125, 17, 8, 52)) } },
-            { { "x", MakeTensor(kFloat16, { 64, K }, DeterministicValues(64 * K, 0.03125, 19, 9, 53)) } },
-            { { "x", MakeTensor(kFloat16, { 16, K }, DeterministicValues(16 * K, 0.03125, 13, 6, 54)) } },
+            { { "x", MakeTensor(kFloat16, { 8, K }, DeterministicValues(8 * K, 0.03125, 17, 8, 52)) } },
+            { { "x", MakeTensor(kFloat16, { 16, K }, DeterministicValues(16 * K, 0.03125, 19, 9, 53)) } },
+            { { "x", MakeTensor(kFloat16, { 8, K }, DeterministicValues(8 * K, 0.03125, 13, 6, 54)) } },
         };
         std::vector<TensorMap> base_seq;
         {
@@ -1257,7 +1524,7 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
 
     // 2. Same-shape rebind to a disjoint input/output buffer address on a live executor (asserts k_mode != None).
     {
-        constexpr int64_t M = 16, K = 4096, N = 64;
+        constexpr int64_t M = 8, K = 6144, N = 32;
         auto              make_graph = [&]() {
             GraphBuilder b("rebind_addr_f16");
             TensorMap    inits;
@@ -1319,7 +1586,7 @@ TEST(DenseKBlocking, DynamicShapesRebindAndPitchedViewsUnderKBlocking) {
 
     // 3. Non-compact pitched view into large-K ConstantMatMul FP16 (asserts physical stride == K+64 AND k_mode != None).
     {
-        constexpr int64_t M = 16, K = 4096, N = 64;
+        constexpr int64_t M = 8, K = 6144, N = 32;
         auto              make_graph = [&]() {
             GraphBuilder b("pitched_k_f16");
             TensorMap    inits;

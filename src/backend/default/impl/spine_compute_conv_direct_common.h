@@ -523,15 +523,8 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
             return;
         }
 
-        auto *     partials_base = static_cast<uint8_t *>(workspace);
-        auto *     scratch       = partials_base + schedule_.partials_bytes + worker_id * schedule_.worker_bytes;
-        auto *     shared        = static_cast<uint8_t *>(context->shared_buffer().data);
-        const bool tcm           = detail::CanUseDenseTcm(schedule_.tcm, shared, context->shared_buffer().size);
-        auto * a = tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
-        auto * b_tcm   = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
-        auto * acc_tcm = tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
-        auto * meta    = tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
-                                                                 scratch + schedule_.bias_offset;
+        auto * partials_base = static_cast<uint8_t *>(workspace);
+        auto * scratch       = partials_base + schedule_.partials_bytes + worker_id * schedule_.worker_bytes;
 
         const auto *                 weight_base       = static_cast<const uint8_t *>(detail::BufferData(inputs[1]));
         auto *                       pad               = detail::BufferData(inputs[5]);
@@ -549,13 +542,16 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
         const int64_t fin_begin    = detail::PartitionStart(total_row_nc, worker_id, worker_num);
         const int64_t fin_end      = detail::PartitionStart(total_row_nc, worker_id + 1, worker_num);
 
-        sk::spe_epilogue_params_t<float> epilogue{};
-        if (fin_begin < fin_end) {
-            ConfigureEpilogue(inputs, 0, meta, epilogue);
-        }
-
         const int64_t batches = output_layout_.shape[0];
         for (int64_t batch = 0; batch < batches; ++batch) {
+            // Re-acquire thread-local shared_buffer() at each phase boundary in case a fiber migrated across sync().
+            auto *     shared = static_cast<uint8_t *>(context->shared_buffer().data);
+            const bool tcm    = detail::CanUseDenseTcm(schedule_.tcm, shared, context->shared_buffer().size);
+            auto *     a =
+                tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
+            auto * b_tcm   = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
+            auto * acc_tcm = tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
+
             // Phase 1: Parallel IC-split accumulation into partials[k_tid].
             if (range.group_begin < 1 && range.m_begin < range.m_end && range.n_begin < range.n_end &&
                 range.k_begin < range.k_end) {
@@ -621,17 +617,25 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
             SPINE_EXPECT(context->sync() == spert::Status::Ok, "DirectConv SplitIC synchronization failed");
 
             // Phase 2: Parallel reduction + single-shot finalize across ALL workers.
-            for (int64_t t = fin_begin; t < fin_end; ++t) {
-                const int64_t hi      = t / nc_;
-                const int64_t nc_idx  = t % nc_;
-                const int64_t ni      = nc_idx * c.nb;
-                const int64_t nt      = std::min(c.nb, n_ - ni);
-                auto *        out_row = output_root + output_layout_.Offset(((batch * oh_ + hi) * ow_) * oc_ + ni);
-                selection_.kchunk.finalize(partials_base + hi * global_acc_stride[0] + nc_idx * tile_bytes,
-                                           { global_acc_stride[1], global_acc_stride[2] },
-                                           schedule_.partials_split_stride, schedule_.split_k, nullptr, { 0, 0 },
-                                           out_row, { c.mb * output_layout_.strides[2], output_layout_.strides[2] },
-                                           ow_, nt, 0, ni, &epilogue);
+            if (fin_begin < fin_end) {
+                auto *     p2_shared = static_cast<uint8_t *>(context->shared_buffer().data);
+                const bool p2_tcm    = detail::CanUseDenseTcm(schedule_.tcm, p2_shared, context->shared_buffer().size);
+                auto *     meta = p2_tcm && schedule_.tcm.bias_offset >= 0 ? p2_shared + schedule_.tcm.bias_offset :
+                                                                             scratch + schedule_.bias_offset;
+                sk::spe_epilogue_params_t<float> epilogue{};
+                ConfigureEpilogue(inputs, 0, meta, epilogue);
+                for (int64_t t = fin_begin; t < fin_end; ++t) {
+                    const int64_t hi      = t / nc_;
+                    const int64_t nc_idx  = t % nc_;
+                    const int64_t ni      = nc_idx * c.nb;
+                    const int64_t nt      = std::min(c.nb, n_ - ni);
+                    auto *        out_row = output_root + output_layout_.Offset(((batch * oh_ + hi) * ow_) * oc_ + ni);
+                    selection_.kchunk.finalize(partials_base + hi * global_acc_stride[0] + nc_idx * tile_bytes,
+                                               { global_acc_stride[1], global_acc_stride[2] },
+                                               schedule_.partials_split_stride, schedule_.split_k, nullptr, { 0, 0 },
+                                               out_row, { c.mb * output_layout_.strides[2], output_layout_.strides[2] },
+                                               ow_, nt, 0, ni, &epilogue);
+                }
             }
 
             if (batch + 1 < batches) {

@@ -329,8 +329,9 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         const bool   allow_a_cache       = input_layout_.Compact() && output_layout_.Compact() && residual_compact;
         const auto & active_kchunk       = with_im2col_ ? kchunk_2d_ : kchunk_1x1_;
         const bool   channels_contiguous = input_layout_.strides.back() == packed_.bytes;
-        const bool   can_k_block         = active_kchunk.available && m_ > 0 && packed_.k > config_.kb &&
-                                 (!with_im2col_ || (config_.kernel.size() == 2 && channels_contiguous));
+        const bool   can_k_block =
+            active_kchunk.available && m_ > 0 && packed_.k > config_.kb &&
+            (!with_im2col_ || (config_.kernel.size() == 2 && channels_contiguous && packed_.icg >= config_.kb));
         const bool uniform_splitk_m = output_layout_.Compact() && residual_compact &&
                                       (!with_im2col_ || output.shape[0] == 1 || (output_m_ % config_.mb) == 0);
 
@@ -736,10 +737,8 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         const bool    tcm           = detail::CanUseDenseTcm(schedule_.tcm, shared, context->shared_buffer().size);
         auto *        a_buf =
             tcm && schedule_.tcm.a_offset >= 0 ? shared + schedule_.tcm.a_offset : scratch + schedule_.a_offset;
-        auto * b_tcm    = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
-        auto * acc_tcm  = tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
-        auto * metadata = tcm && schedule_.tcm.bias_offset >= 0 ? shared + schedule_.tcm.bias_offset :
-                                                                  scratch + schedule_.bias_offset;
+        auto * b_tcm   = tcm && schedule_.tcm.b_offset >= 0 ? shared + schedule_.tcm.b_offset : nullptr;
+        auto * acc_tcm = tcm && schedule_.tcm.acc_offset >= 0 ? shared + schedule_.tcm.acc_offset : nullptr;
 
         const int64_t                total_mc          = CeilDivide(m_, config_.mb);
         const int64_t                total_nc          = CeilDivide(packed_.n, config_.nb);
@@ -815,6 +814,11 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         if (t_begin >= t_end) {
             return;
         }
+        // Re-acquire thread-local shared_buffer() after context->sync() in case the fiber migrated workers.
+        auto *     p2_shared = static_cast<uint8_t *>(context->shared_buffer().data);
+        const bool p2_tcm    = detail::CanUseDenseTcm(schedule_.tcm, p2_shared, context->shared_buffer().size);
+        auto *     metadata  = p2_tcm && schedule_.tcm.bias_offset >= 0 ? p2_shared + schedule_.tcm.bias_offset :
+                                                                          scratch + schedule_.bias_offset;
         epilogue_.CopyGroup(metadata, 0, inputs);
         const int64_t                out_row_stride = output_layout_.RowStride();
         const std::array<int64_t, 2> out_str        = { config_.mb * out_row_stride, out_row_stride };

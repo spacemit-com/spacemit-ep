@@ -372,11 +372,13 @@ bool SupportsDenseResidualAddEpilogue(int in_dtype, int out_dtype, size_t epilog
     using cinn::backends::SpeKernelDType;
     if (in_dtype == static_cast<int>(SpeKernelDType::kInt8)) {
         if (out_dtype == static_cast<int>(SpeKernelDType::kInt8)) {
-            return epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+            return epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT ||
+                   epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT;
         }
         if (out_dtype == static_cast<int>(SpeKernelDType::kFloat32) ||
             out_dtype == static_cast<int>(SpeKernelDType::kFloat16)) {
-            return epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
+            return epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT ||
+                   epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT;
         }
         return false;
     }

@@ -2162,6 +2162,46 @@ namespace ime1 {
 template <class V, class W, class Out, size_t epilogue_type>
 typename MvSignature<V, W>::type
 spe_mv_v2(V vec_view, W weight_view, const MvBias<W> * bias, Out * out, int64_t k, int64_t m, void * epilogue);
+
+template <typename lhs_type, typename rhs_type, typename acc_type>
+void spe_mmt4d_kchunk_acc(lhs_type               lhs,
+                          std::array<int64_t, 2> lhs_stride,
+                          rhs_type               rhs,
+                          std::array<int64_t, 2> rhs_stride,
+                          acc_type               acc,
+                          std::array<int64_t, 2> acc_tile_stride,
+                          int64_t                m,
+                          int64_t                n,
+                          int64_t                kc,
+                          bool                   init_zero);
+
+template <typename feature_type, typename weight_type, typename acc_type, size_t kh, size_t kw, size_t sh, size_t sw>
+void spe_direct_conv2d_kchunk_acc(feature_type           feature,
+                                  std::array<int64_t, 3> feature_stride,
+                                  weight_type            weight,
+                                  std::array<int64_t, 4> weight_stride,
+                                  acc_type               acc,
+                                  std::array<int64_t, 3> acc_tile_stride,
+                                  int64_t                h,
+                                  int64_t                w,
+                                  int64_t                n,
+                                  int64_t                kc,
+                                  bool                   init_zero);
+
+template <typename acc_type, typename out_type, size_t epilogue_type>
+void spe_dense_epilogue_finalize(acc_type                               acc_base,
+                                 std::array<int64_t, 2>                 acc_tile_stride,
+                                 int64_t                                split_stride,
+                                 int64_t                                split_count,
+                                 spekernel::spe_mmt4d_input_t<out_type> out_rhs,
+                                 std::array<int64_t, 2>                 out_rhs_stride,
+                                 out_type                               out,
+                                 std::array<int64_t, 2>                 out_stride,
+                                 int64_t                                m,
+                                 int64_t                                n,
+                                 int64_t                                m_start,
+                                 int64_t                                n_start,
+                                 const void *                           epilogue);
 }  // namespace ime1
 
 namespace ime2 {

@@ -28,6 +28,789 @@ constexpr bool HasFlag(size_t mask, spe_epilogue_type flag) {
     return (mask & (size_t{ 1 } << static_cast<size_t>(flag))) != 0;
 }
 
+// Hand-scheduled VLEN=256 (e32m2 == 16) FP32 m8n16k8 K-chunk accumulation kernel
+// mirroring upstream TRANSB_COMPUTE_FP32_M8N16K8 (double-buffered B in v16..v30,
+// interleaved flw/vfmacc to hide load-to-use latency on in-order K1 X60/A60).
+inline void Mmt4dKChunkAccF32M8N16K8Vlen256(const float * lhs,
+                                            const float * rhs,
+                                            float *       acc,
+                                            int64_t       kc,
+                                            bool          init_zero) {
+    const int64_t init_z = init_zero ? 1 : 0;
+    const void *  a      = lhs;
+    const void *  b      = rhs;
+    int64_t       k_rem  = kc;
+    __asm__ volatile(
+        // clang-format off
+        "bnez           %[INITZ], 1f                                \n\t"
+        "vsetvli        t0, zero, e32, m8, ta, ma                   \n\t"
+        "vle32.v        v0, (%[ACC])                                \n\t"
+        "addi           t0, %[ACC], 256                             \n\t"
+        "vle32.v        v8, (t0)                                    \n\t"
+        "j              2f                                          \n\t"
+        "1:                                                         \n\t"
+        "vsetvli        t0, zero, e32, m8, ta, ma                   \n\t"
+        "vxor.vv        v0, v0, v0                                  \n\t"
+        "vxor.vv        v8, v8, v8                                  \n\t"
+        "2:                                                         \n\t"
+        "vsetvli        t0, zero, e32, m2, ta, ma                   \n\t"
+        "vle32.v        v16, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v18, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v20, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v22, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "flw            ft0,   0(%[A])                              \n\t"
+        "flw            ft1,  32(%[A])                              \n\t"
+        "flw            ft2,  64(%[A])                              \n\t"
+        "flw            ft3,  96(%[A])                              \n\t"
+        "flw            ft4, 128(%[A])                              \n\t"
+        "flw            ft5, 160(%[A])                              \n\t"
+        "flw            ft6, 192(%[A])                              \n\t"
+        "flw            ft7, 224(%[A])                              \n\t"
+        "addi           %[KC], %[KC], -1                            \n\t"
+        "blez           %[KC], 4f                                   \n\t"
+        "3:                                                         \n\t"
+        "flw            fa0,   4(%[A])                              \n\t"
+        "vfmacc.vf      v0,  ft0, v16                               \n\t"
+        "flw            fa1,  36(%[A])                              \n\t"
+        "vfmacc.vf      v2,  ft1, v16                               \n\t"
+        "flw            fa2,  68(%[A])                              \n\t"
+        "vfmacc.vf      v4,  ft2, v16                               \n\t"
+        "flw            fa3, 100(%[A])                              \n\t"
+        "vfmacc.vf      v6,  ft3, v16                               \n\t"
+        "flw            fa4, 132(%[A])                              \n\t"
+        "vfmacc.vf      v8,  ft4, v16                               \n\t"
+        "flw            fa5, 164(%[A])                              \n\t"
+        "vfmacc.vf      v10, ft5, v16                               \n\t"
+        "flw            fa6, 196(%[A])                              \n\t"
+        "vfmacc.vf      v12, ft6, v16                               \n\t"
+        "flw            fa7, 228(%[A])                              \n\t"
+        "vfmacc.vf      v14, ft7, v16                               \n\t"
+        "flw            ft0,   8(%[A])                              \n\t"
+        "vfmacc.vf      v0,  fa0, v18                               \n\t"
+        "flw            ft1,  40(%[A])                              \n\t"
+        "vfmacc.vf      v2,  fa1, v18                               \n\t"
+        "flw            ft2,  72(%[A])                              \n\t"
+        "vfmacc.vf      v4,  fa2, v18                               \n\t"
+        "flw            ft3, 104(%[A])                              \n\t"
+        "vfmacc.vf      v6,  fa3, v18                               \n\t"
+        "flw            ft4, 136(%[A])                              \n\t"
+        "vfmacc.vf      v8,  fa4, v18                               \n\t"
+        "flw            ft5, 168(%[A])                              \n\t"
+        "vfmacc.vf      v10, fa5, v18                               \n\t"
+        "flw            ft6, 200(%[A])                              \n\t"
+        "vfmacc.vf      v12, fa6, v18                               \n\t"
+        "flw            ft7, 232(%[A])                              \n\t"
+        "vfmacc.vf      v14, fa7, v18                               \n\t"
+        "vle32.v        v24, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v26, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v28, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v30, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "flw            fa0,  12(%[A])                              \n\t"
+        "vfmacc.vf      v0,  ft0, v20                               \n\t"
+        "flw            fa1,  44(%[A])                              \n\t"
+        "vfmacc.vf      v2,  ft1, v20                               \n\t"
+        "flw            fa2,  76(%[A])                              \n\t"
+        "vfmacc.vf      v4,  ft2, v20                               \n\t"
+        "flw            fa3, 108(%[A])                              \n\t"
+        "vfmacc.vf      v6,  ft3, v20                               \n\t"
+        "flw            fa4, 140(%[A])                              \n\t"
+        "vfmacc.vf      v8,  ft4, v20                               \n\t"
+        "flw            fa5, 172(%[A])                              \n\t"
+        "vfmacc.vf      v10, ft5, v20                               \n\t"
+        "flw            fa6, 204(%[A])                              \n\t"
+        "vfmacc.vf      v12, ft6, v20                               \n\t"
+        "flw            fa7, 236(%[A])                              \n\t"
+        "vfmacc.vf      v14, ft7, v20                               \n\t"
+        "flw            ft0,  16(%[A])                              \n\t"
+        "vfmacc.vf      v0,  fa0, v22                               \n\t"
+        "flw            ft1,  48(%[A])                              \n\t"
+        "vfmacc.vf      v2,  fa1, v22                               \n\t"
+        "flw            ft2,  80(%[A])                              \n\t"
+        "vfmacc.vf      v4,  fa2, v22                               \n\t"
+        "flw            ft3, 112(%[A])                              \n\t"
+        "vfmacc.vf      v6,  fa3, v22                               \n\t"
+        "flw            ft4, 144(%[A])                              \n\t"
+        "vfmacc.vf      v8,  fa4, v22                               \n\t"
+        "flw            ft5, 176(%[A])                              \n\t"
+        "vfmacc.vf      v10, fa5, v22                               \n\t"
+        "flw            ft6, 208(%[A])                              \n\t"
+        "vfmacc.vf      v12, fa6, v22                               \n\t"
+        "flw            ft7, 240(%[A])                              \n\t"
+        "vfmacc.vf      v14, fa7, v22                               \n\t"
+        "flw            fa0,  20(%[A])                              \n\t"
+        "vfmacc.vf      v0,  ft0, v24                               \n\t"
+        "flw            fa1,  52(%[A])                              \n\t"
+        "vfmacc.vf      v2,  ft1, v24                               \n\t"
+        "flw            fa2,  84(%[A])                              \n\t"
+        "vfmacc.vf      v4,  ft2, v24                               \n\t"
+        "flw            fa3, 116(%[A])                              \n\t"
+        "vfmacc.vf      v6,  ft3, v24                               \n\t"
+        "flw            fa4, 148(%[A])                              \n\t"
+        "vfmacc.vf      v8,  ft4, v24                               \n\t"
+        "flw            fa5, 180(%[A])                              \n\t"
+        "vfmacc.vf      v10, ft5, v24                               \n\t"
+        "flw            fa6, 212(%[A])                              \n\t"
+        "vfmacc.vf      v12, ft6, v24                               \n\t"
+        "flw            fa7, 244(%[A])                              \n\t"
+        "vfmacc.vf      v14, ft7, v24                               \n\t"
+        "flw            ft0,  24(%[A])                              \n\t"
+        "vfmacc.vf      v0,  fa0, v26                               \n\t"
+        "flw            ft1,  56(%[A])                              \n\t"
+        "vfmacc.vf      v2,  fa1, v26                               \n\t"
+        "flw            ft2,  88(%[A])                              \n\t"
+        "vfmacc.vf      v4,  fa2, v26                               \n\t"
+        "flw            ft3, 120(%[A])                              \n\t"
+        "vfmacc.vf      v6,  fa3, v26                               \n\t"
+        "flw            ft4, 152(%[A])                              \n\t"
+        "vfmacc.vf      v8,  fa4, v26                               \n\t"
+        "flw            ft5, 184(%[A])                              \n\t"
+        "vfmacc.vf      v10, fa5, v26                               \n\t"
+        "flw            ft6, 216(%[A])                              \n\t"
+        "vfmacc.vf      v12, fa6, v26                               \n\t"
+        "flw            ft7, 248(%[A])                              \n\t"
+        "vfmacc.vf      v14, fa7, v26                               \n\t"
+        "vle32.v        v16, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v18, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v20, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v22, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "flw            fa0,  28(%[A])                              \n\t"
+        "vfmacc.vf      v0,  ft0, v28                               \n\t"
+        "flw            fa1,  60(%[A])                              \n\t"
+        "vfmacc.vf      v2,  ft1, v28                               \n\t"
+        "flw            fa2,  92(%[A])                              \n\t"
+        "vfmacc.vf      v4,  ft2, v28                               \n\t"
+        "flw            fa3, 124(%[A])                              \n\t"
+        "vfmacc.vf      v6,  ft3, v28                               \n\t"
+        "flw            fa4, 156(%[A])                              \n\t"
+        "vfmacc.vf      v8,  ft4, v28                               \n\t"
+        "flw            fa5, 188(%[A])                              \n\t"
+        "vfmacc.vf      v10, ft5, v28                               \n\t"
+        "flw            fa6, 220(%[A])                              \n\t"
+        "vfmacc.vf      v12, ft6, v28                               \n\t"
+        "flw            fa7, 252(%[A])                              \n\t"
+        "vfmacc.vf      v14, ft7, v28                               \n\t"
+        "addi           %[A], %[A], 256                             \n\t"
+        "flw            ft0,   0(%[A])                              \n\t"
+        "vfmacc.vf      v0,  fa0, v30                               \n\t"
+        "flw            ft1,  32(%[A])                              \n\t"
+        "vfmacc.vf      v2,  fa1, v30                               \n\t"
+        "flw            ft2,  64(%[A])                              \n\t"
+        "vfmacc.vf      v4,  fa2, v30                               \n\t"
+        "flw            ft3,  96(%[A])                              \n\t"
+        "vfmacc.vf      v6,  fa3, v30                               \n\t"
+        "flw            ft4, 128(%[A])                              \n\t"
+        "vfmacc.vf      v8,  fa4, v30                               \n\t"
+        "flw            ft5, 160(%[A])                              \n\t"
+        "vfmacc.vf      v10, fa5, v30                               \n\t"
+        "flw            ft6, 192(%[A])                              \n\t"
+        "vfmacc.vf      v12, fa6, v30                               \n\t"
+        "flw            ft7, 224(%[A])                              \n\t"
+        "vfmacc.vf      v14, fa7, v30                               \n\t"
+        "addi           %[KC], %[KC], -1                            \n\t"
+        "bgtz           %[KC], 3b                                   \n\t"
+        "4:                                                         \n\t"
+        "flw            fa0,   4(%[A])                              \n\t"
+        "vfmacc.vf      v0,  ft0, v16                               \n\t"
+        "flw            fa1,  36(%[A])                              \n\t"
+        "vfmacc.vf      v2,  ft1, v16                               \n\t"
+        "flw            fa2,  68(%[A])                              \n\t"
+        "vfmacc.vf      v4,  ft2, v16                               \n\t"
+        "flw            fa3, 100(%[A])                              \n\t"
+        "vfmacc.vf      v6,  ft3, v16                               \n\t"
+        "flw            fa4, 132(%[A])                              \n\t"
+        "vfmacc.vf      v8,  ft4, v16                               \n\t"
+        "flw            fa5, 164(%[A])                              \n\t"
+        "vfmacc.vf      v10, ft5, v16                               \n\t"
+        "flw            fa6, 196(%[A])                              \n\t"
+        "vfmacc.vf      v12, ft6, v16                               \n\t"
+        "flw            fa7, 228(%[A])                              \n\t"
+        "vfmacc.vf      v14, ft7, v16                               \n\t"
+        "flw            ft0,   8(%[A])                              \n\t"
+        "vfmacc.vf      v0,  fa0, v18                               \n\t"
+        "flw            ft1,  40(%[A])                              \n\t"
+        "vfmacc.vf      v2,  fa1, v18                               \n\t"
+        "flw            ft2,  72(%[A])                              \n\t"
+        "vfmacc.vf      v4,  fa2, v18                               \n\t"
+        "flw            ft3, 104(%[A])                              \n\t"
+        "vfmacc.vf      v6,  fa3, v18                               \n\t"
+        "flw            ft4, 136(%[A])                              \n\t"
+        "vfmacc.vf      v8,  fa4, v18                               \n\t"
+        "flw            ft5, 168(%[A])                              \n\t"
+        "vfmacc.vf      v10, fa5, v18                               \n\t"
+        "flw            ft6, 200(%[A])                              \n\t"
+        "vfmacc.vf      v12, fa6, v18                               \n\t"
+        "flw            ft7, 232(%[A])                              \n\t"
+        "vfmacc.vf      v14, fa7, v18                               \n\t"
+        "vle32.v        v24, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v26, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v28, (%[B])                                 \n\t"
+        "addi           %[B], %[B], 64                              \n\t"
+        "vle32.v        v30, (%[B])                                 \n\t"
+        "flw            fa0,  12(%[A])                              \n\t"
+        "vfmacc.vf      v0,  ft0, v20                               \n\t"
+        "flw            fa1,  44(%[A])                              \n\t"
+        "vfmacc.vf      v2,  ft1, v20                               \n\t"
+        "flw            fa2,  76(%[A])                              \n\t"
+        "vfmacc.vf      v4,  ft2, v20                               \n\t"
+        "flw            fa3, 108(%[A])                              \n\t"
+        "vfmacc.vf      v6,  ft3, v20                               \n\t"
+        "flw            fa4, 140(%[A])                              \n\t"
+        "vfmacc.vf      v8,  ft4, v20                               \n\t"
+        "flw            fa5, 172(%[A])                              \n\t"
+        "vfmacc.vf      v10, ft5, v20                               \n\t"
+        "flw            fa6, 204(%[A])                              \n\t"
+        "vfmacc.vf      v12, ft6, v20                               \n\t"
+        "flw            fa7, 236(%[A])                              \n\t"
+        "vfmacc.vf      v14, ft7, v20                               \n\t"
+        "flw            ft0,  16(%[A])                              \n\t"
+        "vfmacc.vf      v0,  fa0, v22                               \n\t"
+        "flw            ft1,  48(%[A])                              \n\t"
+        "vfmacc.vf      v2,  fa1, v22                               \n\t"
+        "flw            ft2,  80(%[A])                              \n\t"
+        "vfmacc.vf      v4,  fa2, v22                               \n\t"
+        "flw            ft3, 112(%[A])                              \n\t"
+        "vfmacc.vf      v6,  fa3, v22                               \n\t"
+        "flw            ft4, 144(%[A])                              \n\t"
+        "vfmacc.vf      v8,  fa4, v22                               \n\t"
+        "flw            ft5, 176(%[A])                              \n\t"
+        "vfmacc.vf      v10, fa5, v22                               \n\t"
+        "flw            ft6, 208(%[A])                              \n\t"
+        "vfmacc.vf      v12, fa6, v22                               \n\t"
+        "flw            ft7, 240(%[A])                              \n\t"
+        "vfmacc.vf      v14, fa7, v22                               \n\t"
+        "flw            fa0,  20(%[A])                              \n\t"
+        "vfmacc.vf      v0,  ft0, v24                               \n\t"
+        "flw            fa1,  52(%[A])                              \n\t"
+        "vfmacc.vf      v2,  ft1, v24                               \n\t"
+        "flw            fa2,  84(%[A])                              \n\t"
+        "vfmacc.vf      v4,  ft2, v24                               \n\t"
+        "flw            fa3, 116(%[A])                              \n\t"
+        "vfmacc.vf      v6,  ft3, v24                               \n\t"
+        "flw            fa4, 148(%[A])                              \n\t"
+        "vfmacc.vf      v8,  ft4, v24                               \n\t"
+        "flw            fa5, 180(%[A])                              \n\t"
+        "vfmacc.vf      v10, ft5, v24                               \n\t"
+        "flw            fa6, 212(%[A])                              \n\t"
+        "vfmacc.vf      v12, ft6, v24                               \n\t"
+        "flw            fa7, 244(%[A])                              \n\t"
+        "vfmacc.vf      v14, ft7, v24                               \n\t"
+        "flw            ft0,  24(%[A])                              \n\t"
+        "vfmacc.vf      v0,  fa0, v26                               \n\t"
+        "flw            ft1,  56(%[A])                              \n\t"
+        "vfmacc.vf      v2,  fa1, v26                               \n\t"
+        "flw            ft2,  88(%[A])                              \n\t"
+        "vfmacc.vf      v4,  fa2, v26                               \n\t"
+        "flw            ft3, 120(%[A])                              \n\t"
+        "vfmacc.vf      v6,  fa3, v26                               \n\t"
+        "flw            ft4, 152(%[A])                              \n\t"
+        "vfmacc.vf      v8,  fa4, v26                               \n\t"
+        "flw            ft5, 184(%[A])                              \n\t"
+        "vfmacc.vf      v10, fa5, v26                               \n\t"
+        "flw            ft6, 216(%[A])                              \n\t"
+        "vfmacc.vf      v12, fa6, v26                               \n\t"
+        "flw            ft7, 248(%[A])                              \n\t"
+        "vfmacc.vf      v14, fa7, v26                               \n\t"
+        "flw            fa0,  28(%[A])                              \n\t"
+        "vfmacc.vf      v0,  ft0, v28                               \n\t"
+        "flw            fa1,  60(%[A])                              \n\t"
+        "vfmacc.vf      v2,  ft1, v28                               \n\t"
+        "flw            fa2,  92(%[A])                              \n\t"
+        "vfmacc.vf      v4,  ft2, v28                               \n\t"
+        "flw            fa3, 124(%[A])                              \n\t"
+        "vfmacc.vf      v6,  ft3, v28                               \n\t"
+        "flw            fa4, 156(%[A])                              \n\t"
+        "vfmacc.vf      v8,  ft4, v28                               \n\t"
+        "flw            fa5, 188(%[A])                              \n\t"
+        "vfmacc.vf      v10, ft5, v28                               \n\t"
+        "flw            fa6, 220(%[A])                              \n\t"
+        "vfmacc.vf      v12, ft6, v28                               \n\t"
+        "flw            fa7, 252(%[A])                              \n\t"
+        "vfmacc.vf      v14, ft7, v28                               \n\t"
+        "vfmacc.vf      v0,  fa0, v30                               \n\t"
+        "vfmacc.vf      v2,  fa1, v30                               \n\t"
+        "vfmacc.vf      v4,  fa2, v30                               \n\t"
+        "vfmacc.vf      v6,  fa3, v30                               \n\t"
+        "vfmacc.vf      v8,  fa4, v30                               \n\t"
+        "vfmacc.vf      v10, fa5, v30                               \n\t"
+        "vfmacc.vf      v12, fa6, v30                               \n\t"
+        "vfmacc.vf      v14, fa7, v30                               \n\t"
+        "vsetvli        t0, zero, e32, m8, ta, ma                   \n\t"
+        "vse32.v        v0, (%[ACC])                                \n\t"
+        "addi           t0, %[ACC], 256                             \n\t"
+        "vse32.v        v8, (t0)                                    \n\t"
+        // clang-format on
+        : [A] "+&r"(a), [B] "+&r"(b), [KC] "+&r"(k_rem)
+        : [ACC] "r"(acc), [INITZ] "r"(init_z)
+        : "memory", "t0", "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fa0", "fa1", "fa2", "fa3", "fa4",
+          "fa5", "fa6", "fa7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13",
+          "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28",
+          "v29", "v30", "v31");
+}
+
+// Hand-scheduled VLEN=256 (e16m1 == 16) FP16 m8n16k8 K-chunk accumulation kernel
+// mirroring upstream TRANSB_COMPUTE_FP16_M8N16K8_EXACT (64-bit ld + fmv.h.x + srli
+// interleaved with vfwmacc.vf and double-buffered B in v0..v7, zero spills).
+inline void Mmt4dKChunkAccF16M8N16K8Vlen256(const _spe_fp16_ * lhs,
+                                            const _spe_fp16_ * rhs,
+                                            float *            acc,
+                                            int64_t            kc,
+                                            bool               init_zero) {
+    const int64_t init_z = init_zero ? 1 : 0;
+    const void *  a      = lhs;
+    const void *  b      = rhs;
+    int64_t       k_rem  = kc;
+    __asm__ volatile(
+        // clang-format off
+        "bnez           %[INITZ], 1f                                \n\t"
+        "vsetvli        t0, zero, e32, m8, ta, ma                   \n\t"
+        "vle32.v        v16, (%[ACC])                               \n\t"
+        "addi           t0, %[ACC], 256                             \n\t"
+        "vle32.v        v24, (t0)                                   \n\t"
+        "j              2f                                          \n\t"
+        "1:                                                         \n\t"
+        "vsetvli        t0, zero, e16, m8, ta, ma                   \n\t"
+        "vxor.vv        v16, v16, v16                               \n\t"
+        "vxor.vv        v24, v24, v24                               \n\t"
+        "2:                                                         \n\t"
+        "vsetvli        t0, zero, e16, m8, ta, ma                   \n\t"
+        "addi           %[KC], %[KC], -1                            \n\t"
+        "vle16.v        v0, (%[B])                                  \n\t"
+        "addi           %[B], %[B], 256                             \n\t"
+        "vsetvli        t0, zero, e16, m1, ta, ma                   \n\t"
+        "ld             a0,   0(%[A])                               \n\t"
+        "ld             a1,  16(%[A])                               \n\t"
+        "ld             a2,  32(%[A])                               \n\t"
+        "ld             a3,  48(%[A])                               \n\t"
+        "ld             a4,  64(%[A])                               \n\t"
+        "ld             a5,  80(%[A])                               \n\t"
+        "ld             a6,  96(%[A])                               \n\t"
+        "ld             a7, 112(%[A])                               \n\t"
+        "ld             t1,   8(%[A])                               \n\t"
+        "ld             t2,  24(%[A])                               \n\t"
+        "ld             t3,  40(%[A])                               \n\t"
+        "ld             t4,  56(%[A])                               \n\t"
+        "ld             t5,  72(%[A])                               \n\t"
+        "ld             t6,  88(%[A])                               \n\t"
+        "ld             s1, 104(%[A])                               \n\t"
+        "ld             s2, 120(%[A])                               \n\t"
+        "fmv.h.x        fa0, a0                                     \n\t"
+        "fmv.h.x        fa1, a1                                     \n\t"
+        "fmv.h.x        fa2, a2                                     \n\t"
+        "fmv.h.x        fa3, a3                                     \n\t"
+        "fmv.h.x        fa4, a4                                     \n\t"
+        "fmv.h.x        fa5, a5                                     \n\t"
+        "fmv.h.x        fa6, a6                                     \n\t"
+        "fmv.h.x        fa7, a7                                     \n\t"
+        "fmv.h.x        ft0, t1                                     \n\t"
+        "fmv.h.x        ft1, t2                                     \n\t"
+        "fmv.h.x        ft2, t3                                     \n\t"
+        "fmv.h.x        ft3, t4                                     \n\t"
+        "fmv.h.x        ft4, t5                                     \n\t"
+        "fmv.h.x        ft5, t6                                     \n\t"
+        "fmv.h.x        ft6, s1                                     \n\t"
+        "fmv.h.x        ft7, s2                                     \n\t"
+        "srli           a0, a0, 16                                  \n\t"
+        "srli           a1, a1, 16                                  \n\t"
+        "srli           a2, a2, 16                                  \n\t"
+        "srli           a3, a3, 16                                  \n\t"
+        "srli           a4, a4, 16                                  \n\t"
+        "srli           a5, a5, 16                                  \n\t"
+        "srli           a6, a6, 16                                  \n\t"
+        "srli           a7, a7, 16                                  \n\t"
+        "blez           %[KC], 4f                                   \n\t"
+        "3:                                                         \n\t"
+        "addi           %[KC], %[KC], -1                            \n\t"
+        "addi           %[A], %[A], 128                             \n\t"
+        "vfwmacc.vf     v16, fa0, v0                                \n\t"
+        "srli           t1, t1, 16                                  \n\t"
+        "vfwmacc.vf     v18, fa1, v0                                \n\t"
+        "srli           t2, t2, 16                                  \n\t"
+        "vfwmacc.vf     v20, fa2, v0                                \n\t"
+        "srli           t3, t3, 16                                  \n\t"
+        "vfwmacc.vf     v22, fa3, v0                                \n\t"
+        "srli           t4, t4, 16                                  \n\t"
+        "vfwmacc.vf     v24, fa4, v0                                \n\t"
+        "srli           t5, t5, 16                                  \n\t"
+        "vfwmacc.vf     v26, fa5, v0                                \n\t"
+        "srli           t6, t6, 16                                  \n\t"
+        "vfwmacc.vf     v28, fa6, v0                                \n\t"
+        "srli           s1, s1, 16                                  \n\t"
+        "vfwmacc.vf     v30, fa7, v0                                \n\t"
+        "srli           s2, s2, 16                                  \n\t"
+        "vle16.v        v0, (%[B])                                  \n\t"
+        "addi           %[B], %[B], 128                             \n\t"
+        "fmv.h.x        fa0, a0                                     \n\t"
+        "fmv.h.x        fa1, a1                                     \n\t"
+        "fmv.h.x        fa2, a2                                     \n\t"
+        "fmv.h.x        fa3, a3                                     \n\t"
+        "fmv.h.x        fa4, a4                                     \n\t"
+        "fmv.h.x        fa5, a5                                     \n\t"
+        "fmv.h.x        fa6, a6                                     \n\t"
+        "fmv.h.x        fa7, a7                                     \n\t"
+        "srli           a0, a0, 16                                  \n\t"
+        "vfwmacc.vf     v16, ft0, v4                                \n\t"
+        "srli           a1, a1, 16                                  \n\t"
+        "vfwmacc.vf     v18, ft1, v4                                \n\t"
+        "srli           a2, a2, 16                                  \n\t"
+        "vfwmacc.vf     v20, ft2, v4                                \n\t"
+        "srli           a3, a3, 16                                  \n\t"
+        "vfwmacc.vf     v22, ft3, v4                                \n\t"
+        "srli           a4, a4, 16                                  \n\t"
+        "vfwmacc.vf     v24, ft4, v4                                \n\t"
+        "srli           a5, a5, 16                                  \n\t"
+        "vfwmacc.vf     v26, ft5, v4                                \n\t"
+        "srli           a6, a6, 16                                  \n\t"
+        "vfwmacc.vf     v28, ft6, v4                                \n\t"
+        "srli           a7, a7, 16                                  \n\t"
+        "vfwmacc.vf     v30, ft7, v4                                \n\t"
+        "vle16.v        v4, (%[B])                                  \n\t"
+        "addi           %[B], %[B], -96                             \n\t"
+        "fmv.h.x        ft0, t1                                     \n\t"
+        "fmv.h.x        ft1, t2                                     \n\t"
+        "fmv.h.x        ft2, t3                                     \n\t"
+        "fmv.h.x        ft3, t4                                     \n\t"
+        "fmv.h.x        ft4, t5                                     \n\t"
+        "fmv.h.x        ft5, t6                                     \n\t"
+        "fmv.h.x        ft6, s1                                     \n\t"
+        "fmv.h.x        ft7, s2                                     \n\t"
+        "vfwmacc.vf     v16, fa0, v1                                \n\t"
+        "srli           t1, t1, 16                                  \n\t"
+        "vfwmacc.vf     v18, fa1, v1                                \n\t"
+        "srli           t2, t2, 16                                  \n\t"
+        "vfwmacc.vf     v20, fa2, v1                                \n\t"
+        "srli           t3, t3, 16                                  \n\t"
+        "vfwmacc.vf     v22, fa3, v1                                \n\t"
+        "srli           t4, t4, 16                                  \n\t"
+        "vfwmacc.vf     v24, fa4, v1                                \n\t"
+        "srli           t5, t5, 16                                  \n\t"
+        "vfwmacc.vf     v26, fa5, v1                                \n\t"
+        "srli           t6, t6, 16                                  \n\t"
+        "vfwmacc.vf     v28, fa6, v1                                \n\t"
+        "srli           s1, s1, 16                                  \n\t"
+        "vfwmacc.vf     v30, fa7, v1                                \n\t"
+        "srli           s2, s2, 16                                  \n\t"
+        "vle16.v        v1, (%[B])                                  \n\t"
+        "addi           %[B], %[B], 128                             \n\t"
+        "fmv.h.x        fa0, a0                                     \n\t"
+        "fmv.h.x        fa1, a1                                     \n\t"
+        "fmv.h.x        fa2, a2                                     \n\t"
+        "fmv.h.x        fa3, a3                                     \n\t"
+        "fmv.h.x        fa4, a4                                     \n\t"
+        "fmv.h.x        fa5, a5                                     \n\t"
+        "fmv.h.x        fa6, a6                                     \n\t"
+        "fmv.h.x        fa7, a7                                     \n\t"
+        "vfwmacc.vf     v16, ft0, v5                                \n\t"
+        "srli           a0, a0, 16                                  \n\t"
+        "vfwmacc.vf     v18, ft1, v5                                \n\t"
+        "srli           a1, a1, 16                                  \n\t"
+        "vfwmacc.vf     v20, ft2, v5                                \n\t"
+        "srli           a2, a2, 16                                  \n\t"
+        "vfwmacc.vf     v22, ft3, v5                                \n\t"
+        "srli           a3, a3, 16                                  \n\t"
+        "vfwmacc.vf     v24, ft4, v5                                \n\t"
+        "srli           a4, a4, 16                                  \n\t"
+        "vfwmacc.vf     v26, ft5, v5                                \n\t"
+        "srli           a5, a5, 16                                  \n\t"
+        "vfwmacc.vf     v28, ft6, v5                                \n\t"
+        "srli           a6, a6, 16                                  \n\t"
+        "vfwmacc.vf     v30, ft7, v5                                \n\t"
+        "srli           a7, a7, 16                                  \n\t"
+        "vle16.v        v5, (%[B])                                  \n\t"
+        "addi           %[B], %[B], -96                             \n\t"
+        "fmv.h.x        ft0, t1                                     \n\t"
+        "fmv.h.x        ft1, t2                                     \n\t"
+        "fmv.h.x        ft2, t3                                     \n\t"
+        "fmv.h.x        ft3, t4                                     \n\t"
+        "fmv.h.x        ft4, t5                                     \n\t"
+        "fmv.h.x        ft5, t6                                     \n\t"
+        "fmv.h.x        ft6, s1                                     \n\t"
+        "fmv.h.x        ft7, s2                                     \n\t"
+        "vfwmacc.vf     v16, fa0, v2                                \n\t"
+        "srli           t1, t1, 16                                  \n\t"
+        "vfwmacc.vf     v18, fa1, v2                                \n\t"
+        "srli           t2, t2, 16                                  \n\t"
+        "vfwmacc.vf     v20, fa2, v2                                \n\t"
+        "srli           t3, t3, 16                                  \n\t"
+        "vfwmacc.vf     v22, fa3, v2                                \n\t"
+        "srli           t4, t4, 16                                  \n\t"
+        "vfwmacc.vf     v24, fa4, v2                                \n\t"
+        "srli           t5, t5, 16                                  \n\t"
+        "vfwmacc.vf     v26, fa5, v2                                \n\t"
+        "srli           t6, t6, 16                                  \n\t"
+        "vfwmacc.vf     v28, fa6, v2                                \n\t"
+        "srli           s1, s1, 16                                  \n\t"
+        "vfwmacc.vf     v30, fa7, v2                                \n\t"
+        "srli           s2, s2, 16                                  \n\t"
+        "vle16.v        v2, (%[B])                                  \n\t"
+        "addi           %[B], %[B], 128                             \n\t"
+        "fmv.h.x        fa0, a0                                     \n\t"
+        "fmv.h.x        fa1, a1                                     \n\t"
+        "fmv.h.x        fa2, a2                                     \n\t"
+        "fmv.h.x        fa3, a3                                     \n\t"
+        "fmv.h.x        fa4, a4                                     \n\t"
+        "fmv.h.x        fa5, a5                                     \n\t"
+        "fmv.h.x        fa6, a6                                     \n\t"
+        "fmv.h.x        fa7, a7                                     \n\t"
+        "vfwmacc.vf     v16, ft0, v6                                \n\t"
+        "ld             a0,   0(%[A])                               \n\t"
+        "vfwmacc.vf     v18, ft1, v6                                \n\t"
+        "ld             a1,  16(%[A])                               \n\t"
+        "vfwmacc.vf     v20, ft2, v6                                \n\t"
+        "ld             a2,  32(%[A])                               \n\t"
+        "vfwmacc.vf     v22, ft3, v6                                \n\t"
+        "ld             a3,  48(%[A])                               \n\t"
+        "vfwmacc.vf     v24, ft4, v6                                \n\t"
+        "ld             a4,  64(%[A])                               \n\t"
+        "vfwmacc.vf     v26, ft5, v6                                \n\t"
+        "ld             a5,  80(%[A])                               \n\t"
+        "vfwmacc.vf     v28, ft6, v6                                \n\t"
+        "ld             a6,  96(%[A])                               \n\t"
+        "vfwmacc.vf     v30, ft7, v6                                \n\t"
+        "ld             a7, 112(%[A])                               \n\t"
+        "vle16.v        v6, (%[B])                                  \n\t"
+        "addi           %[B], %[B], -96                             \n\t"
+        "fmv.h.x        ft0, t1                                     \n\t"
+        "fmv.h.x        ft1, t2                                     \n\t"
+        "fmv.h.x        ft2, t3                                     \n\t"
+        "fmv.h.x        ft3, t4                                     \n\t"
+        "fmv.h.x        ft4, t5                                     \n\t"
+        "fmv.h.x        ft5, t6                                     \n\t"
+        "fmv.h.x        ft6, s1                                     \n\t"
+        "fmv.h.x        ft7, s2                                     \n\t"
+        "vfwmacc.vf     v16, fa0, v3                                \n\t"
+        "ld             t1,   8(%[A])                               \n\t"
+        "vfwmacc.vf     v18, fa1, v3                                \n\t"
+        "ld             t2,  24(%[A])                               \n\t"
+        "vfwmacc.vf     v20, fa2, v3                                \n\t"
+        "ld             t3,  40(%[A])                               \n\t"
+        "vfwmacc.vf     v22, fa3, v3                                \n\t"
+        "ld             t4,  56(%[A])                               \n\t"
+        "vfwmacc.vf     v24, fa4, v3                                \n\t"
+        "ld             t5,  72(%[A])                               \n\t"
+        "vfwmacc.vf     v26, fa5, v3                                \n\t"
+        "ld             t6,  88(%[A])                               \n\t"
+        "vfwmacc.vf     v28, fa6, v3                                \n\t"
+        "ld             s1, 104(%[A])                               \n\t"
+        "vfwmacc.vf     v30, fa7, v3                                \n\t"
+        "ld             s2, 120(%[A])                               \n\t"
+        "vle16.v        v3, (%[B])                                  \n\t"
+        "addi           %[B], %[B], 128                             \n\t"
+        "fmv.h.x        fa0, a0                                     \n\t"
+        "fmv.h.x        fa1, a1                                     \n\t"
+        "fmv.h.x        fa2, a2                                     \n\t"
+        "fmv.h.x        fa3, a3                                     \n\t"
+        "fmv.h.x        fa4, a4                                     \n\t"
+        "fmv.h.x        fa5, a5                                     \n\t"
+        "fmv.h.x        fa6, a6                                     \n\t"
+        "fmv.h.x        fa7, a7                                     \n\t"
+        "vfwmacc.vf     v16, ft0, v7                                \n\t"
+        "srli           a0, a0, 16                                  \n\t"
+        "vfwmacc.vf     v18, ft1, v7                                \n\t"
+        "srli           a1, a1, 16                                  \n\t"
+        "vfwmacc.vf     v20, ft2, v7                                \n\t"
+        "srli           a2, a2, 16                                  \n\t"
+        "vfwmacc.vf     v22, ft3, v7                                \n\t"
+        "srli           a3, a3, 16                                  \n\t"
+        "vfwmacc.vf     v24, ft4, v7                                \n\t"
+        "srli           a4, a4, 16                                  \n\t"
+        "vfwmacc.vf     v26, ft5, v7                                \n\t"
+        "srli           a5, a5, 16                                  \n\t"
+        "vfwmacc.vf     v28, ft6, v7                                \n\t"
+        "srli           a6, a6, 16                                  \n\t"
+        "vfwmacc.vf     v30, ft7, v7                                \n\t"
+        "srli           a7, a7, 16                                  \n\t"
+        "vle16.v        v7, (%[B])                                  \n\t"
+        "addi           %[B], %[B], 32                              \n\t"
+        "fmv.h.x        ft0, t1                                     \n\t"
+        "fmv.h.x        ft1, t2                                     \n\t"
+        "fmv.h.x        ft2, t3                                     \n\t"
+        "fmv.h.x        ft3, t4                                     \n\t"
+        "fmv.h.x        ft4, t5                                     \n\t"
+        "fmv.h.x        ft5, t6                                     \n\t"
+        "fmv.h.x        ft6, s1                                     \n\t"
+        "fmv.h.x        ft7, s2                                     \n\t"
+        "bnez           %[KC], 3b                                   \n\t"
+        "4:                                                         \n\t"
+        "vfwmacc.vf     v16, fa0, v0                                \n\t"
+        "srli           t1, t1, 16                                  \n\t"
+        "vfwmacc.vf     v18, fa1, v0                                \n\t"
+        "srli           t2, t2, 16                                  \n\t"
+        "vfwmacc.vf     v20, fa2, v0                                \n\t"
+        "srli           t3, t3, 16                                  \n\t"
+        "vfwmacc.vf     v22, fa3, v0                                \n\t"
+        "srli           t4, t4, 16                                  \n\t"
+        "vfwmacc.vf     v24, fa4, v0                                \n\t"
+        "srli           t5, t5, 16                                  \n\t"
+        "vfwmacc.vf     v26, fa5, v0                                \n\t"
+        "srli           t6, t6, 16                                  \n\t"
+        "vfwmacc.vf     v28, fa6, v0                                \n\t"
+        "srli           s1, s1, 16                                  \n\t"
+        "vfwmacc.vf     v30, fa7, v0                                \n\t"
+        "srli           s2, s2, 16                                  \n\t"
+        "fmv.h.x        fa0, a0                                     \n\t"
+        "fmv.h.x        fa1, a1                                     \n\t"
+        "fmv.h.x        fa2, a2                                     \n\t"
+        "fmv.h.x        fa3, a3                                     \n\t"
+        "fmv.h.x        fa4, a4                                     \n\t"
+        "fmv.h.x        fa5, a5                                     \n\t"
+        "fmv.h.x        fa6, a6                                     \n\t"
+        "fmv.h.x        fa7, a7                                     \n\t"
+        "vfwmacc.vf     v16, ft0, v4                                \n\t"
+        "srli           a0, a0, 16                                  \n\t"
+        "vfwmacc.vf     v18, ft1, v4                                \n\t"
+        "srli           a1, a1, 16                                  \n\t"
+        "vfwmacc.vf     v20, ft2, v4                                \n\t"
+        "srli           a2, a2, 16                                  \n\t"
+        "vfwmacc.vf     v22, ft3, v4                                \n\t"
+        "srli           a3, a3, 16                                  \n\t"
+        "vfwmacc.vf     v24, ft4, v4                                \n\t"
+        "srli           a4, a4, 16                                  \n\t"
+        "vfwmacc.vf     v26, ft5, v4                                \n\t"
+        "srli           a5, a5, 16                                  \n\t"
+        "vfwmacc.vf     v28, ft6, v4                                \n\t"
+        "srli           a6, a6, 16                                  \n\t"
+        "vfwmacc.vf     v30, ft7, v4                                \n\t"
+        "srli           a7, a7, 16                                  \n\t"
+        "fmv.h.x        ft0, t1                                     \n\t"
+        "fmv.h.x        ft1, t2                                     \n\t"
+        "fmv.h.x        ft2, t3                                     \n\t"
+        "fmv.h.x        ft3, t4                                     \n\t"
+        "fmv.h.x        ft4, t5                                     \n\t"
+        "fmv.h.x        ft5, t6                                     \n\t"
+        "fmv.h.x        ft6, s1                                     \n\t"
+        "fmv.h.x        ft7, s2                                     \n\t"
+        "vfwmacc.vf     v16, fa0, v1                                \n\t"
+        "srli           t1, t1, 16                                  \n\t"
+        "vfwmacc.vf     v18, fa1, v1                                \n\t"
+        "srli           t2, t2, 16                                  \n\t"
+        "vfwmacc.vf     v20, fa2, v1                                \n\t"
+        "srli           t3, t3, 16                                  \n\t"
+        "vfwmacc.vf     v22, fa3, v1                                \n\t"
+        "srli           t4, t4, 16                                  \n\t"
+        "vfwmacc.vf     v24, fa4, v1                                \n\t"
+        "srli           t5, t5, 16                                  \n\t"
+        "vfwmacc.vf     v26, fa5, v1                                \n\t"
+        "srli           t6, t6, 16                                  \n\t"
+        "vfwmacc.vf     v28, fa6, v1                                \n\t"
+        "srli           s1, s1, 16                                  \n\t"
+        "vfwmacc.vf     v30, fa7, v1                                \n\t"
+        "srli           s2, s2, 16                                  \n\t"
+        "fmv.h.x        fa0, a0                                     \n\t"
+        "fmv.h.x        fa1, a1                                     \n\t"
+        "fmv.h.x        fa2, a2                                     \n\t"
+        "fmv.h.x        fa3, a3                                     \n\t"
+        "fmv.h.x        fa4, a4                                     \n\t"
+        "fmv.h.x        fa5, a5                                     \n\t"
+        "fmv.h.x        fa6, a6                                     \n\t"
+        "fmv.h.x        fa7, a7                                     \n\t"
+        "vfwmacc.vf     v16, ft0, v5                                \n\t"
+        "srli           a0, a0, 16                                  \n\t"
+        "vfwmacc.vf     v18, ft1, v5                                \n\t"
+        "srli           a1, a1, 16                                  \n\t"
+        "vfwmacc.vf     v20, ft2, v5                                \n\t"
+        "srli           a2, a2, 16                                  \n\t"
+        "vfwmacc.vf     v22, ft3, v5                                \n\t"
+        "srli           a3, a3, 16                                  \n\t"
+        "vfwmacc.vf     v24, ft4, v5                                \n\t"
+        "srli           a4, a4, 16                                  \n\t"
+        "vfwmacc.vf     v26, ft5, v5                                \n\t"
+        "srli           a5, a5, 16                                  \n\t"
+        "vfwmacc.vf     v28, ft6, v5                                \n\t"
+        "srli           a6, a6, 16                                  \n\t"
+        "vfwmacc.vf     v30, ft7, v5                                \n\t"
+        "srli           a7, a7, 16                                  \n\t"
+        "fmv.h.x        ft0, t1                                     \n\t"
+        "fmv.h.x        ft1, t2                                     \n\t"
+        "fmv.h.x        ft2, t3                                     \n\t"
+        "fmv.h.x        ft3, t4                                     \n\t"
+        "fmv.h.x        ft4, t5                                     \n\t"
+        "fmv.h.x        ft5, t6                                     \n\t"
+        "fmv.h.x        ft6, s1                                     \n\t"
+        "fmv.h.x        ft7, s2                                     \n\t"
+        "vfwmacc.vf     v16, fa0, v2                                \n\t"
+        "srli           t1, t1, 16                                  \n\t"
+        "vfwmacc.vf     v18, fa1, v2                                \n\t"
+        "srli           t2, t2, 16                                  \n\t"
+        "vfwmacc.vf     v20, fa2, v2                                \n\t"
+        "srli           t3, t3, 16                                  \n\t"
+        "vfwmacc.vf     v22, fa3, v2                                \n\t"
+        "srli           t4, t4, 16                                  \n\t"
+        "vfwmacc.vf     v24, fa4, v2                                \n\t"
+        "srli           t5, t5, 16                                  \n\t"
+        "vfwmacc.vf     v26, fa5, v2                                \n\t"
+        "srli           t6, t6, 16                                  \n\t"
+        "vfwmacc.vf     v28, fa6, v2                                \n\t"
+        "srli           s1, s1, 16                                  \n\t"
+        "vfwmacc.vf     v30, fa7, v2                                \n\t"
+        "srli           s2, s2, 16                                  \n\t"
+        "fmv.h.x        fa0, a0                                     \n\t"
+        "fmv.h.x        fa1, a1                                     \n\t"
+        "fmv.h.x        fa2, a2                                     \n\t"
+        "fmv.h.x        fa3, a3                                     \n\t"
+        "fmv.h.x        fa4, a4                                     \n\t"
+        "fmv.h.x        fa5, a5                                     \n\t"
+        "fmv.h.x        fa6, a6                                     \n\t"
+        "fmv.h.x        fa7, a7                                     \n\t"
+        "vfwmacc.vf     v16, ft0, v6                                \n\t"
+        "vfwmacc.vf     v18, ft1, v6                                \n\t"
+        "vfwmacc.vf     v20, ft2, v6                                \n\t"
+        "vfwmacc.vf     v22, ft3, v6                                \n\t"
+        "vfwmacc.vf     v24, ft4, v6                                \n\t"
+        "vfwmacc.vf     v26, ft5, v6                                \n\t"
+        "vfwmacc.vf     v28, ft6, v6                                \n\t"
+        "vfwmacc.vf     v30, ft7, v6                                \n\t"
+        "vfwmacc.vf     v16, fa0, v3                                \n\t"
+        "vfwmacc.vf     v18, fa1, v3                                \n\t"
+        "vfwmacc.vf     v20, fa2, v3                                \n\t"
+        "vfwmacc.vf     v22, fa3, v3                                \n\t"
+        "vfwmacc.vf     v24, fa4, v3                                \n\t"
+        "vfwmacc.vf     v26, fa5, v3                                \n\t"
+        "vfwmacc.vf     v28, fa6, v3                                \n\t"
+        "vfwmacc.vf     v30, fa7, v3                                \n\t"
+        "fmv.h.x        ft0, t1                                     \n\t"
+        "fmv.h.x        ft1, t2                                     \n\t"
+        "fmv.h.x        ft2, t3                                     \n\t"
+        "fmv.h.x        ft3, t4                                     \n\t"
+        "fmv.h.x        ft4, t5                                     \n\t"
+        "fmv.h.x        ft5, t6                                     \n\t"
+        "fmv.h.x        ft6, s1                                     \n\t"
+        "fmv.h.x        ft7, s2                                     \n\t"
+        "vfwmacc.vf     v16, ft0, v7                                \n\t"
+        "vfwmacc.vf     v18, ft1, v7                                \n\t"
+        "vfwmacc.vf     v20, ft2, v7                                \n\t"
+        "vfwmacc.vf     v22, ft3, v7                                \n\t"
+        "vfwmacc.vf     v24, ft4, v7                                \n\t"
+        "vfwmacc.vf     v26, ft5, v7                                \n\t"
+        "vfwmacc.vf     v28, ft6, v7                                \n\t"
+        "vfwmacc.vf     v30, ft7, v7                                \n\t"
+        "vsetvli        t0, zero, e32, m8, ta, ma                   \n\t"
+        "vse32.v        v16, (%[ACC])                               \n\t"
+        "addi           t0, %[ACC], 256                             \n\t"
+        "vse32.v        v24, (t0)                                   \n\t"
+        // clang-format on
+        : [A] "+&r"(a), [B] "+&r"(b), [KC] "+&r"(k_rem)
+        : [ACC] "r"(acc), [INITZ] "r"(init_z)
+        : "memory", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "s1", "s2", "a0", "a1", "a2", "a3", "a4", "a5", "a6",
+          "a7", "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6",
+          "fa7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30",
+          "v31");
+}
+
 template <size_t mb, size_t nb, size_t kb>
 inline void Mmt4dKChunkAccF32PermInner(const uint8_t *        lhs_ptr,
                                        std::array<int64_t, 2> lhs_stride,
@@ -42,6 +825,26 @@ inline void Mmt4dKChunkAccF32PermInner(const uint8_t *        lhs_ptr,
     constexpr int64_t mb_i = static_cast<int64_t>(mb);
     constexpr int64_t nb_i = static_cast<int64_t>(nb);
     constexpr int64_t kb_i = static_cast<int64_t>(kb);
+
+    if constexpr (mb == 8 && nb == 16 && kb == 8) {
+        if (kc > 0 && lhs_stride[1] == 256 && rhs_stride[1] == 512 && __riscv_vsetvlmax_e32m2() == 16) {
+            for (int64_t mi = 0, mc = 0; mi < m; mi += mb_i, ++mc) {
+                const int64_t valid_m = std::min<int64_t>(m - mi, mb_i);
+                const auto *  lhs_mc  = reinterpret_cast<const float *>(lhs_ptr + mc * lhs_stride[0]);
+                auto *        acc_mc  = acc_ptr + mc * acc_tile_stride[0];
+                for (int64_t ni = 0, nc = 0; ni < n; ni += nb_i, ++nc) {
+                    const auto * rhs_nc   = reinterpret_cast<const float *>(rhs_ptr + nc * rhs_stride[0]);
+                    auto *       tile_acc = reinterpret_cast<float *>(acc_mc + nc * acc_tile_stride[1]);
+                    Mmt4dKChunkAccF32M8N16K8Vlen256(lhs_mc, rhs_nc, tile_acc, kc, init_zero);
+                    if (init_zero && valid_m < mb_i) {
+                        std::memset(tile_acc + valid_m * nb_i, 0,
+                                    static_cast<size_t>((mb_i - valid_m) * nb_i) * sizeof(float));
+                    }
+                }
+            }
+            return;
+        }
+    }
 
     for (int64_t mi = 0, mc = 0; mi < m; mi += mb_i, ++mc) {
         const int64_t valid_m = std::min<int64_t>(m - mi, mb_i);
@@ -171,6 +974,26 @@ inline void Mmt4dKChunkAccF16PermInner(const uint8_t *        lhs_ptr,
     constexpr int64_t mb_i = static_cast<int64_t>(mb);
     constexpr int64_t nb_i = static_cast<int64_t>(nb);
     constexpr int64_t kb_i = static_cast<int64_t>(kb);
+
+    if constexpr (mb == 8 && nb == 16 && kb == 8) {
+        if (kc > 0 && lhs_stride[1] == 128 && rhs_stride[1] == 256 && __riscv_vsetvlmax_e16m1() == 16) {
+            for (int64_t mi = 0, mc = 0; mi < m; mi += mb_i, ++mc) {
+                const int64_t valid_m = std::min<int64_t>(m - mi, mb_i);
+                const auto *  lhs_mc  = reinterpret_cast<const _spe_fp16_ *>(lhs_ptr + mc * lhs_stride[0]);
+                auto *        acc_mc  = acc_ptr + mc * acc_tile_stride[0];
+                for (int64_t ni = 0, nc = 0; ni < n; ni += nb_i, ++nc) {
+                    const auto * rhs_nc   = reinterpret_cast<const _spe_fp16_ *>(rhs_ptr + nc * rhs_stride[0]);
+                    auto *       tile_acc = reinterpret_cast<float *>(acc_mc + nc * acc_tile_stride[1]);
+                    Mmt4dKChunkAccF16M8N16K8Vlen256(lhs_mc, rhs_nc, tile_acc, kc, init_zero);
+                    if (init_zero && valid_m < mb_i) {
+                        std::memset(tile_acc + valid_m * nb_i, 0,
+                                    static_cast<size_t>((mb_i - valid_m) * nb_i) * sizeof(float));
+                    }
+                }
+            }
+            return;
+        }
+    }
 
     for (int64_t mi = 0, mc = 0; mi < m; mi += mb_i, ++mc) {
         const int64_t valid_m = std::min<int64_t>(m - mi, mb_i);
@@ -527,15 +1350,6 @@ auto spe_im2col_pack_kslice_2d(in_type                data_im,
     if (pad) {
         std::memcpy(&pad_val, pad, elem_bytes);
     }
-    uint64_t pad64 = 0;
-    if constexpr (elem_bytes == 1) {
-        pad64 = static_cast<uint64_t>(pad_val) * 0x0101010101010101ULL;
-    } else if constexpr (elem_bytes == 2) {
-        pad64 = static_cast<uint64_t>(pad_val) * 0x0001000100010001ULL;
-    } else {
-        static_assert(elem_bytes == 4);
-        pad64 = (static_cast<uint64_t>(pad_val) << 32) | static_cast<uint64_t>(pad_val);
-    }
 
     const int64_t ih                    = i_size[0];
     const int64_t iw                    = i_size[1];
@@ -549,45 +1363,43 @@ auto spe_im2col_pack_kslice_2d(in_type                data_im,
     const auto *  im_bytes              = reinterpret_cast<const uint8_t *>(data_im.data());
     auto *        dst_root              = reinterpret_cast<uint8_t *>(packed_a.data());
 
-    auto scatter_blocks = [&](const uint8_t * src_row, uint8_t * dst_row, int64_t n_blks) {
-        const bool aligned8 = ((reinterpret_cast<uintptr_t>(src_row) & 7U) == 0) &&
-                              ((reinterpret_cast<uintptr_t>(dst_row) & 7U) == 0) && ((packed_a_block_stride & 7) == 0);
-        if constexpr (kb_bytes == 16) {
-            if (aligned8) {
-                const auto * s64 = reinterpret_cast<const uint64_t *>(src_row);
-                for (int64_t b = 0; b < n_blks;) {
-                    const size_t        vl = __riscv_vsetvl_e64m4(static_cast<size_t>(n_blks - b));
-                    const vuint64m4x2_t v  = __riscv_vlseg2e64_v_u64m4x2(s64 + b * 2, vl);
-                    __riscv_vssseg2e64_v_u64m4x2(reinterpret_cast<uint64_t *>(dst_row + b * packed_a_block_stride),
-                                                 static_cast<ptrdiff_t>(packed_a_block_stride), v, vl);
-                    b += static_cast<int64_t>(vl);
-                }
-                return;
+    // Unit-stride e8m1 vector copy/fill for a single kb_bytes chunk (8/16/32 B).
+    // Fits in 1 vector register on VLEN >= 256 (K1/K3), avoiding slow power-of-2
+    // strided segment stores (vssseg*) and using zero stack buffers.
+    const bool   single_reg_kb = (__riscv_vsetvl_e8m1(static_cast<size_t>(kb_bytes)) == static_cast<size_t>(kb_bytes));
+    const size_t vl_kb         = static_cast<size_t>(kb_bytes);
+    const vuint8m1_t v_pad_kb  = [&]() -> vuint8m1_t {
+        if constexpr (elem_bytes == 1) {
+            return __riscv_vmv_v_x_u8m1(pad_val, vl_kb);
+        } else if constexpr (elem_bytes == 2) {
+            const size_t vl_e = __riscv_vsetvl_e16m1(static_cast<size_t>(kb_i));
+            return __riscv_vreinterpret_v_u16m1_u8m1(__riscv_vmv_v_x_u16m1(pad_val, vl_e));
+        } else {
+            static_assert(elem_bytes == 4);
+            const size_t vl_e = __riscv_vsetvl_e32m1(static_cast<size_t>(kb_i));
+            return __riscv_vreinterpret_v_u32m1_u8m1(__riscv_vmv_v_x_u32m1(pad_val, vl_e));
+        }
+    }();
+
+    auto copy_blocks_unit = [&](const uint8_t * src_row, uint8_t * dst_row, int64_t n_blks) {
+        if (single_reg_kb) {
+            int64_t b = 0;
+            for (; b + 4 <= n_blks; b += 4) {
+                const uint8_t *  s  = src_row + b * kb_bytes;
+                const vuint8m1_t v0 = __riscv_vle8_v_u8m1(s + 0 * kb_bytes, vl_kb);
+                const vuint8m1_t v1 = __riscv_vle8_v_u8m1(s + 1 * kb_bytes, vl_kb);
+                const vuint8m1_t v2 = __riscv_vle8_v_u8m1(s + 2 * kb_bytes, vl_kb);
+                const vuint8m1_t v3 = __riscv_vle8_v_u8m1(s + 3 * kb_bytes, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + (b + 0) * packed_a_block_stride, v0, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + (b + 1) * packed_a_block_stride, v1, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + (b + 2) * packed_a_block_stride, v2, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + (b + 3) * packed_a_block_stride, v3, vl_kb);
             }
-        } else if constexpr (kb_bytes == 32) {
-            if (aligned8) {
-                const auto * s64 = reinterpret_cast<const uint64_t *>(src_row);
-                for (int64_t b = 0; b < n_blks;) {
-                    const size_t        vl = __riscv_vsetvl_e64m2(static_cast<size_t>(n_blks - b));
-                    const vuint64m2x4_t v  = __riscv_vlseg4e64_v_u64m2x4(s64 + b * 4, vl);
-                    __riscv_vssseg4e64_v_u64m2x4(reinterpret_cast<uint64_t *>(dst_row + b * packed_a_block_stride),
-                                                 static_cast<ptrdiff_t>(packed_a_block_stride), v, vl);
-                    b += static_cast<int64_t>(vl);
-                }
-                return;
+            for (; b < n_blks; ++b) {
+                const vuint8m1_t v = __riscv_vle8_v_u8m1(src_row + b * kb_bytes, vl_kb);
+                __riscv_vse8_v_u8m1(dst_row + b * packed_a_block_stride, v, vl_kb);
             }
-        } else if constexpr (kb_bytes == 8) {
-            if (aligned8) {
-                const auto * s64 = reinterpret_cast<const uint64_t *>(src_row);
-                for (int64_t b = 0; b < n_blks;) {
-                    const size_t      vl = __riscv_vsetvl_e64m8(static_cast<size_t>(n_blks - b));
-                    const vuint64m8_t v  = __riscv_vle64_v_u64m8(s64 + b, vl);
-                    __riscv_vsse64_v_u64m8(reinterpret_cast<uint64_t *>(dst_row + b * packed_a_block_stride),
-                                           static_cast<ptrdiff_t>(packed_a_block_stride), v, vl);
-                    b += static_cast<int64_t>(vl);
-                }
-                return;
-            }
+            return;
         }
         const auto * s_t = reinterpret_cast<const RawElem *>(src_row);
         for (int64_t b = 0; b < n_blks; ++b) {
@@ -595,43 +1407,12 @@ auto spe_im2col_pack_kslice_2d(in_type                data_im,
         }
     };
 
-    auto scatter_pad = [&](uint8_t * dst_row, int64_t n_blks) {
-        const bool aligned8 = ((reinterpret_cast<uintptr_t>(dst_row) & 7U) == 0) && ((packed_a_block_stride & 7) == 0);
-        if constexpr (kb_bytes == 16) {
-            if (aligned8) {
-                for (int64_t b = 0; b < n_blks;) {
-                    const size_t        vl = __riscv_vsetvl_e64m4(static_cast<size_t>(n_blks - b));
-                    const vuint64m4_t   p  = __riscv_vmv_v_x_u64m4(pad64, vl);
-                    const vuint64m4x2_t v  = __riscv_vcreate_v_u64m4x2(p, p);
-                    __riscv_vssseg2e64_v_u64m4x2(reinterpret_cast<uint64_t *>(dst_row + b * packed_a_block_stride),
-                                                 static_cast<ptrdiff_t>(packed_a_block_stride), v, vl);
-                    b += static_cast<int64_t>(vl);
-                }
-                return;
+    auto pad_blocks_unit = [&](uint8_t * dst_row, int64_t n_blks) {
+        if (single_reg_kb) {
+            for (int64_t b = 0; b < n_blks; ++b) {
+                __riscv_vse8_v_u8m1(dst_row + b * packed_a_block_stride, v_pad_kb, vl_kb);
             }
-        } else if constexpr (kb_bytes == 32) {
-            if (aligned8) {
-                for (int64_t b = 0; b < n_blks;) {
-                    const size_t        vl = __riscv_vsetvl_e64m2(static_cast<size_t>(n_blks - b));
-                    const vuint64m2_t   p  = __riscv_vmv_v_x_u64m2(pad64, vl);
-                    const vuint64m2x4_t v  = __riscv_vcreate_v_u64m2x4(p, p, p, p);
-                    __riscv_vssseg4e64_v_u64m2x4(reinterpret_cast<uint64_t *>(dst_row + b * packed_a_block_stride),
-                                                 static_cast<ptrdiff_t>(packed_a_block_stride), v, vl);
-                    b += static_cast<int64_t>(vl);
-                }
-                return;
-            }
-        } else if constexpr (kb_bytes == 8) {
-            if (aligned8) {
-                for (int64_t b = 0; b < n_blks;) {
-                    const size_t      vl = __riscv_vsetvl_e64m8(static_cast<size_t>(n_blks - b));
-                    const vuint64m8_t p  = __riscv_vmv_v_x_u64m8(pad64, vl);
-                    __riscv_vsse64_v_u64m8(reinterpret_cast<uint64_t *>(dst_row + b * packed_a_block_stride),
-                                           static_cast<ptrdiff_t>(packed_a_block_stride), p, vl);
-                    b += static_cast<int64_t>(vl);
-                }
-                return;
-            }
+            return;
         }
         for (int64_t b = 0; b < n_blks; ++b) {
             FillVec<RawElem>(reinterpret_cast<RawElem *>(dst_row + b * packed_a_block_stride), kb_i, pad_val);
@@ -644,6 +1425,7 @@ auto spe_im2col_pack_kslice_2d(in_type                data_im,
         const int64_t pos0       = m_start + row_base;
         const int64_t oh_start   = pos0 / ow;
         const int64_t ow_start   = pos0 % ow;
+        const bool    same_oh    = (ow_start + panel_rows <= ow);
         auto *        dst_mc     = dst_root + mc * packed_a_row_stride;
 
         for (int64_t ki = 0; ki < kc_chunk;) {
@@ -663,20 +1445,68 @@ auto spe_im2col_pack_kslice_2d(in_type                data_im,
                 const int64_t c_off    = c0 * static_cast<int64_t>(elem_bytes);
                 auto *        dst_base = dst_mc + ki * packed_a_block_stride;
 
-                int64_t oh_r = oh_start;
-                int64_t ow_r = ow_start;
-                for (int64_t r = 0; r < panel_rows; ++r) {
-                    const int64_t ih_i    = oh_r * sh + dh_kh;
-                    const int64_t iw_i    = ow_r * sw + dw_kw;
-                    uint8_t *     dst_row = dst_base + r * kb_bytes;
-                    if (khi < kh && ih_i >= 0 && ih_i < ih && iw_i >= 0 && iw_i < iw) {
-                        scatter_blocks(im_bytes + ih_i * ih_stride + iw_i * iw_stride + c_off, dst_row, n_blks);
-                    } else {
-                        scatter_pad(dst_row, n_blks);
+                const int64_t ih0      = oh_start * sh + dh_kh;
+                const int64_t iw_first = ow_start * sw + dw_kw;
+                const int64_t iw_last  = (ow_start + panel_rows - 1) * sw + dw_kw;
+
+                if (same_oh && (khi >= kh || ih0 < 0 || ih0 >= ih)) {
+                    // Entire panel row is outside the input height: contiguous pad fill per block.
+                    for (int64_t b = 0; b < n_blks; ++b) {
+                        auto * dst_blk = reinterpret_cast<RawElem *>(dst_base + b * packed_a_block_stride);
+                        FillVec<RawElem>(dst_blk, mb_i * kb_i, pad_val);
                     }
-                    if (++ow_r == ow) {
-                        ow_r = 0;
-                        ++oh_r;
+                    ki += n_blks;
+                    continue;
+                }
+
+                if (same_oh && single_reg_kb && khi < kh && ih0 >= 0 && ih0 < ih && iw_first >= 0 && iw_last < iw) {
+                    // Interior fast path: all panel_rows are valid in-bounds on the same input row.
+                    // Group 4 blocks per cache-line read and write sequentially down panel_rows.
+                    const uint8_t * src_row0 = im_bytes + ih0 * ih_stride + iw_first * iw_stride + c_off;
+                    const int64_t   row_step = sw * iw_stride;
+                    int64_t         b        = 0;
+                    for (; b + 4 <= n_blks; b += 4) {
+                        const uint8_t * s_r = src_row0 + b * kb_bytes;
+                        uint8_t *       d0  = dst_base + (b + 0) * packed_a_block_stride;
+                        uint8_t *       d1  = dst_base + (b + 1) * packed_a_block_stride;
+                        uint8_t *       d2  = dst_base + (b + 2) * packed_a_block_stride;
+                        uint8_t *       d3  = dst_base + (b + 3) * packed_a_block_stride;
+                        for (int64_t r = 0; r < panel_rows; ++r) {
+                            const vuint8m1_t v0 = __riscv_vle8_v_u8m1(s_r + 0 * kb_bytes, vl_kb);
+                            const vuint8m1_t v1 = __riscv_vle8_v_u8m1(s_r + 1 * kb_bytes, vl_kb);
+                            const vuint8m1_t v2 = __riscv_vle8_v_u8m1(s_r + 2 * kb_bytes, vl_kb);
+                            const vuint8m1_t v3 = __riscv_vle8_v_u8m1(s_r + 3 * kb_bytes, vl_kb);
+                            __riscv_vse8_v_u8m1(d0 + r * kb_bytes, v0, vl_kb);
+                            __riscv_vse8_v_u8m1(d1 + r * kb_bytes, v1, vl_kb);
+                            __riscv_vse8_v_u8m1(d2 + r * kb_bytes, v2, vl_kb);
+                            __riscv_vse8_v_u8m1(d3 + r * kb_bytes, v3, vl_kb);
+                            s_r += row_step;
+                        }
+                    }
+                    for (; b < n_blks; ++b) {
+                        const uint8_t * s_r = src_row0 + b * kb_bytes;
+                        uint8_t *       d0  = dst_base + b * packed_a_block_stride;
+                        for (int64_t r = 0; r < panel_rows; ++r) {
+                            __riscv_vse8_v_u8m1(d0 + r * kb_bytes, __riscv_vle8_v_u8m1(s_r, vl_kb), vl_kb);
+                            s_r += row_step;
+                        }
+                    }
+                } else {
+                    int64_t oh_r = oh_start;
+                    int64_t ow_r = ow_start;
+                    for (int64_t r = 0; r < panel_rows; ++r) {
+                        const int64_t ih_i    = oh_r * sh + dh_kh;
+                        const int64_t iw_i    = ow_r * sw + dw_kw;
+                        uint8_t *     dst_row = dst_base + r * kb_bytes;
+                        if (khi < kh && ih_i >= 0 && ih_i < ih && iw_i >= 0 && iw_i < iw) {
+                            copy_blocks_unit(im_bytes + ih_i * ih_stride + iw_i * iw_stride + c_off, dst_row, n_blks);
+                        } else {
+                            pad_blocks_unit(dst_row, n_blks);
+                        }
+                        if (++ow_r == ow) {
+                            ow_r = 0;
+                            ++oh_r;
+                        }
                     }
                 }
                 if (panel_rows < mb_i) {
@@ -687,41 +1517,48 @@ auto spe_im2col_pack_kslice_2d(in_type                data_im,
                 }
                 ki += n_blks;
             } else {
-                auto *  dst_blk = reinterpret_cast<RawElem *>(dst_mc + ki * packed_a_block_stride);
-                int64_t oh_r    = oh_start;
-                int64_t ow_r    = ow_start;
-                for (int64_t r = 0; r < panel_rows; ++r) {
-                    const int64_t base_ih = oh_r * sh - pad_t;
-                    const int64_t base_iw = ow_r * sw - pad_l;
-                    RawElem *     out     = dst_blk + r * kb_i;
-                    int64_t       kk_done = 0;
-                    if (!empty_in) {
-                        while (kk_done < k_valid) {
-                            const int64_t k_cur = k_abs + kk_done;
-                            const int64_t tap   = k_cur / icg;
-                            const int64_t c     = k_cur % icg;
-                            const int64_t run   = std::min<int64_t>(k_valid - kk_done, icg - c);
-                            const int64_t khi   = tap / kw;
-                            const int64_t kwi   = tap % kw;
-                            const int64_t ih_i  = base_ih + khi * dh;
-                            const int64_t iw_i  = base_iw + kwi * dw;
-                            if (khi < kh && ih_i >= 0 && ih_i < ih && iw_i >= 0 && iw_i < iw) {
-                                CopyVec<RawElem>(
-                                    reinterpret_cast<const RawElem *>(im_bytes + ih_i * ih_stride + iw_i * iw_stride +
-                                                                      c * static_cast<int64_t>(elem_bytes)),
-                                    out + kk_done, run);
-                            } else {
-                                FillVec<RawElem>(out + kk_done, run, pad_val);
-                            }
-                            kk_done += run;
+                auto * dst_blk = reinterpret_cast<RawElem *>(dst_mc + ki * packed_a_block_stride);
+                if (empty_in) {
+                    FillVec<RawElem>(dst_blk, mb_i * kb_i, pad_val);
+                    ++ki;
+                    continue;
+                }
+                // Hoist tap/khi/kwi division outside panel_rows (zero stack arrays).
+                int64_t kk_done = 0;
+                while (kk_done < k_valid) {
+                    const int64_t k_cur = k_abs + kk_done;
+                    const int64_t tap   = k_cur / icg;
+                    const int64_t c     = k_cur % icg;
+                    const int64_t run   = std::min<int64_t>(k_valid - kk_done, icg - c);
+                    const int64_t khi   = tap / kw;
+                    const int64_t kwi   = tap % kw;
+                    const int64_t dh_kh = khi * dh - pad_t;
+                    const int64_t dw_kw = kwi * dw - pad_l;
+                    const int64_t c_off = c * static_cast<int64_t>(elem_bytes);
+
+                    int64_t oh_r = oh_start;
+                    int64_t ow_r = ow_start;
+                    for (int64_t r = 0; r < panel_rows; ++r) {
+                        const int64_t ih_i = oh_r * sh + dh_kh;
+                        const int64_t iw_i = ow_r * sw + dw_kw;
+                        RawElem *     out  = dst_blk + r * kb_i + kk_done;
+                        if (khi < kh && ih_i >= 0 && ih_i < ih && iw_i >= 0 && iw_i < iw) {
+                            CopyVec<RawElem>(reinterpret_cast<const RawElem *>(im_bytes + ih_i * ih_stride +
+                                                                               iw_i * iw_stride + c_off),
+                                             out, run);
+                        } else {
+                            FillVec<RawElem>(out, run, pad_val);
+                        }
+                        if (++ow_r == ow) {
+                            ow_r = 0;
+                            ++oh_r;
                         }
                     }
-                    if (kk_done < kb_i) {
-                        FillVec<RawElem>(out + kk_done, kb_i - kk_done, pad_val);
-                    }
-                    if (++ow_r == ow) {
-                        ow_r = 0;
-                        ++oh_r;
+                    kk_done += run;
+                }
+                if (k_valid < kb_i) {
+                    for (int64_t r = 0; r < panel_rows; ++r) {
+                        FillVec<RawElem>(dst_blk + r * kb_i + k_valid, kb_i - k_valid, pad_val);
                     }
                 }
                 if (panel_rows < mb_i) {

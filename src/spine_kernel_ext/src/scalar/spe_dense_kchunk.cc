@@ -220,8 +220,10 @@ void spe_dense_epilogue_finalize(acc_type                               acc_base
     constexpr bool    has_clip = HasFlag(epilogue_type, spe_epilogue_type::MinMaxClip);
     constexpr bool    has_rq   = HasFlag(epilogue_type, spe_epilogue_type::REQUANT);
     constexpr bool    has_dq   = HasFlag(epilogue_type, spe_epilogue_type::DEQUANT);
+    constexpr bool    has_hprq = HasFlag(epilogue_type, spe_epilogue_type::HP_REQUANT);
+    constexpr bool    has_hpdq = HasFlag(epilogue_type, spe_epilogue_type::HP_DEQUANT);
     constexpr bool    allow_rhs =
-        (is_quant && (has_rq || has_dq)) ||
+        (is_quant && (has_rq || has_dq || has_hprq || has_hpdq)) ||
         (!is_quant && std::is_same_v<OutT, _spe_fp16_> &&
          (epilogue_type == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP ||
           epilogue_type == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP)) ||
@@ -279,12 +281,12 @@ void spe_dense_epilogue_finalize(acc_type                               acc_base
         const auto *  rhs_mc   = rhs_root ? (rhs_root + mc * out_rhs_stride[0]) : nullptr;
         const auto *  rows_ptr = rows_base ? reinterpret_cast<const int32_t *>(rows_base + mc * rows_stride) : nullptr;
         for (int64_t ni = 0, nc = 0; ni < n; ni += nb_i, ++nc) {
-            const int64_t valid_n  = std::min<int64_t>(n - ni, nb_i);
-            const int64_t tile_off = mc * acc_tile_stride[0] + nc * acc_tile_stride[1];
-            const auto *  bias_ptr = bias_base ? bias_base + nc * bias_stride : nullptr;
-            const auto *  scale_ptr =
-                scale_base ? reinterpret_cast<const float *>(scale_base + nc * scale_stride) : nullptr;
-            const auto * cols_ptr =
+            const int64_t valid_n          = std::min<int64_t>(n - ni, nb_i);
+            const int64_t tile_off         = mc * acc_tile_stride[0] + nc * acc_tile_stride[1];
+            const auto *  bias_ptr         = bias_base ? bias_base + nc * bias_stride : nullptr;
+            const auto *  scale_base_bytes = scale_base ? (scale_base + nc * scale_stride) : nullptr;
+            const auto *  scale_ptr = scale_base_bytes ? reinterpret_cast<const float *>(scale_base_bytes) : nullptr;
+            const auto *  cols_ptr =
                 cols_base ? reinterpret_cast<const int32_t *>(cols_base + nc * cols_stride) : nullptr;
 
             for (int64_t r = 0; r < valid_m; ++r) {
@@ -304,48 +306,94 @@ void spe_dense_epilogue_finalize(acc_type                               acc_base
                     }
 
                     if constexpr (is_quant) {
-                        const int32_t col_corr = cols_ptr ? cols_ptr[c] : 0;
-                        const int32_t total    = static_cast<int32_t>(sum) + col_corr + row_corr;
-                        if constexpr (std::is_same_v<OutT, int32_t> && !has_rq && !has_dq) {
-                            out_row[c] = total;
-                        } else if constexpr (has_dq) {
-                            const float    sc      = scale_ptr ? scale_ptr[c] : 1.0f;
-                            const float    bv      = bias_ptr ? reinterpret_cast<const float *>(bias_ptr)[c] : 0.0f;
-                            // Preserve separate F32 multiply and add under FP contraction (matches upstream scalar/IME2).
-                            volatile float product = static_cast<float>(total) * sc;
-                            float          val     = product + bv;
+                        if constexpr (has_hprq || has_hpdq) {
+                            // HP quantized path: cols_sum/rows_sum are folded into FP16 bias.
+                            const float sc =
+                                scale_base_bytes ?
+                                    static_cast<float>(reinterpret_cast<const _spe_fp16_ *>(scale_base_bytes)[c]) :
+                                    1.0f;
+                            volatile float product = static_cast<float>(sum) * sc;
+                            _spe_fp16_     h       = static_cast<_spe_fp16_>(product);
+                            if (bias_ptr) {
+                                h = static_cast<_spe_fp16_>(
+                                    static_cast<float>(h) +
+                                    static_cast<float>(reinterpret_cast<const _spe_fp16_ *>(bias_ptr)[c]));
+                            }
                             if constexpr (has_clip) {
-                                val = std::min(std::max(val, min_f), max_f);
+                                const auto clip_lo = (has_hprq && !rhs_row) ? static_cast<_spe_fp16_>(min_i) :
+                                                                              static_cast<_spe_fp16_>(min_f);
+                                const auto clip_hi = (has_hprq && !rhs_row) ? static_cast<_spe_fp16_>(max_i) :
+                                                                              static_cast<_spe_fp16_>(max_f);
+                                h                  = std::min(std::max(h, clip_lo), clip_hi);
                             }
-                            const auto producer = static_cast<OutT>(val);
-                            if (rhs_row) {
-                                out_row[c] =
-                                    static_cast<OutT>(static_cast<float>(producer) + static_cast<float>(rhs_row[c]));
+                            if constexpr (has_hpdq) {
+                                const auto producer = static_cast<OutT>(h);
+                                if (rhs_row) {
+                                    out_row[c] = static_cast<OutT>(static_cast<float>(producer) +
+                                                                   static_cast<float>(rhs_row[c]));
+                                } else {
+                                    out_row[c] = producer;
+                                }
                             } else {
-                                out_row[c] = producer;
+                                if (rhs_row) {
+                                    const _spe_fp16_ r_h = static_cast<_spe_fp16_>(static_cast<int8_t>(rhs_row[c]));
+                                    const _spe_fp16_ rhs_term =
+                                        static_cast<_spe_fp16_>((static_cast<float>(r_h) -
+                                                                 static_cast<float>(static_cast<_spe_fp16_>(rhs_zp))) *
+                                                                static_cast<float>(static_cast<_spe_fp16_>(rhs_scale)));
+                                    h = static_cast<_spe_fp16_>(static_cast<float>(h) + static_cast<float>(rhs_term));
+                                    h = static_cast<_spe_fp16_>(static_cast<float>(h) *
+                                                                static_cast<float>(static_cast<_spe_fp16_>(ip_oscale)));
+                                    h = static_cast<_spe_fp16_>(static_cast<float>(h) +
+                                                                static_cast<float>(static_cast<_spe_fp16_>(ip_ozp)));
+                                }
+                                const int32_t q = FloatToInt32Rne(static_cast<float>(h));
+                                out_row[c]      = static_cast<OutT>(std::clamp(q, -128, 127));
                             }
-                        } else if constexpr (has_rq) {
-                            const float    sc      = scale_ptr ? scale_ptr[c] : 1.0f;
-                            const float    bv      = bias_ptr ? reinterpret_cast<const float *>(bias_ptr)[c] : 0.0f;
-                            volatile float product = static_cast<float>(total) * sc;
-                            float          val     = product + bv;
-                            if (rhs_row) {
+                        } else {
+                            const int32_t col_corr = cols_ptr ? cols_ptr[c] : 0;
+                            const int32_t total    = static_cast<int32_t>(sum) + col_corr + row_corr;
+                            if constexpr (std::is_same_v<OutT, int32_t> && !has_rq && !has_dq) {
+                                out_row[c] = total;
+                            } else if constexpr (has_dq) {
+                                const float    sc      = scale_ptr ? scale_ptr[c] : 1.0f;
+                                const float    bv      = bias_ptr ? reinterpret_cast<const float *>(bias_ptr)[c] : 0.0f;
+                                // Preserve separate F32 multiply and add under FP contraction (matches upstream scalar/IME2).
+                                volatile float product = static_cast<float>(total) * sc;
+                                float          val     = product + bv;
                                 if constexpr (has_clip) {
                                     val = std::min(std::max(val, min_f), max_f);
                                 }
-                                volatile float rhs_term =
-                                    (static_cast<float>(static_cast<int8_t>(rhs_row[c])) - static_cast<float>(rhs_zp)) *
-                                    rhs_scale;
-                                val += rhs_term;
-                                volatile float scaled = val * ip_oscale;
-                                const double   q      = std::nearbyintf(scaled + static_cast<float>(ip_ozp));
-                                out_row[c]            = static_cast<OutT>(std::clamp(q, -128.0, 127.0));
-                            } else {
-                                int32_t q = AddSatInt32(FloatToInt32Rne(val), out_zp);
-                                if constexpr (has_clip) {
-                                    q = std::clamp(q, min_i, max_i);
+                                const auto producer = static_cast<OutT>(val);
+                                if (rhs_row) {
+                                    out_row[c] = static_cast<OutT>(static_cast<float>(producer) +
+                                                                   static_cast<float>(rhs_row[c]));
+                                } else {
+                                    out_row[c] = producer;
                                 }
-                                out_row[c] = static_cast<OutT>(std::clamp(q, -128, 127));
+                            } else if constexpr (has_rq) {
+                                const float    sc      = scale_ptr ? scale_ptr[c] : 1.0f;
+                                const float    bv      = bias_ptr ? reinterpret_cast<const float *>(bias_ptr)[c] : 0.0f;
+                                volatile float product = static_cast<float>(total) * sc;
+                                float          val     = product + bv;
+                                if (rhs_row) {
+                                    if constexpr (has_clip) {
+                                        val = std::min(std::max(val, min_f), max_f);
+                                    }
+                                    volatile float rhs_term = (static_cast<float>(static_cast<int8_t>(rhs_row[c])) -
+                                                               static_cast<float>(rhs_zp)) *
+                                                              rhs_scale;
+                                    val += rhs_term;
+                                    volatile float scaled = val * ip_oscale;
+                                    const double   q      = std::nearbyintf(scaled + static_cast<float>(ip_ozp));
+                                    out_row[c]            = static_cast<OutT>(std::clamp(q, -128.0, 127.0));
+                                } else {
+                                    int32_t q = AddSatInt32(FloatToInt32Rne(val), out_zp);
+                                    if constexpr (has_clip) {
+                                        q = std::clamp(q, min_i, max_i);
+                                    }
+                                    out_row[c] = static_cast<OutT>(std::clamp(q, -128, 127));
+                                }
                             }
                         }
                     } else if constexpr (std::is_same_v<OutT, _spe_fp16_>) {
@@ -579,10 +627,13 @@ INSTANTIATE_SCALAR_FLOAT_FINALIZES(_spe_fp16_, 8, 16)
 INSTANTIATE_SCALAR_FLOAT_FINALIZES(_spe_fp16_, 16, 32)
 INSTANTIATE_SCALAR_FINALIZE(float, _spe_fp16_, 16, 32, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP)
 
-#define INSTANTIATE_SCALAR_QUANT_FINALIZES(MB, NB)                                                      \
-    INSTANTIATE_SCALAR_FINALIZE(int32_t, int8_t, MB, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)     \
-    INSTANTIATE_SCALAR_FINALIZE(int32_t, float, MB, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)      \
-    INSTANTIATE_SCALAR_FINALIZE(int32_t, _spe_fp16_, MB, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT) \
+#define INSTANTIATE_SCALAR_QUANT_FINALIZES(MB, NB)                                                         \
+    INSTANTIATE_SCALAR_FINALIZE(int32_t, int8_t, MB, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)        \
+    INSTANTIATE_SCALAR_FINALIZE(int32_t, int8_t, MB, NB, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT)     \
+    INSTANTIATE_SCALAR_FINALIZE(int32_t, float, MB, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)         \
+    INSTANTIATE_SCALAR_FINALIZE(int32_t, float, MB, NB, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT)      \
+    INSTANTIATE_SCALAR_FINALIZE(int32_t, _spe_fp16_, MB, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)    \
+    INSTANTIATE_SCALAR_FINALIZE(int32_t, _spe_fp16_, MB, NB, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT) \
     INSTANTIATE_SCALAR_FINALIZE(int32_t, int32_t, MB, NB, EPILOGUE_TYPE_NONE)
 
 INSTANTIATE_SCALAR_QUANT_FINALIZES(8, 8)
