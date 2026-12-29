@@ -58,12 +58,12 @@ export TMPDIR="$PWD"
 ```
 
 [导出器](../tools/triton_aot/export.py)默认扫描 `src/triton_kernel/kernels/*.py`。
-也可以显式列出模块。例如，带上 [Copy 样例](../test/triton_aot/copy_kernel.py)后，
+测试算子集中在 `test/triton_aot/kernels/`，需要显式指定。例如，带上 [Copy 样例](../test/triton_aot/kernels/copy.py)后，
 下列命令会生成包含两种 Attention 和一个 FP32 Copy 的独立测试包。
 
 ```bash
 "$python" tools/triton_aot/export.py build/triton/multi \
-  src/triton_kernel/kernels/attention.py test/triton_aot/copy_kernel.py
+  src/triton_kernel/kernels/attention.py test/triton_aot/kernels/copy.py
 ```
 
 | AOT 包文件 | 用途 |
