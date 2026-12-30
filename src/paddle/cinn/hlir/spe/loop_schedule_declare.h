@@ -104,9 +104,10 @@ ConvTransposeScratchBytes PlanConvTransposeScratch(int64_t mb, int64_t nb, int64
     int64_t input_channels, int64_t stride_width, int64_t elem_bytes, bool pad_row, int64_t col_elem_bytes = 0);
 
 // Output-owned transpose convolution, with one source-row/tap at a time.
-// The one composite call is indivisible: clear -> tap recurrence -> finalize.
-// Byte footprints describe the four data buffers and optional full pad row.
+// Keep the recurrence indivisible except for proven disjoint i8 phases,
+// which pack separately and finalize the column directly without ct_acc.
 struct Conv2dTransposeMmt4dDecl {
+    bool direct_quantize{ false };
     LoopScheduleProblem problem;
     int64_t base_output_width{ 0 };
     int64_t packed_input_channels{ 0 };

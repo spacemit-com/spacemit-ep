@@ -426,8 +426,8 @@ int64_t SolvedStep(const LoopScheduleDecision & decision, const std::string & ax
 
 }  // namespace
 
-// Each worker owns its output. Private F32/S32 state is cleared once, receives
-// every valid tap in order, then is finalized exactly once (including holes).
+// Each worker owns its output. Only a proven single contribution can bypass
+// the private accumulator and its ordered scatter (including holes).
 ir::stmt::BlockRef LowerConv2dTransposeMmt4d(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     using ::common::conv_transpose::CheckedProduct;
     const auto conv = invocation.op->dyn_cast<::paddle::dialect::Conv2dTransposeMmt4dOp>();
@@ -492,7 +492,10 @@ ir::stmt::BlockRef LowerConv2dTransposeMmt4d(const OpTileInvocation & invocation
         {e(CheckedProduct({mp, kp}, "packed feature elements"))}, input.tensor->type());
     const auto col = MakeTempTensor(TempName("ct_col", source_op),
         {e(CheckedProduct({mp, nb}, "column elements"))}, col_type);
-    const auto acc = MakeTempTensor(TempName("ct_acc", source_op), {e(acc_elements)}, acc_type);
+    ir::Tensor acc;
+    if (!decl.direct_quantize) {
+        acc = MakeTempTensor(TempName("ct_acc", source_op), {e(acc_elements)}, acc_type);
+    }
     const auto rhs = MakeTempTensor(TempName("ct_rhs", source_op), {e(rhs_elements)}, input.tensor->type());
     ir::Tensor pad;
     if (decl.pad_bytes) {
@@ -529,11 +532,9 @@ ir::stmt::BlockRef LowerConv2dTransposeMmt4d(const OpTileInvocation & invocation
                 {ir::Expr(pad), e(decl.pad_bytes / elem_bytes), integer ? ParameterPointer(invocation, CT::kInputZp) : MakeSpeFillValue(0.0, dtype)}, {ir::Expr(pad)},
                 {{"spe.name_space", "spekernel"}, {"spe.dtype", dtype}, {"spe.element_bytes", int(elem_bytes)}})));
         }
-        body.push_back(ir::stmt::Evaluate(MakeSpeCall("spe_fill_n",
-            {ir::Expr(acc), mul(out_width, e(nb)), MakeSpeFillValue(0.0, SpeDtypeName(acc_type))}, {ir::Expr(acc)},
-            {{"spe.name_space", "spekernel"}, {"spe.dtype", SpeDtypeName(acc_type)}, {"spe.element_bytes", 4}})));
         ir::Var kernel_h(TempName("ct_kh", source_op), common::Int(64));
-        ir::Var kernel_w(TempName("ct_kw", source_op), common::Int(64));
+        const auto kernel_w = decl.direct_quantize ? ScheduledAxis(decl.problem, "kw") :
+            ir::Var(TempName("ct_kw", source_op), common::Int(64));
         // Kernel=stride,dilation=1 has exactly one kernel row for this output
         // phase. K8S8 executes at most 8 tap GEMMs, not 64.
         const bool unique_row = dh == 1 && kh == sh;
@@ -592,6 +593,35 @@ ir::stmt::BlockRef LowerConv2dTransposeMmt4d(const OpTileInvocation & invocation
              {"spe.rhs_dtype", dtype}, {"spe.out_dtype", SpeDtypeName(col_type)}, {"spe.mb", int(mb)},
              {"spe.nb", int(nb)}, {"spe.kb", int(kb)}, {"spe.perm_inner", conv.perm_inner() ? 1 : 0},
              {"spe.epilogue_type", int(::paddle::dialect::SpineEpilogue::kNone)}});
+        const auto bias_ptr = conv.operand_source(2) ? ParameterPointer(invocation, 2, c_global) : MakeSpePadNull();
+        const auto quantize = [&](const ir::Tensor & src, ir::Expr dst, ir::Expr length,
+                                  ir::Expr row_stride, ir::Expr pixel_stride) {
+            return MakeSpeCall("spe_conv2d_transpose_finalize_quantize",
+                {ir::Expr(src), bias_ptr, ParameterPointer(invocation, CT::kScale, c_local), dst,
+                 MakeSpeArray({e(1), length}), MakeSpeArray({row_stride, e(nb)}),
+                 MakeSpeArray({out.strides_elements[1], pixel_stride}), channels,
+                 ScalarLoad(invocation, CT::kOutputZp)}, {ir::Expr(out.tensor)}, attrs);
+        };
+        if (decl.direct_quantize) {
+            // The window may start between phases. Map the first valid input
+            // back to its absolute output coordinate, then use the view pitch.
+            auto first = RegionBegin(block);
+            first[2] = add(mul(begin, e(sw)), ir::Expr(kernel_w));
+            const auto dst = add(ir::Expr(out.tensor), out.ElemOffset(first));
+            const auto finalize = quantize(col, dst, count, e(mp * nb), mul(out.strides_elements[2], e(sw)));
+            body.push_back(ir::stmt::Evaluate(pack_call));
+            const ir::stmt::BlockRef compute({ir::stmt::Evaluate(copy_call), ir::stmt::Evaluate(epilogue),
+                ir::stmt::Evaluate(matmul_call), ir::stmt::Evaluate(finalize)});
+            auto calls = decl.problem.calls;
+            for (auto & call : calls) {
+                call.lowered_stmts = {ir::stmt::IfThenElse(ir::GT::Make(count, e(0)),
+                    call.id == kCallPack ? ir::stmt::BlockRef(body) : compute)};
+            }
+            return ApplyLoopSchedule(calls, decl.problem.axes, decision);
+        }
+        body.push_back(ir::stmt::Evaluate(MakeSpeCall("spe_fill_n",
+            {ir::Expr(acc), mul(out_width, e(nb)), MakeSpeFillValue(0.0, SpeDtypeName(acc_type))}, {ir::Expr(acc)},
+            {{"spe.name_space", "spekernel"}, {"spe.dtype", SpeDtypeName(acc_type)}, {"spe.element_bytes", 4}})));
         std::vector<ir::Expr> col_args{
             ir::Expr(col), ir::Expr(acc), MakeSpeArray({e(ih_size), e(iw_size)}), MakeSpeArray({ih, begin}),
             MakeSpeArray({e(1), count}), MakeSpeArray({mul(count, e(nb)), e(nb), e(nb)}), tap, e(1),
@@ -622,12 +652,7 @@ ir::stmt::BlockRef LowerConv2dTransposeMmt4d(const OpTileInvocation & invocation
         } else {
             body.push_back(ir::stmt::For(kernel_h, e(0), e(kh), ir::ForType::Serial, ir::DeviceAPI::Host, taps_body));
         }
-        const auto bias_ptr = conv.operand_source(2) ? ParameterPointer(invocation, 2, c_global) : MakeSpePadNull();
-        const auto finalize = integer ? MakeSpeCall("spe_conv2d_transpose_finalize_quantize",
-            {ir::Expr(acc), bias_ptr, ParameterPointer(invocation, CT::kScale, c_local), output_ptr,
-             MakeSpeArray({e(1), out_width}), MakeSpeArray({e(acc_elements), e(nb)}),
-             MakeSpeArray({out.strides_elements[1], out.strides_elements[2]}), channels,
-             ScalarLoad(invocation, CT::kOutputZp)}, {ir::Expr(out.tensor)}, attrs) :
+        const auto finalize = integer ? quantize(acc, output_ptr, out_width, e(acc_elements), out.strides_elements[2]) :
             MakeSpeCall("spe_conv2d_transpose_finalize",
             {ir::Expr(acc), bias_ptr, output_ptr, MakeSpeArray({e(1), out_width}),
              MakeSpeArray({e(acc_elements), e(nb)}), MakeSpeArray({out.strides_elements[1], out.strides_elements[2]}),
