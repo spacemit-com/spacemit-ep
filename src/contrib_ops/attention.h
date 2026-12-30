@@ -4,6 +4,7 @@
 #include "contrib_ops/whole_operator_workspace.h"
 #include "core/core.h"
 #include "spacemit_epc_core.h"
+#include "spe_kernel_ext.h"
 #include "spe_kernel_func_types.h"
 
 namespace mlir::speir::speoperator {
@@ -16,13 +17,20 @@ struct Attributes {
 };
 
 struct Kernels {
-    int64_t                              mb{}, nb{}, kb{};
-    spekernel::spe_pack_function_def     pack_a, pack_k, pack_v;
-    spekernel::spe_mmt4d_function_def    gemm;
-    spekernel::spe_softmax_function_def  softmax;
-    spekernel::spe_binary_function_def   scale, add_mask;
-    spekernel::spe_memcpy2d_function_def copy;
-    bool                                 value_nk_view{};
+    int64_t                                        mb{}, nb{}, kb{};
+    spekernel::spe_pack_function_def               pack_a, pack_k, pack_v;
+    spekernel::spe_mmt4d_function_def              gemm;
+    spekernel::spe_softmax_function_def            softmax;
+    spekernel::spe_binary_function_def             scale, add_mask;
+    spekernel::spe_memcpy2d_function_def           copy;
+    bool                                           value_nk_view{};
+    spekernel_ext::spe_mmt4d_kchunk_acc_fn         pv_acc{ nullptr };
+    int64_t                                        acc_tile_bytes{};
+    spekernel_ext::spe_flash_online_softmax_f16_fn flash_online_softmax{ nullptr };
+    spekernel_ext::spe_flash_acc_rescale_f32_fn    flash_acc_rescale{ nullptr };
+    spekernel_ext::spe_flash_acc_finalize_f16_fn   flash_acc_finalize{ nullptr };
+    spekernel_ext::spe_flash_pack_v_f16_fn         flash_pack_v{ nullptr };
+    spekernel_ext::spe_flash_pv_acc_fn             flash_pv_acc{ nullptr };
 };
 
 struct Context {
@@ -52,6 +60,26 @@ const char * BindPlan(const Selection &                     selection,
                       int64_t                               output_size,
                       bool                                  plan_workspace,
                       workspace_detail::Prepared<Context> * result);
+
+// TCM-resident strip-mined FP16 FlashAttention plan (lock-free, zero shared
+// DDR workspace, zero grid barriers). A zero br keeps the existing Packed /
+// Cooperative / Reference path.
+struct FlashPlan {
+    int64_t br{}, bc{}, m_sub{};
+    size_t  q_packed{}, o_acc{}, k_tile{}, v_tile{}, scores_sub{}, p_packed_sub{};
+    size_t  scale_stage{}, m_buf{}, l_buf{}, alpha_sub{}, pad{}, bytes{};
+};
+
+FlashPlan PlanFlash(const Context &, int64_t workers, size_t capacity);
+void      ForwardFlash(const Context &,
+                       const FlashPlan &,
+                       const DLTensor *        inputs,
+                       int64_t                 input_size,
+                       const DLTensor *        output,
+                       int64_t                 worker,
+                       int64_t                 workers,
+                       spert::SharedBufferView scratch,
+                       spert::SharedBufferView external);
 
 // Default can split one head across a synchronized grid. A zero row count
 // keeps the independent Forward path, including for the whole-operator ABI.

@@ -395,6 +395,123 @@ inline spe_im2col_pack_kslice_3d_artifact get_spe_im2col_pack_kslice_3d_function
     return {};
 }
 
+// FlashAttention micro-kernels for TCM-resident strip-mined FP16 SDPA.
+// Online softmax optionally multiplies scores by FP16(qk_scale) before max and
+// exp, overwrites [0, valid_cols) of each row in-place with unnormalized
+// p_tilde = FP16(exp(score - m_new)), and zeroes [valid_cols, cols_pad).
+// Returns true iff !first_block and any alpha_out[r] != 1.0f.
+using spe_flash_online_softmax_f16_fn = bool (*)(void *  scores_io,
+                                                 int64_t rows,
+                                                 int64_t valid_cols,
+                                                 int64_t cols_pad,
+                                                 int64_t cols_stride,
+                                                 float * m_io,
+                                                 float * l_io,
+                                                 float * alpha_out,
+                                                 bool    first_block,
+                                                 float   qk_scale);
+
+// In-place per-row FP32 rescale of one 16 x (n_tiles * 32) accumulator strip.
+using spe_flash_acc_rescale_f32_fn = void (*)(void * acc, int64_t rows, int64_t n_tiles, const float * alpha);
+
+// Unpack one rows x dv (1 <= rows <= 16) strip from n_tiles contiguous 2048 B
+// FP32 accumulator tiles, divide logical row r by l[r] in FP32, narrow to FP16,
+// and write valid [0, dv) columns to dst with byte row stride dst_row_stride_bytes.
+using spe_flash_acc_finalize_f16_fn = void (*)(const void *  acc,
+                                               void *        dst,
+                                               int64_t       dst_row_stride_bytes,
+                                               int64_t       rows,
+                                               int64_t       dv,
+                                               int64_t       n_tiles,
+                                               const float * l);
+
+// Pack [rows, cols] FP16 value matrix into [ceil(cols/32), ceil(rows/8), 32, 8]
+// (Tile2D_T<8, 32>, ColMajor) with zero padding for tail rows and columns.
+using spe_flash_pack_v_f16_fn = void (*)(const void *           src,
+                                         std::array<int64_t, 2> src_stride,
+                                         void *                 dst,
+                                         std::array<int64_t, 2> dst_stride,
+                                         int64_t                rows,
+                                         int64_t                cols);
+
+// Fused per-row FP32 accumulator rescale + PV K-chunk accumulation across
+// arbitrary m >= 1 (16x32 micro-tiles). When init_zero is true, alpha and
+// need_rescale are ignored and accumulators start at zero.
+using spe_flash_pv_acc_fn = void (*)(const void *           lhs,
+                                     std::array<int64_t, 2> lhs_stride,
+                                     const void *           rhs,
+                                     std::array<int64_t, 2> rhs_stride,
+                                     void *                 acc,
+                                     std::array<int64_t, 2> acc_tile_stride,
+                                     const float *          alpha,
+                                     int64_t                m,
+                                     int64_t                n,
+                                     int64_t                kc,
+                                     bool                   init_zero,
+                                     bool                   need_rescale);
+
+struct spe_flash_online_softmax_f16_artifact {
+    spe_flash_online_softmax_f16_fn fn{ nullptr };
+    uint8_t                         arch{ 0 };
+};
+
+struct spe_flash_acc_rescale_f32_artifact {
+    spe_flash_acc_rescale_f32_fn fn{ nullptr };
+    uint8_t                      arch{ 0 };
+};
+
+struct spe_flash_acc_finalize_f16_artifact {
+    spe_flash_acc_finalize_f16_fn fn{ nullptr };
+    uint8_t                       arch{ 0 };
+};
+
+struct spe_flash_pack_v_f16_artifact {
+    spe_flash_pack_v_f16_fn fn{ nullptr };
+    uint8_t                 arch{ 0 };
+};
+
+struct spe_flash_pv_acc_artifact {
+    spe_flash_pv_acc_fn fn{ nullptr };
+    int64_t             acc_tile_bytes{ 0 };
+    std::type_index     acc_type{ typeid(void) };
+    uint8_t             arch{ 0 };
+};
+
+template <auto kernel>
+inline void spe_flash_pack_v_f16_entry(const void *           src,
+                                       std::array<int64_t, 2> src_stride,
+                                       void *                 dst,
+                                       std::array<int64_t, 2> dst_stride,
+                                       int64_t                rows,
+                                       int64_t                cols) {
+    kernel(ConstPackedPtr<_spe_fp16_, Tile2D<1, 1>>::from_raw(src), src_stride,
+           PackedPtr<_spe_fp16_, Tile2D_T<8, 32>, ColMajor>::from_raw(dst), dst_stride, rows, cols);
+}
+
+template <typename acc_type, auto kernel>
+inline void spe_flash_pv_acc_entry(const void *           lhs,
+                                   std::array<int64_t, 2> lhs_stride,
+                                   const void *           rhs,
+                                   std::array<int64_t, 2> rhs_stride,
+                                   void *                 acc,
+                                   std::array<int64_t, 2> acc_tile_stride,
+                                   const float *          alpha,
+                                   int64_t                m,
+                                   int64_t                n,
+                                   int64_t                kc,
+                                   bool                   init_zero,
+                                   bool                   need_rescale) {
+    kernel(ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>::from_raw(lhs), lhs_stride,
+           ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>::from_raw(rhs), rhs_stride, acc_type::from_raw(acc),
+           acc_tile_stride, alpha, m, n, kc, init_zero, need_rescale);
+}
+
+spe_flash_online_softmax_f16_artifact get_spe_flash_online_softmax_f16_function(uint64_t arch);
+spe_flash_acc_rescale_f32_artifact    get_spe_flash_acc_rescale_f32_function(uint64_t arch, std::type_index acc_type);
+spe_flash_acc_finalize_f16_artifact   get_spe_flash_acc_finalize_f16_function(uint64_t arch, std::type_index acc_type);
+spe_flash_pack_v_f16_artifact         get_spe_flash_pack_v_f16_function(uint64_t arch);
+spe_flash_pv_acc_artifact             get_spe_flash_pv_acc_function(uint64_t arch, std::type_index acc_type);
+
 }  // namespace mlir::speir::spekernel_ext
 
 namespace mlir::speir::spekernel_ext::scalar {
@@ -2326,10 +2443,98 @@ void spe_dense_epilogue_finalize(acc_type                               acc_base
                                  int64_t                                n_start,
                                  const void *                           epilogue);
 
+void spe_flash_acc_finalize_ime2_f16(const void *  acc,
+                                     void *        dst,
+                                     int64_t       dst_row_stride_bytes,
+                                     int64_t       rows,
+                                     int64_t       dv,
+                                     int64_t       n_tiles,
+                                     const float * l);
+
+void spe_flash_pack_v_f16(ConstPackedPtr<_spe_fp16_, Tile2D<1, 1>>         src,
+                          std::array<int64_t, 2>                           src_stride,
+                          PackedPtr<_spe_fp16_, Tile2D_T<8, 32>, ColMajor> dst,
+                          std::array<int64_t, 2>                           dst_stride,
+                          int64_t                                          rows,
+                          int64_t                                          cols);
+
+template <typename acc_type>
+void spe_flash_pv_acc(ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>> lhs,
+                      std::array<int64_t, 2>                    lhs_stride,
+                      ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>> rhs,
+                      std::array<int64_t, 2>                    rhs_stride,
+                      acc_type                                  acc,
+                      std::array<int64_t, 2>                    acc_tile_stride,
+                      const float *                             alpha,
+                      int64_t                                   m,
+                      int64_t                                   n,
+                      int64_t                                   kc,
+                      bool                                      init_zero,
+                      bool                                      need_rescale);
+
+template <>
+void spe_flash_pv_acc<PackedPtr<float, TileLayout<R<2>, C<4>, R<8>, C<8>>>>(
+    ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>            lhs,
+    std::array<int64_t, 2>                               lhs_stride,
+    ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>            rhs,
+    std::array<int64_t, 2>                               rhs_stride,
+    PackedPtr<float, TileLayout<R<2>, C<4>, R<8>, C<8>>> acc,
+    std::array<int64_t, 2>                               acc_tile_stride,
+    const float *                                        alpha,
+    int64_t                                              m,
+    int64_t                                              n,
+    int64_t                                              kc,
+    bool                                                 init_zero,
+    bool                                                 need_rescale);
+
 }  // namespace ime2
 }  // namespace mlir::speir::spekernel_ext
 
 namespace mlir::speir::spekernel_ext::scalar {
+
+bool spe_flash_online_softmax_f16(void *  scores_io,
+                                  int64_t rows,
+                                  int64_t valid_cols,
+                                  int64_t cols_pad,
+                                  int64_t cols_stride,
+                                  float * m_io,
+                                  float * l_io,
+                                  float * alpha_out,
+                                  bool    first_block,
+                                  float   qk_scale = 1.0f);
+
+template <typename AccTile>
+void spe_flash_acc_rescale_f32(void * acc, int64_t rows, int64_t n_tiles, const float * alpha);
+
+template <typename AccTile>
+void spe_flash_acc_finalize_f16(const void *  acc,
+                                void *        dst,
+                                int64_t       dst_row_stride_bytes,
+                                int64_t       rows,
+                                int64_t       dv,
+                                int64_t       n_tiles,
+                                const float * l);
+
+void spe_flash_pack_v_f16(ConstPackedPtr<_spe_fp16_, Tile2D<1, 1>>         src,
+                          std::array<int64_t, 2>                           src_stride,
+                          PackedPtr<_spe_fp16_, Tile2D_T<8, 32>, ColMajor> dst,
+                          std::array<int64_t, 2>                           dst_stride,
+                          int64_t                                          rows,
+                          int64_t                                          cols);
+
+template <typename acc_type>
+void spe_flash_pv_acc(ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>> lhs,
+                      std::array<int64_t, 2>                    lhs_stride,
+                      ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>> rhs,
+                      std::array<int64_t, 2>                    rhs_stride,
+                      acc_type                                  acc,
+                      std::array<int64_t, 2>                    acc_tile_stride,
+                      const float *                             alpha,
+                      int64_t                                   m,
+                      int64_t                                   n,
+                      int64_t                                   kc,
+                      bool                                      init_zero,
+                      bool                                      need_rescale);
 
 template <typename lhs_type, typename rhs_type, typename acc_type>
 void spe_mmt4d_kchunk_acc(lhs_type               lhs,
@@ -2709,5 +2914,26 @@ inline std::enable_if_t<!spekernel::is_pack_storage<in_type, out_type>> spe_im2c
     spe_im2col_pack_kslice_3d(src, i_stride_bytes, dst, packed_a_stride, i_size, o_size, m_start, m_count, kernel,
                               strides, dilations, pads, icg, k_begin, k_count, pad);
 }
+
+bool spe_flash_online_softmax_f16(void *  scores_io,
+                                  int64_t rows,
+                                  int64_t valid_cols,
+                                  int64_t cols_pad,
+                                  int64_t cols_stride,
+                                  float * m_io,
+                                  float * l_io,
+                                  float * alpha_out,
+                                  bool    first_block,
+                                  float   qk_scale = 1.0f);
+
+void spe_flash_acc_rescale_ime2_f32(void * acc, int64_t rows, int64_t n_tiles, const float * alpha);
+
+void spe_flash_acc_finalize_ime2_f16(const void *  acc,
+                                     void *        dst,
+                                     int64_t       dst_row_stride_bytes,
+                                     int64_t       rows,
+                                     int64_t       dv,
+                                     int64_t       n_tiles,
+                                     const float * l);
 
 }  // namespace mlir::speir::spekernel_ext::rvv

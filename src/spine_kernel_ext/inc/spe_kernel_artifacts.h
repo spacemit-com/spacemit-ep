@@ -446,6 +446,13 @@ SpeKernelNs SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget arch,
 SpeKernelNs SelectSpeIm2colPackKSlice2dNs(SpeKernelTarget arch, int dtype, int mb, int kb);
 SpeKernelNs SelectSpeIm2colPackKSlice3dNs(SpeKernelTarget arch, int dtype, int mb, int kb);
 
+// FlashAttention micro-kernel inventory selectors.
+SpeKernelNs SelectSpeFlashOnlineSoftmaxF16Ns(SpeKernelTarget arch);
+SpeKernelNs SelectSpeFlashAccRescaleF32Ns(SpeKernelTarget arch, std::type_index acc_type);
+SpeKernelNs SelectSpeFlashAccFinalizeF16Ns(SpeKernelTarget arch, std::type_index acc_type);
+SpeKernelNs SelectSpeFlashPackVF16Ns(SpeKernelTarget arch);
+SpeKernelNs SelectSpeFlashPvAccNs(SpeKernelTarget arch, std::type_index acc_type);
+
 // Init/Prepare run on the host (GP) cores, which lack the IME1/IME2 instructions
 // the forward tiles use. Derive a host-safe arch (drop the IME bits, report the
 // GP rvv vector width) so init-side weight packing selects a scalar/rvv kernel

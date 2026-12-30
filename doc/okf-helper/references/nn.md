@@ -1983,3 +1983,18 @@ sum(input, 0, {row_pitch_bytes, sizeof(float)}, output, 0,
 #### 证据
 
 `spacemit_ep_test_spine_kernel_ext`（`SpeDenseKChunkTest.*`）覆盖标量、RVV、IME1 与 IME2 的 SeqK（`init_zero=false`）与 Split-K（`split_count>1`）正确性、FP16 `+4097/-4096` 抵消与 HP 偏置舍入边界、FP32/FP16/FP16-HP/INT8-REQUANT/INT8-HP-REQUANT/INT8-DEQUANT/INT8-HP-DEQUANT 全部残差加路径（`out_rhs == out` 原地与 `out_rhs != out` 独立跨步非原地均对照主线 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2`）、`unpack_matrix_ref` 对硬件折叠累加器视图的逐元素校验、IME1/IME2 DirectConv2D（3×3 s1）与 DirectConv1D（1×{3,5,7,11} s1）、2D/3D 融合 im2col 字节级对比，以及裁剪后处理/累加器布局失配反例；`DenseKBlocking.*` 验证 Default 派发层在 K1/K3 统一代价模型、宏块双缓冲 Tiled Split-K、1D/2D/3D 卷积（含 `conv_nd_mmt4d`、`conv_nd_mmt4d_with_binary` 与 `conv1d_direct_int8`，以及 `icg < kb` 保持 `None`）、批量 `transA` Split-K、动态形状/同 shape 重绑定/非紧凑步长、外部 scratch 别名保护与回退路径下的端到端一致性。
+
+### FlashAttention Micro-Kernels {#flash-attention-micro-kernels}
+
+- 所列实例状态（Status）为 `stable`；作用域（Scope）为 `spekernel_ext`。
+- 选择器：`SelectSpeFlashOnlineSoftmaxF16Ns`、`SelectSpeFlashAccRescaleF32Ns`、`SelectSpeFlashAccFinalizeF16Ns`、`SelectSpeFlashPackVF16Ns`、`SelectSpeFlashPvAccNs`；运行时工厂：`get_spe_flash_online_softmax_f16_function`、`get_spe_flash_acc_rescale_f32_function`、`get_spe_flash_acc_finalize_f16_function`、`get_spe_flash_pack_v_f16_function`、`get_spe_flash_pv_acc_function`（累加器类按 `spe_mmt4d_kchunk_acc_artifact::acc_type` 分派）。
+
+#### 架构（Arch）
+
+- `ime2`（VLENB128）：`spe_flash_pack_v_f16`（`PackedPtr` ABI，12 条 `smt.vpack.vv` 覆盖整 64 列、`1..63` 尾列及 `1..7` 尾行）、`spe_flash_pv_acc`（`PackedPtr` ABI，任意 `m ≥ 1` 寄存器内逐行 FP32 缩放 + `MMT4D_FP16_M16N32K8_COMPUTE_LOOP` 融合累加，零栈缓冲）与 `spe_flash_acc_finalize_ime2_f16`（`TileLayout<R<2>, C<4>, R<8>, C<8>>`，复用 `MMT4D_FP16_UNPACK_M16N32`/`CONVERT`/`STORE`，零栈缓冲）。
+- `rvv`（动态 VL）：`spe_flash_online_softmax_f16`（可选融合 FP16 `qk_scale`，正有限 scale 外提的 8 行 `e16m2` max + 共享 `vmaxu` NaN 检测、向量 `e32m1` 七阶 `exp` 更新 `alpha` 零 `expf` 调用、整行循环单 asm `e32m4` 约束四阶 minimax `exp2`（`c0=1` 精确，零 `vfmv.v.f` 与零常量重载），零栈缓冲）、`spe_flash_acc_rescale_ime2_f32`（`TileLayout<R<2>, C<4>, R<8>, C<8>>`，VLEN≥1024 64 通道向量缩放 + 动态 VL 回退）及 `spe_flash_acc_finalize_ime2_f16`。
+- `scalar`：`spe_flash_online_softmax_f16`、`spe_flash_pack_v_f16`，以及覆盖 `TileLayout<R<2>, C<4>, R<8>, C<8>>` 与 `Tile2D<16, 32>` 两种 `16×32` 累加器布局的 `spe_flash_pv_acc` / `spe_flash_acc_rescale_f32` / `spe_flash_acc_finalize_f16`。
+
+#### 证据
+
+`spacemit_ep_test_spine_kernel_ext`（`SpeFlashAttentionTest.*`）、`spacemit_ep_test_backend_default`（`OperatorAttentionFlash.*`）与 `spacemit_ep_test_contrib_ops`（`SharedAttentionWorkspace.EpcFlashAttentionSingleWorkerTcmIsolationAndRebind`）验证微内核多块在线 softmax（含正/负融合 `qk_scale` 与大 `m_sub`）、`spe_flash_pack_v_f16` 全尾列/尾行越界保护、`spe_flash_pv_acc` 多条带融合累加、折叠累加器 round-trip、K3/K1/FP32/短序列回退守卫、簇对齐调度断言、异构每 worker TCM 归属不变性、mask/Swin/反步长/全屏蔽行、A→B→A 重绑定及无同步 EPC 隔离执行。

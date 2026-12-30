@@ -5375,6 +5375,106 @@ const std::vector<Im2colPackKSlice3dEntry> & Im2colPackKSlice3dTable() {
     return kTable;
 }
 
+struct FlashOnlineSoftmaxEntry {
+    SpeKernelArch                        arch;
+    size_t                               vector_info;
+    ske::spe_flash_online_softmax_f16_fn fn;
+};
+
+const std::vector<FlashOnlineSoftmaxEntry> & FlashOnlineSoftmaxTable() {
+    static const std::vector<FlashOnlineSoftmaxEntry> kTable = {
+        { SpeKernelArch::kRvv,    0, KCHUNK_RVV_FN(&ske::rvv::spe_flash_online_softmax_f16) },
+        { SpeKernelArch::kScalar, 0, &ske::scalar::spe_flash_online_softmax_f16             },
+    };
+    return kTable;
+}
+
+struct FlashAccRescaleEntry {
+    SpeKernelArch                     arch;
+    size_t                            vector_info;
+    std::type_index                   acc_type;
+    ske::spe_flash_acc_rescale_f32_fn fn;
+};
+
+const std::vector<FlashAccRescaleEntry> & FlashAccRescaleTable() {
+    using Ime2AccTile                                     = TileLayout<R<2>, C<4>, R<8>, C<8>>;
+    static const std::vector<FlashAccRescaleEntry> kTable = {
+        { SpeKernelArch::kRvv, 0, typeid(ConstPackedPtr<float, Ime2AccTile>),
+         KCHUNK_RVV_FN(&ske::rvv::spe_flash_acc_rescale_ime2_f32) },
+        { SpeKernelArch::kScalar, 0, typeid(ConstPackedPtr<float, Ime2AccTile>),
+         &ske::scalar::spe_flash_acc_rescale_f32<Ime2AccTile> },
+        { SpeKernelArch::kScalar, 0, typeid(ConstPackedPtr<float, Tile2D<16, 32>>),
+         &ske::scalar::spe_flash_acc_rescale_f32<Tile2D<16, 32>> },
+    };
+    return kTable;
+}
+
+struct FlashAccFinalizeEntry {
+    SpeKernelArch                      arch;
+    size_t                             vector_info;
+    std::type_index                    acc_type;
+    ske::spe_flash_acc_finalize_f16_fn fn;
+};
+
+const std::vector<FlashAccFinalizeEntry> & FlashAccFinalizeTable() {
+    using Ime2AccTile                                      = TileLayout<R<2>, C<4>, R<8>, C<8>>;
+    static const std::vector<FlashAccFinalizeEntry> kTable = {
+        { SpeKernelArch::kIme2, 128, typeid(ConstPackedPtr<float, Ime2AccTile>),
+         KCHUNK_IME2_FN(&ske::ime2::spe_flash_acc_finalize_ime2_f16) },
+        { SpeKernelArch::kRvv, 0, typeid(ConstPackedPtr<float, Ime2AccTile>),
+         KCHUNK_RVV_FN(&ske::rvv::spe_flash_acc_finalize_ime2_f16) },
+        { SpeKernelArch::kScalar, 0, typeid(ConstPackedPtr<float, Ime2AccTile>),
+         &ske::scalar::spe_flash_acc_finalize_f16<Ime2AccTile> },
+        { SpeKernelArch::kScalar, 0, typeid(ConstPackedPtr<float, Tile2D<16, 32>>),
+         &ske::scalar::spe_flash_acc_finalize_f16<Tile2D<16, 32>> },
+    };
+    return kTable;
+}
+
+struct FlashPackVEntry {
+    SpeKernelArch                arch;
+    size_t                       vector_info;
+    ske::spe_flash_pack_v_f16_fn fn;
+};
+
+const std::vector<FlashPackVEntry> & FlashPackVTable() {
+    static const std::vector<FlashPackVEntry> kTable = {
+        { SpeKernelArch::kIme2,   128,
+         KCHUNK_IME2_FN((&ske::spe_flash_pack_v_f16_entry<&ske::ime2::spe_flash_pack_v_f16>) )              },
+        { SpeKernelArch::kScalar, 0,   &ske::spe_flash_pack_v_f16_entry<&ske::scalar::spe_flash_pack_v_f16> },
+    };
+    return kTable;
+}
+
+struct FlashPvAccEntry {
+    SpeKernelArch            arch;
+    size_t                   vector_info;
+    std::type_index          acc_type;
+    int64_t                  acc_tile_bytes;
+    ske::spe_flash_pv_acc_fn fn;
+};
+
+const std::vector<FlashPvAccEntry> & FlashPvAccTable() {
+    using Ime2AccTile                                = TileLayout<R<2>, C<4>, R<8>, C<8>>;
+    using ScalarAccTile                              = Tile2D<16, 32>;
+    static const std::vector<FlashPvAccEntry> kTable = {
+        { SpeKernelArch::kIme2,   128, typeid(ConstPackedPtr<float, Ime2AccTile>),
+         static_cast<int64_t>(PackedPtr<float, Ime2AccTile>::tile_bytes),
+         KCHUNK_IME2_FN(
+              (&ske::spe_flash_pv_acc_entry<PackedPtr<float, Ime2AccTile>,
+         &ske::ime2::spe_flash_pv_acc<PackedPtr<float,   Ime2AccTile>>>) ) },
+        { SpeKernelArch::kScalar, 0,   typeid(ConstPackedPtr<float, Ime2AccTile>),
+         static_cast<int64_t>(PackedPtr<float, Ime2AccTile>::tile_bytes),
+         &ske::spe_flash_pv_acc_entry<PackedPtr<float,       Ime2AccTile>,
+         &ske::scalar::spe_flash_pv_acc<PackedPtr<float, Ime2AccTile>>>    },
+        { SpeKernelArch::kScalar, 0,   typeid(ConstPackedPtr<float, ScalarAccTile>),
+         static_cast<int64_t>(PackedPtr<float, ScalarAccTile>::tile_bytes),
+         &ske::spe_flash_pv_acc_entry<PackedPtr<float,       ScalarAccTile>,
+         &ske::scalar::spe_flash_pv_acc<PackedPtr<float, ScalarAccTile>>>  },
+    };
+    return kTable;
+}
+
 #undef KCHUNK_IME2_FN
 #undef KCHUNK_IME1_FN
 #undef KCHUNK_RVV_FN
@@ -5399,7 +5499,9 @@ int DTypeByteWidth(int dtype) {
 void RetainDenseKChunkKernels() {
     volatile size_t retained = Mmt4dKChunkAccTable().size() + DirectConv2dKChunkAccTable().size() +
                                DenseFinalizeTable().size() + Im2colPackKSliceTable().size() +
-                               Im2colPackKSlice3dTable().size();
+                               Im2colPackKSlice3dTable().size() + FlashOnlineSoftmaxTable().size() +
+                               FlashAccRescaleTable().size() + FlashAccFinalizeTable().size() +
+                               FlashPackVTable().size() + FlashPvAccTable().size();
     (void) retained;
 }
 
@@ -5470,6 +5572,51 @@ SpeKernelNs SelectSpeIm2colPackKSlice3dNs(SpeKernelTarget arch, int dtype, int m
     throw std::invalid_argument("unsupported ext spe_im2col_pack_kslice_3d instance");
 }
 
+SpeKernelNs SelectSpeFlashOnlineSoftmaxF16Ns(SpeKernelTarget arch) {
+    for (const auto & entry : FlashOnlineSoftmaxTable()) {
+        if (MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_flash_online_softmax_f16 instance");
+}
+
+SpeKernelNs SelectSpeFlashAccRescaleF32Ns(SpeKernelTarget arch, std::type_index acc_type) {
+    for (const auto & entry : FlashAccRescaleTable()) {
+        if (entry.acc_type == acc_type && MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_flash_acc_rescale_f32 instance");
+}
+
+SpeKernelNs SelectSpeFlashAccFinalizeF16Ns(SpeKernelTarget arch, std::type_index acc_type) {
+    for (const auto & entry : FlashAccFinalizeTable()) {
+        if (entry.acc_type == acc_type && MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_flash_acc_finalize_f16 instance");
+}
+
+SpeKernelNs SelectSpeFlashPackVF16Ns(SpeKernelTarget arch) {
+    for (const auto & entry : FlashPackVTable()) {
+        if (MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_flash_pack_v_f16 instance");
+}
+
+SpeKernelNs SelectSpeFlashPvAccNs(SpeKernelTarget arch, std::type_index acc_type) {
+    for (const auto & entry : FlashPvAccTable()) {
+        if (entry.acc_type == acc_type && MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
+            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+        }
+    }
+    throw std::invalid_argument("unsupported ext spe_flash_pv_acc instance");
+}
+
 }  // namespace backends
 }  // namespace cinn
 
@@ -5531,6 +5678,59 @@ spe_im2col_pack_kslice_3d_artifact get_spe_im2col_pack_kslice_3d_function(uint64
         if (entry.fn != nullptr && entry.layout == layout &&
             cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
             return { entry.fn, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+spe_flash_online_softmax_f16_artifact get_spe_flash_online_softmax_f16_function(uint64_t arch) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::FlashOnlineSoftmaxTable()) {
+        if (entry.fn != nullptr && cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+spe_flash_acc_rescale_f32_artifact get_spe_flash_acc_rescale_f32_function(uint64_t arch, std::type_index acc_type) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::FlashAccRescaleTable()) {
+        if (entry.fn != nullptr && entry.acc_type == acc_type &&
+            cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+spe_flash_acc_finalize_f16_artifact get_spe_flash_acc_finalize_f16_function(uint64_t arch, std::type_index acc_type) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::FlashAccFinalizeTable()) {
+        if (entry.fn != nullptr && entry.acc_type == acc_type &&
+            cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+spe_flash_pack_v_f16_artifact get_spe_flash_pack_v_f16_function(uint64_t arch) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::FlashPackVTable()) {
+        if (entry.fn != nullptr && cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, static_cast<uint8_t>(entry.arch) };
+        }
+    }
+    return {};
+}
+
+spe_flash_pv_acc_artifact get_spe_flash_pv_acc_function(uint64_t arch, std::type_index acc_type) {
+    const cinn::backends::SpeKernelTarget target(arch);
+    for (const auto & entry : cinn::backends::FlashPvAccTable()) {
+        if (entry.fn != nullptr && entry.acc_type == acc_type &&
+            cinn::backends::MatchesTargetArch(target, entry.arch, entry.vector_info)) {
+            return { entry.fn, entry.acc_tile_bytes, entry.acc_type, static_cast<uint8_t>(entry.arch) };
         }
     }
     return {};

@@ -134,6 +134,7 @@ Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后
 
 - `spe_dense_kchunk.cc` 采用 `PackedPtr` 接口为 `spe_mmt4d_kchunk_acc`、`spe_direct_conv2d_kchunk_acc`（3×3 s1）、`spe_dense_epilogue_finalize`（显式可选 `out_rhs` 残差输入与精简生产后处理集：浮点 `NONE`/`ADD_BIAS`/`ADD_BIAS_MINMAXCLIP`/`HP_ADD_BIAS_MINMAXCLIP`，INT8 `REQUANT`/`DEQUANT` 及诊断 `NONE`→INT32；当 `out_rhs != nullptr` 时在 `ADD_BIAS_MINMAXCLIP`/`HP_ADD_BIAS_MINMAXCLIP`/`REQUANT`/`DEQUANT` 上执行原地或非原地残差加）和 `spe_im2col_pack_kslice_2d` 提供通用行优先标量参考实现。
 - `spacemit_ep_test_spine_kernel_ext`（`SpeDenseKChunkTest.*`）直接校验标量、RVV 与 IME2 实例的语义一致性和产物选择器。详见 [OKF 稠密 K 分块内核](../okf-helper/references/nn.md#dense-k-blocking-and-split-k-kernels)。
+- `spe_flash_attention.cc` 为 TCM 常驻分块 FP16 FlashAttention 提供标量参考实现：`spe_flash_online_softmax_f16`（支持可选 FP16 `qk_scale` 融合，原地输出未归一化概率并补零填充列，更新 running rowmax/rowsum 与 rescale 因子）、`spe_flash_pack_v_f16`（`PackedPtr` V 矩阵打包），以及面向 `TileLayout<R<2>, C<4>, R<8>, C<8>>` 与 `Tile2D<16, 32>` 两种 `16×32` 累加器布局的 `spe_flash_pv_acc`（融合逐行缩放与 PV K 分块累加）、`spe_flash_acc_rescale_f32` 与 `spe_flash_acc_finalize_f16`。详见 [OKF FlashAttention 微内核](../okf-helper/references/nn.md#flash-attention-micro-kernels)。
 
 - `spe_poolnd_nc.cc` 对紧凑排列的有效采样点执行与秩无关的最大池化（F32/F16/I8）、平均池化（F32/F16）和量化平均池化（I8）。
   调用方提供几何参数及按声明填充显式确定的除数。INT8 使用校正后的 I64 累加和不受舍入模式影响的私有最终 RNE 函数，已有量化辅助函数不变。

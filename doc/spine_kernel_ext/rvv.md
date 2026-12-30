@@ -293,3 +293,7 @@ INT8 REQUANT 和 FP16/FP32 DEQUANT 语义见 [MV 约定](scalar.md#int8-mv)。
 
 - `spe_mmt4d_kchunk_acc` 与全原生 RVV `spe_dense_epilogue_finalize` 采用 `PackedPtr` 接口导出 `perm_inner=true` 的 FP32 `m4n16k8`/`m8n16k8`/`m8n32k8` 与 FP16 `m4n16k8`/`m8n16k8` 行优先累加块实现（VLEN=256 `m8n16k8` 与 VLEN=1024 `m8n32k8` 均采用 `B` 双缓冲手写交错调度汇编，其余几何与非连续步幅使用动态 VL `e32m1`/`e32m2` 向量化回退，支持 `NONE`/`ADD_BIAS`/`ADD_BIAS_MINMAXCLIP` 及 `out_rhs != nullptr` 时的原地/非原地残差加，零栈缓冲）。
 - `spe_im2col_pack_kslice_2d` 与 `spe_im2col_pack_kslice_3d` 按等宽字节存储视图（4B/2B/1B）共享实现，直接从 1D NWC / 2D NHWC / 3D NDHWC 融合切片打包任意 1D/2D/3D 卷积的 `[k_begin, k_begin + k_count)`，无坐标或填充栈缓冲，消除整矩阵 im2col DDR 工作区。详见 [OKF 稠密 K 分块内核](../okf-helper/references/nn.md#dense-k-blocking-and-split-k-kernels)。
+
+## FlashAttention 微内核
+
+- `spe_flash_attention.cc` 提供动态 VL、零栈缓冲、零 libc `expf` 调用的 `spe_flash_online_softmax_f16`（支持可选融合 FP16 `qk_scale`，三阶段执行：正有限 `scale_h` 外提的 8 行 `e16m2` 并行最大值归约与跨 8 行共享 `tu` `vmaxu` NaN 检测、向量 `e32m1` 七阶 `exp` 更新 `m_new`/`alpha` 及特殊行判定、整行循环单内联汇编 `e32m4` 约束四阶 minimax `exp2`（`c0=1` 精确，`c0/c1/c2` 驻留 `v20..v31`，循环内零 `vfmv.v.f` 与零常量重载）+ FP32 求和 + FP16 写回 + 融合 `l_io` 更新并清零填充列），以及面向 IME2 折叠布局 `TileLayout<R<2>, C<4>, R<8>, C<8>>` 的 `spe_flash_acc_rescale_ime2_f32`（VLEN≥1024 采用 `e32m2` 64 通道向量广播缩放，其余 VLEN 走 8 通道动态 VL 回退）和 `spe_flash_acc_finalize_ime2_f16`。详见 [OKF FlashAttention 微内核](../okf-helper/references/nn.md#flash-attention-micro-kernels)。

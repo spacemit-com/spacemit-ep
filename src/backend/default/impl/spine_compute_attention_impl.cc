@@ -38,6 +38,9 @@ class SpineAttentionDispatch final : public ComputeDispatch {
     }
 
     std::string_view Name() const override {
+        if (flash_.br) {
+            return selection_.swin ? "swin_attention_flash" : "attention_flash";
+        }
         if (cooperative_.rows) {
             return "attention_cooperative";
         }
@@ -69,10 +72,22 @@ class SpineAttentionDispatch final : public ComputeDispatch {
         SPINE_EXPECT(!error, "Default Attention metadata preparation failed: {}", error ? error : "");
         SPINE_EXPECT(prepared.worker_bytes > 0 && prepared.worker_bytes <= size_t(INT64_MAX),
                      "Default Attention workspace overflow");
-        geometry_     = prepared.context;
-        cooperative_  = selection_.swin ? attention::CooperativePlan{} :
-                                          attention::PlanCooperative(geometry_, workers_, options.shared_mem_bytes);
-        worker_bytes_ = static_cast<int64_t>(std::max(prepared.worker_bytes, cooperative_.worker_bytes));
+        geometry_    = prepared.context;
+        // Dispatch hierarchy when options.shared_mem_bytes > 0:
+        //   1. Full-head Packed (when PlanAttention(S) fits TCM — both PlanFlash and
+        //      PlanCooperative decline so short/medium heads keep zero-overhead Packed).
+        //   2. TCM-resident FP16 FlashAttention (PlanFlash): lock-free, 0 shared DDR
+        //      scores, FP32 online softmax + FP32 O accumulator. Preferred over
+        //      Cooperative whenever feasible (beats Cooperative across t=8 and most
+        //      t=4 shapes while avoiding O(S^2) shared DDR workspace).
+        //   3. Cooperative (for FP32 or FP16 shapes where Flash cannot fit TCM).
+        // When options.shared_mem_bytes == 0, both plans stay empty and Run() uses Forward().
+        flash_       = attention::PlanFlash(geometry_, workers_, options.shared_mem_bytes);
+        cooperative_ = (selection_.swin || flash_.br) ?
+                           attention::CooperativePlan{} :
+                           attention::PlanCooperative(geometry_, workers_, options.shared_mem_bytes);
+        worker_bytes_ =
+            static_cast<int64_t>(std::max({ prepared.worker_bytes, cooperative_.worker_bytes, flash_.bytes }));
     }
 
     void Run(const std::vector<DLTensor *> & inputs,
@@ -96,6 +111,12 @@ class SpineAttentionDispatch final : public ComputeDispatch {
                 "Default Attention input/output must not overlap");
         }
         auto * local = static_cast<uint8_t *>(workspace) + cooperative_.shared_bytes + worker_id * worker_bytes_;
+        if (flash_.br && worker_num == workers_) {
+            attention::ForwardFlash(
+                geometry_, flash_, descriptors.data(), input_count_, &descriptors[kOutputPort], worker_id, worker_num,
+                context ? context->shared_buffer() : spert::SharedBufferView{}, { local, size_t(worker_bytes_) });
+            return;
+        }
         if (cooperative_.rows && context && worker_num == workers_ && context->grid_dim() == worker_num &&
             context->grid_dim(1) == 1 && context->grid_dim(2) == 1 &&
             workspace::AlignPadding(reinterpret_cast<uintptr_t>(workspace)) == 0) {
@@ -120,6 +141,7 @@ class SpineAttentionDispatch final : public ComputeDispatch {
     const size_t                        input_count_;
     std::array<size_t, kOutputPort + 1> ranks_{}, bytes_{};
     attention::Context                  geometry_{};
+    attention::FlashPlan                flash_{};
     attention::CooperativePlan          cooperative_{};
     int64_t                             worker_bytes_{ 0 };
     int64_t                             workers_{ 1 };
