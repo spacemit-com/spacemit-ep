@@ -6,6 +6,7 @@
 #include "backend/default/operator_item.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
+#include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
 
 namespace spacemit::operator_impl {
@@ -38,6 +39,178 @@ bool SingletonViewPath(pir::Value source, pir::Value destination) {
     }
     const auto from = Shape(source), to = Shape(destination);
     return from.empty() || to.empty() || from.back() == to.back();
+}
+
+bool ReadImmutableReshapeShape(const pir::Operation * op, core::SpineDims * target) {
+    if (!op || op->name() != "pd_op.reshape" || op->num_operands() != 1 || op->num_results() != 1 ||
+        !op->HasAttribute("shape")) {
+        return false;
+    }
+    if (const auto allow_attr = op->attribute("allowzero")) {
+        if (allow_attr.isa<pir::BoolAttribute>()) {
+            if (allow_attr.dyn_cast<pir::BoolAttribute>().data()) {
+                return false;
+            }
+        } else if (allow_attr.isa<pir::Int64Attribute>()) {
+            if (allow_attr.dyn_cast<pir::Int64Attribute>().data() != 0) {
+                return false;
+            }
+        } else if (allow_attr.isa<pir::Int32Attribute>()) {
+            if (allow_attr.dyn_cast<pir::Int32Attribute>().data() != 0) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    const auto shape_attr = op->attribute("shape").dyn_cast<pir::ArrayAttribute>();
+    if (!shape_attr) {
+        return false;
+    }
+    target->clear();
+    target->reserve(shape_attr.size());
+    int inferred_count = 0;
+    for (size_t i = 0; i < shape_attr.size(); ++i) {
+        int64_t dim = 0;
+        if (const auto i64 = shape_attr.at(i).dyn_cast<pir::Int64Attribute>()) {
+            dim = i64.data();
+        } else if (const auto i32 = shape_attr.at(i).dyn_cast<pir::Int32Attribute>()) {
+            dim = i32.data();
+        } else {
+            return false;
+        }
+        if (dim < -1) {
+            return false;
+        }
+        if (dim == -1 && ++inferred_count > 1) {
+            return false;
+        }
+        target->push_back(dim);
+    }
+    return true;
+}
+
+bool SplitSuffixProduct(const core::SpineDims & dims, int64_t suffix_elems, size_t * split_pos) {
+    if (suffix_elems <= 0 || dims.empty()) {
+        return false;
+    }
+    if (suffix_elems == 1) {
+        if (dims.back() != 1) {
+            return false;
+        }
+        *split_pos = dims.size() - 1;
+        return true;
+    }
+    size_t  pos  = dims.size();
+    int64_t prod = 1;
+    while (pos > 0 && prod < suffix_elems) {
+        const int64_t d = dims[pos - 1];
+        if (d <= 0 || suffix_elems % d != 0 || prod > suffix_elems / d) {
+            return false;
+        }
+        prod *= d;
+        --pos;
+    }
+    if (prod != suffix_elems) {
+        return false;
+    }
+    *split_pos = pos;
+    return true;
+}
+
+// Prove that a single immutable shape-attribute Reshape preserves every outer
+// non-unit axis (modulo unit axes) and only refactors a guaranteed contiguous
+// static suffix `suffix_elems`, guaranteeing TensorLayout::TryReshape succeeds
+// for every valid non-negative runtime assignment of dynamic extents.
+bool DynamicReshapePreservesSuffix(pir::Value source, pir::Value destination, int64_t suffix_elems) {
+    if (suffix_elems <= 0) {
+        return false;
+    }
+    const auto * op = destination.defining_op();
+    if (!op) {
+        return false;
+    }
+    if (op->name() == "pd_op.assign" || op->name() == "pd_op.squeeze" || op->name() == "pd_op.unsqueeze") {
+        return op->operand_source(0) == source && SingletonViewPath(source, destination);
+    }
+    core::SpineDims target;
+    if (!ReadImmutableReshapeShape(op, &target) || op->operand_source(0) != source) {
+        return false;
+    }
+    const auto src = Shape(source);
+    const auto dst = Shape(destination);
+    if (target.size() != dst.size() || std::any_of(src.begin(), src.end(), [](int64_t d) { return d == 0; }) ||
+        std::any_of(dst.begin(), dst.end(), [](int64_t d) { return d == 0; })) {
+        return false;
+    }
+    size_t src_split = 0;
+    size_t dst_split = 0;
+    if (!SplitSuffixProduct(src, suffix_elems, &src_split) || !SplitSuffixProduct(dst, suffix_elems, &dst_split)) {
+        return false;
+    }
+    // Every axis in inner_dst must be statically fixed by `target`.
+    for (size_t j = dst_split; j < dst.size(); ++j) {
+        const bool fixed_pos  = target[j] > 0 && target[j] == dst[j];
+        const bool copied_pos = target[j] == 0 && j < src.size() && src[j] == dst[j];
+        if (!fixed_pos && !copied_pos) {
+            return false;
+        }
+    }
+    // Match outer non-unit axes 1-to-1 in exact order. Dynamic outer axes are
+    // proven equal via aligned `target[j] == 0` copy or (at most one) `-1`
+    // inferred from exact static-suffix and static-outer element conservation.
+    std::vector<std::pair<size_t, int64_t>> src_nonunit;
+    std::vector<std::pair<size_t, int64_t>> dst_nonunit;
+    for (size_t i = 0; i < src_split; ++i) {
+        if (src[i] != 1) {
+            src_nonunit.emplace_back(i, src[i]);
+        }
+    }
+    for (size_t j = 0; j < dst_split; ++j) {
+        if (dst[j] == 1) {
+            const bool fixed_one  = target[j] == 1;
+            const bool copied_one = target[j] == 0 && j < src.size() && src[j] == 1;
+            if (!fixed_one && !copied_one) {
+                return false;
+            }
+            continue;
+        }
+        dst_nonunit.emplace_back(j, dst[j]);
+    }
+    if (src_nonunit.size() != dst_nonunit.size()) {
+        return false;
+    }
+    int inferred_dyn = 0;
+    for (size_t k = 0; k < src_nonunit.size(); ++k) {
+        const auto [si, sd] = src_nonunit[k];
+        const auto [dj, dd] = dst_nonunit[k];
+        if ((sd < 0) != (dd < 0)) {
+            return false;
+        }
+        if (sd > 0) {
+            if (sd != dd) {
+                return false;
+            }
+            const bool fixed_pos  = target[dj] == dd;
+            const bool copied_pos = target[dj] == 0 && dj < src.size() && src[dj] == dd;
+            if (!fixed_pos && !copied_pos) {
+                return false;
+            }
+        } else {
+            if (target[dj] == 0) {
+                if (dj != si) {
+                    return false;
+                }
+            } else if (target[dj] == -1) {
+                if (++inferred_dyn > 1) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 }  // namespace
 
@@ -98,6 +271,45 @@ bool TensorLayoutPlan::Compact(pir::Value value) const {
     return std::all_of(shape.begin(), shape.end() - 1, [](int64_t d) { return d == 1; });
 }
 
+int64_t TensorLayoutPlan::GuaranteedContiguousSuffix(pir::Value                       value,
+                                                     std::unordered_set<pir::Value> & visiting) const {
+    if (!visiting.insert(value).second) {
+        return 0;
+    }
+    const auto & recipe = recipes_.at(value);
+    const auto   dims   = Shape(value);
+    if (dims.empty() || std::any_of(dims.begin(), dims.end(), [](int64_t d) { return d == 0; })) {
+        return 0;
+    }
+    if (!recipe.parent) {
+        int64_t prod = 1;
+        for (size_t i = dims.size(); i-- > 0;) {
+            if (dims[i] <= 0 || prod > INT64_MAX / dims[i]) {
+                break;
+            }
+            prod *= dims[i];
+        }
+        return prod;
+    }
+    if (recipe.axis >= 0) {
+        if (recipe.slice_shape != value) {
+            return 0;
+        }
+        if (recipe.axis == static_cast<int64_t>(dims.size()) - 1) {
+            return dims.back() > 0 ? dims.back() : 0;
+        }
+        return 0;
+    }
+    const int64_t parent_suffix = GuaranteedContiguousSuffix(recipe.parent, visiting);
+    if (parent_suffix <= 0) {
+        return 0;
+    }
+    if (const auto * op = value.defining_op(); op && op->name() == "pd_op.concat" && Shape(recipe.parent) == dims) {
+        return parent_suffix;
+    }
+    return DynamicReshapePreservesSuffix(recipe.parent, value, parent_suffix) ? parent_suffix : 0;
+}
+
 bool TensorLayoutPlan::Reshapeable(pir::Value source, pir::Value destination) const {
     if (DType(source) != DType(destination)) {
         return false;
@@ -106,9 +318,23 @@ bool TensorLayoutPlan::Reshapeable(pir::Value source, pir::Value destination) co
         return true;
     }
     // Inserting/removing statically unit axes preserves every physical chunk
-    // for all accepted dynamic extents. Other dynamic reshapes materialize.
+    // for all accepted dynamic extents.
     if (SingletonViewPath(source, destination)) {
         return true;
+    }
+    // Immutable shape-attribute Reshapes that refactor only a guaranteed
+    // contiguous static suffix while preserving outer non-unit axes remain
+    // valid views for every accepted dynamic extent.
+    std::unordered_set<pir::Value> visiting;
+    const int64_t                  suffix = GuaranteedContiguousSuffix(source, visiting);
+    if (suffix > 0) {
+        if (const auto * op = destination.defining_op();
+            op && op->name() == "pd_op.concat" && Shape(source) == Shape(destination)) {
+            return true;
+        }
+        if (DynamicReshapePreservesSuffix(source, destination, suffix)) {
+            return true;
+        }
     }
     if (!Concrete(source) || !Concrete(destination)) {
         return false;

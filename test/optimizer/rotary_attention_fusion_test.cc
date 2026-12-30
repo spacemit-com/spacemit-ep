@@ -1482,17 +1482,16 @@ TEST(AttentionLayoutCanonicalization, EarlyIdentityCleanPreservesDirectExternalP
     }
 }
 
-TEST(AttentionLayoutCanonicalization, FormBQkvSplitNegativeGuardsRejectDynamicSharedAndNonUnitTranspose) {
+TEST(AttentionLayoutCanonicalization, FormBQkvSplitNegativeGuardsRejectRuntimeShapeSharedAndNonUnitTranspose) {
     constexpr int64_t S = 5, H = 3, D = 8, C = H * D;
 
-    // 1. Dynamic dim rejection: [-1, 3*C] -> Reshape([-1, 3, H, D]) -> Split(axis=1).
+    // 1. Runtime shape-tensor Reshape rejection: [-1, 3*C] -> Reshape(runtime_shape) -> Split(axis=1).
     {
-        SpineGraphTestBuilder b("form_b_dynamic");
-        InitializerData       data;
+        SpineGraphTestBuilder b("form_b_runtime_shape");
         b.AddInput("qkv", { -1, 3 * C }, core::dtype::kFloat16);
-        AddI64Init(b, data, "r4", { -1, 3, H, D });
+        b.AddInput("r4_rt", { 4 }, core::dtype::kInt64);
         b.AddTensor("qkv4", { -1, 3, H, D }, core::dtype::kFloat16);
-        b.AddNode("r", "Reshape", { "qkv", "r4" }, { "qkv4" });
+        b.AddNode("r", "Reshape", { "qkv", "r4_rt" }, { "qkv4" });
         for (const auto * n : { "q0", "k0", "v0" }) {
             b.AddTensor(n, { -1, 1, H, D }, core::dtype::kFloat16);
         }
@@ -1506,12 +1505,12 @@ TEST(AttentionLayoutCanonicalization, FormBQkvSplitNegativeGuardsRejectDynamicSh
         }
 
         auto graph = b.Build();
-        auto ir    = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        auto ir    = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
         RunPirPass(ir, pir::CreateAttentionLayoutPass());
 
         const auto splits = FindOps(*ir.program, "pd_op.split");
         ASSERT_EQ(splits.size(), 1u);
-        // Must NOT rewrite to axis=-1 / [S, C]: stays axis=1 on rank-4 tensor.
+        // Runtime shape tensor is unproven: must stay axis=1 on rank-4 tensor.
         EXPECT_EQ(pir::ValueDims(splits[0]->result(0)).size(), 4u);
     }
 
@@ -1583,6 +1582,368 @@ TEST(AttentionLayoutCanonicalization, FormBQkvSplitNegativeGuardsRejectDynamicSh
         const auto transposes = FindOps(*ir.program, "pd_op.transpose");
         ASSERT_EQ(transposes.size(), 1u);
         EXPECT_EQ(pir::ValueDims(transposes[0]->result(0)), (SpineDims{ H, 1, S, D }));
+    }
+}
+
+TEST(AttentionLayoutDynamic, QwenFormBSplitAnd4dTo3dAttentionEliminateTransposes) {
+    constexpr int64_t H = 4, D = 8, Half = 4, C = H * D;
+    namespace fe = cinn::tile_compiler;
+
+    // Mirrors dynamic Qwen3.5 ViT block (unfused runtime-cos/sin RoPE + Form B QKV Split + 4D Attention):
+    //   [-1, 3*C] -> Reshape([-1, 3, H, D]) -> Split(axis=1, [1,1,1]) -> Reshape([-1, H, D])
+    //   Q/K: dynamic RoPE with runtime cos/sin [-1, 1, D] -> Transpose([1,0,2]) -> Reshape([1, H, -1, D])
+    //   V: Transpose([1,0,2]) -> Reshape([1, H, -1, D])
+    //   Attention(4D) -> Transpose([0,2,1,3]) -> Reshape([-1, C])
+    SpineGraphTestBuilder b("qwen_dynamic_block");
+    InitializerData       data;
+    b.AddInput("qkv", { -1, 3 * C }, core::dtype::kFloat16);
+    b.AddInput("cos", { -1, 1, D }, core::dtype::kFloat16);
+    b.AddInput("sin", { -1, 1, D }, core::dtype::kFloat16);
+    AddI64Init(b, data, "r_qkv", { -1, 3, H, D });
+    AddI64Init(b, data, "r_3d", { -1, H, D });
+    AddI64Init(b, data, "r_4d", { 1, H, -1, D });
+    AddI64Init(b, data, "r_out", { -1, C });
+
+    b.AddTensor("qkv4", { -1, 3, H, D }, core::dtype::kFloat16);
+    b.AddNode("r1", "Reshape", { "qkv", "r_qkv" }, { "qkv4" });
+    for (const auto * n : { "q0", "k0", "v0" }) {
+        b.AddTensor(n, { -1, 1, H, D }, core::dtype::kFloat16);
+    }
+    auto & sp = b.AddNode("sp", "Split", { "qkv4" }, { "q0", "k0", "v0" });
+    sp.AddAttribute("axis", 1);
+    sp.AddAttribute("split", SpineDims{ 1, 1, 1 });
+    for (const auto * n : { "q", "k", "v" }) {
+        b.AddTensor(n, { -1, H, D }, core::dtype::kFloat16);
+        b.AddNode(std::string("r_") + n, "Reshape", { std::string(n) + "0", "r_3d" }, { n });
+    }
+    // Dynamic half-rotate RoPE on Q and K with runtime cos/sin (remains unfused).
+    for (const auto * pfx : { "q", "k" }) {
+        const std::string p(pfx);
+        b.AddTensor(p + "_lo", { -1, H, Half }, core::dtype::kFloat16);
+        b.AddTensor(p + "_hi", { -1, H, Half }, core::dtype::kFloat16);
+        auto & rsp = b.AddNode(p + "_sp", "Split", { p }, { p + "_lo", p + "_hi" });
+        rsp.AddAttribute("axis", 2);
+        rsp.AddAttribute("split", SpineDims{ Half, Half });
+        b.AddTensor(p + "_nhi", { -1, H, Half }, core::dtype::kFloat16);
+        b.AddNode(p + "_neg", "Neg", { p + "_hi" }, { p + "_nhi" });
+        b.AddTensor(p + "_rot", { -1, H, D }, core::dtype::kFloat16);
+        b.AddNode(p + "_cat", "Concat", { p + "_nhi", p + "_lo" }, { p + "_rot" }).AddAttribute("axis", 2);
+        b.AddTensor(p + "_mc", { -1, H, D }, core::dtype::kFloat16);
+        b.AddTensor(p + "_ms", { -1, H, D }, core::dtype::kFloat16);
+        b.AddNode(p + "_mulc", "Mul", { p, "cos" }, { p + "_mc" });
+        b.AddNode(p + "_muls", "Mul", { p + "_rot", "sin" }, { p + "_ms" });
+        b.AddTensor(p + "r", { -1, H, D }, core::dtype::kFloat16);
+        b.AddNode(p + "_add", "Add", { p + "_mc", p + "_ms" }, { p + "r" });
+    }
+
+    for (const auto & [src, dst] : std::vector<std::pair<std::string, std::string>>{
+             { "qr", "q4" },
+             { "kr", "k4" },
+             { "v",  "v4" }
+    }) {
+        b.AddTensor(dst + "_t", { H, -1, D }, core::dtype::kFloat16);
+        b.AddNode(dst + "_t", "Transpose", { src }, { dst + "_t" }).AddAttribute("perm", SpineDims{ 1, 0, 2 });
+        b.AddTensor(dst, { 1, H, -1, D }, core::dtype::kFloat16);
+        b.AddNode(dst, "Reshape", { dst + "_t", "r_4d" }, { dst });
+    }
+    b.AddTensor("ctx", { 1, H, -1, D }, core::dtype::kFloat16);
+    b.AddNode("attn", "Attention", { "q4", "k4", "v4" }, { "ctx" }).AddAttribute("q_num_heads", static_cast<int>(H));
+    b.AddTensor("ctx_t", { 1, -1, H, D }, core::dtype::kFloat16);
+    b.AddNode("ctx_t", "Transpose", { "ctx" }, { "ctx_t" }).AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+    b.AddOutput("y", { -1, C }, core::dtype::kFloat16);
+    b.AddNode("out_r", "Reshape", { "ctx_t", "r_out" }, { "y" });
+
+    auto graph = b.Build();
+    auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph, data);
+    fe::RunPassesFrontendCommon(ir, fe::DefaultFrontendOptions(1));
+    ASSERT_TRUE(HasValidSsaOrder(*ir.program->block()));
+
+    // All 4 Attention head transposes are eliminated!
+    EXPECT_TRUE(FindOps(*ir.program, "pd_op.transpose").empty());
+    // Attention is lowered to rank-3 [1, -1, C].
+    const auto attns = FindOps(*ir.program, "pd_op.attention");
+    ASSERT_EQ(attns.size(), 1u);
+    EXPECT_EQ(pir::ValueDims(attns[0]->result(0)), (SpineDims{ 1, -1, C }));
+    // QKV Split is rewritten to last-axis Split(axis=1, [C, C, C]) on [-1, 3*C].
+    const auto       splits    = FindOps(*ir.program, "pd_op.split");
+    pir::Operation * qkv_split = nullptr;
+    for (auto * s : splits) {
+        if (s->num_results() == 3) {
+            qkv_split = s;
+        }
+    }
+    ASSERT_NE(qkv_split, nullptr);
+    EXPECT_EQ(pir::IntAttr(qkv_split, "axis"), 1);
+    EXPECT_EQ(pir::ValueDims(qkv_split->result(0)), (SpineDims{ -1, C }));
+}
+
+TEST(AttentionLayoutDynamic, MiniCpmGlobalWindowAndDualDynamicDimsRewriteTo3D) {
+    constexpr int64_t H = 4, D = 8, C = H * D;
+    namespace fe = cinn::tile_compiler;
+
+    // 1. Dynamic S (B=1, S=-1), Dynamic B (B=-1, S=4), and Dual Dynamic (B=-1, S=-1).
+    for (const auto & [B, S] : std::vector<std::pair<int64_t, int64_t>>{
+             { 1,  -1 },
+             { -1, 4  },
+             { -1, -1 }
+    }) {
+        SCOPED_TRACE("B=" + std::to_string(B) + "_S=" + std::to_string(S));
+        SpineGraphTestBuilder b("dynamic_4d_to_3d");
+        b.AddInput("q", { B, S, H, D }, core::dtype::kFloat16);
+        b.AddInput("k", { B, S, H, D }, core::dtype::kFloat16);
+        b.AddInput("v", { B, S, H, D }, core::dtype::kFloat16);
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddTensor(std::string(n) + "4", { B, H, S, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("t_") + n, "Transpose", { n }, { std::string(n) + "4" })
+                .AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+        }
+        b.AddTensor("ctx", { B, H, S, D }, core::dtype::kFloat16);
+        b.AddNode("attn", "Attention", { "q4", "k4", "v4" }, { "ctx" })
+            .AddAttribute("q_num_heads", static_cast<int>(H));
+        b.AddOutput("y", { B, S, H, D }, core::dtype::kFloat16);
+        b.AddNode("out_t", "Transpose", { "ctx" }, { "y" }).AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+
+        auto graph = b.Build();
+        auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph);
+        fe::RunPassesFrontendCommon(ir, fe::DefaultFrontendOptions(1));
+        ASSERT_TRUE(HasValidSsaOrder(*ir.program->block()));
+
+        EXPECT_TRUE(FindOps(*ir.program, "pd_op.transpose").empty());
+        const auto attns = FindOps(*ir.program, "pd_op.attention");
+        ASSERT_EQ(attns.size(), 1u);
+        EXPECT_EQ(pir::ValueDims(attns[0]->result(0)), (SpineDims{ B, S, C }));
+        // Verify emitted reshapes have at most one -1 (dual dynamic uses 0-copy).
+        for (auto * r : FindOps(*ir.program, "pd_op.reshape")) {
+            const auto shape = pir::ReadIntegerArrayAttr(r->attribute("shape"));
+            ASSERT_TRUE(shape.has_value());
+            const auto neg1_count = std::count(shape->begin(), shape->end(), int64_t(-1));
+            EXPECT_LE(neg1_count, 1);
+        }
+    }
+
+    // 2. Dynamic Form A QKV Split with dual dynamic prefix [-1, -1, 3*C] -> [0, 0, H, D]
+    //    (using Squeeze(axis=0) after Transpose([2,0,1,3,4]) -> Split(axis=0)).
+    {
+        SpineGraphTestBuilder b("dual_dyn_form_a_qkv");
+        InitializerData       data;
+        b.AddInput("qkv", { -1, -1, 3 * C }, core::dtype::kFloat16);
+        AddI64Init(b, data, "r5", { 0, 0, 3, H, D });
+        b.AddTensor("qkv5", { -1, -1, 3, H, D }, core::dtype::kFloat16);
+        b.AddNode("r1", "Reshape", { "qkv", "r5" }, { "qkv5" });
+        b.AddTensor("qkv_t", { 3, -1, -1, H, D }, core::dtype::kFloat16);
+        b.AddNode("t1", "Transpose", { "qkv5" }, { "qkv_t" }).AddAttribute("perm", SpineDims{ 2, 0, 1, 3, 4 });
+        for (const auto * n : { "q0", "k0", "v0" }) {
+            b.AddTensor(n, { 1, -1, -1, H, D }, core::dtype::kFloat16);
+        }
+        auto & sp = b.AddNode("sp", "Split", { "qkv_t" }, { "q0", "k0", "v0" });
+        sp.AddAttribute("axis", 0);
+        sp.AddAttribute("split", SpineDims{ 1, 1, 1 });
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddOutput(n, { -1, -1, H, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("sq_") + n, "Squeeze", { std::string(n) + "0" }, { n })
+                .AddAttribute("axes", SpineDims{ 0 });
+        }
+
+        auto graph = b.Build();
+        auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        fe::RunPassesFrontendCommon(ir, fe::DefaultFrontendOptions(1));
+        ASSERT_TRUE(HasValidSsaOrder(*ir.program->block()));
+
+        EXPECT_TRUE(FindOps(*ir.program, "pd_op.transpose").empty());
+        const auto splits = FindOps(*ir.program, "pd_op.split");
+        ASSERT_EQ(splits.size(), 1u);
+        EXPECT_EQ(pir::IntAttr(splits[0], "axis"), 2);
+        EXPECT_EQ(pir::ValueDims(splits[0]->result(0)), (SpineDims{ -1, -1, C }));
+    }
+}
+
+TEST(AttentionLayoutDynamic, NegativeGuardsRejectUnprovenMaskedPitchedAndUnrepresentableDynamicShapes) {
+    constexpr int64_t H = 2, D = 4, C = H * D;
+    namespace fe = cinn::tile_compiler;
+
+    // 1. Dynamic masked 4-input Attention stays rank-4.
+    {
+        SpineGraphTestBuilder b("dyn_masked_reject");
+        b.AddInput("q", { 1, -1, H, D }, core::dtype::kFloat16);
+        b.AddInput("k", { 1, -1, H, D }, core::dtype::kFloat16);
+        b.AddInput("v", { 1, -1, H, D }, core::dtype::kFloat16);
+        b.AddInput("mask", { 1, 1, -1, -1 }, core::dtype::kFloat16);
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddTensor(std::string(n) + "4", { 1, H, -1, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("t_") + n, "Transpose", { n }, { std::string(n) + "4" })
+                .AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+        }
+        b.AddTensor("ctx", { 1, H, -1, D }, core::dtype::kFloat16);
+        b.AddNode("attn", "Attention", { "q4", "k4", "v4", "mask" }, { "ctx" })
+            .AddAttribute("q_num_heads", static_cast<int>(H));
+        b.AddOutput("y", { 1, -1, H, D }, core::dtype::kFloat16);
+        b.AddNode("out_t", "Transpose", { "ctx" }, { "y" }).AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+
+        auto graph = b.Build();
+        auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph);
+        fe::RunPassesFrontendCommon(ir, fe::DefaultFrontendOptions(1));
+        const auto attns = FindOps(*ir.program, "pd_op.attention");
+        ASSERT_EQ(attns.size(), 1u);
+        EXPECT_EQ(pir::ValueDims(attns[0]->result(0)), (SpineDims{ 1, H, -1, D }));
+        EXPECT_EQ(FindOps(*ir.program, "pd_op.transpose").size(), 4u);
+    }
+
+    // 2. Dynamic pitched last-axis Split ([-1, H, 3*D] -> Split(axis=2, [D,D,D]))
+    //    must NOT rewrite Attention 4D->3D (would break zero-copy split aliasing).
+    {
+        SpineGraphTestBuilder b("dyn_pitched_split_reject");
+        b.AddInput("qkv", { -1, H, 3 * D }, core::dtype::kFloat16);
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddTensor(n, { -1, H, D }, core::dtype::kFloat16);
+        }
+        auto & sp = b.AddNode("sp", "Split", { "qkv" }, { "q", "k", "v" });
+        sp.AddAttribute("axis", 2);
+        sp.AddAttribute("split", SpineDims{ D, D, D });
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddTensor(std::string(n) + "t", { H, -1, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("t_") + n, "Transpose", { n }, { std::string(n) + "t" })
+                .AddAttribute("perm", SpineDims{ 1, 0, 2 });
+            b.AddTensor(std::string(n) + "4", { 1, H, -1, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("u_") + n, "Unsqueeze", { std::string(n) + "t" }, { std::string(n) + "4" })
+                .AddAttribute("axes", SpineDims{ 0 });
+        }
+        b.AddTensor("ctx", { 1, H, -1, D }, core::dtype::kFloat16);
+        b.AddNode("attn", "Attention", { "q4", "k4", "v4" }, { "ctx" })
+            .AddAttribute("q_num_heads", static_cast<int>(H));
+        b.AddOutput("y", { 1, -1, H, D }, core::dtype::kFloat16);
+        b.AddNode("out_t", "Transpose", { "ctx" }, { "y" }).AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+
+        auto graph = b.Build();
+        auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph);
+        fe::RunPassesFrontendCommon(ir, fe::DefaultFrontendOptions(1));
+        const auto attns = FindOps(*ir.program, "pd_op.attention");
+        ASSERT_EQ(attns.size(), 1u);
+        EXPECT_EQ(pir::ValueDims(attns[0]->result(0)), (SpineDims{ 1, H, -1, D }));
+        EXPECT_EQ(FindOps(*ir.program, "pd_op.transpose").size(), 4u);
+    }
+
+    // 3. Unrepresentable dual-dynamic Form A Split without Squeeze:
+    //    split outputs are [1, -1, -1, H, D] (leading 1 shifts both dynamic axes so
+    //    neither aligns with [-1, -1, C] for 0-copy) -> must decline cleanly without mutating IR.
+    {
+        SpineGraphTestBuilder b("dual_dyn_unrepresentable_form_a");
+        InitializerData       data;
+        b.AddInput("qkv", { -1, -1, 3 * C }, core::dtype::kFloat16);
+        AddI64Init(b, data, "r5", { 0, 0, 3, H, D });
+        b.AddTensor("qkv5", { -1, -1, 3, H, D }, core::dtype::kFloat16);
+        b.AddNode("r1", "Reshape", { "qkv", "r5" }, { "qkv5" });
+        b.AddTensor("qkv_t", { 3, -1, -1, H, D }, core::dtype::kFloat16);
+        b.AddNode("t1", "Transpose", { "qkv5" }, { "qkv_t" }).AddAttribute("perm", SpineDims{ 2, 0, 1, 3, 4 });
+        for (const auto * n : { "q0", "k0", "v0" }) {
+            b.AddTensor(n, { 1, -1, -1, H, D }, core::dtype::kFloat16);
+        }
+        auto & sp = b.AddNode("sp", "Split", { "qkv_t" }, { "q0", "k0", "v0" });
+        sp.AddAttribute("axis", 0);
+        sp.AddAttribute("split", SpineDims{ 1, 1, 1 });
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddOutput(n, { 1, -1, -1, H, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("neg_") + n, "Neg", { std::string(n) + "0" }, { n });
+        }
+
+        auto graph = b.Build();
+        auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        fe::RunPassesFrontendCommon(ir, fe::DefaultFrontendOptions(1));
+        ASSERT_TRUE(HasValidSsaOrder(*ir.program->block()));
+        EXPECT_EQ(FindOps(*ir.program, "pd_op.transpose").size(), 1u);
+        const auto splits = FindOps(*ir.program, "pd_op.split");
+        ASSERT_EQ(splits.size(), 1u);
+        EXPECT_EQ(pir::IntAttr(splits[0], "axis"), 0);
+    }
+
+    // 4. Dynamic 4D Attention with runtime shape-tensor Reshape on input must stay rank-4
+    //    (cannot drop runtime shape validation).
+    {
+        SpineGraphTestBuilder b("runtime_shape_dyn_attn");
+        b.AddInput("q", { -1, H, D }, core::dtype::kFloat16);
+        b.AddInput("k", { -1, H, D }, core::dtype::kFloat16);
+        b.AddInput("v", { -1, H, D }, core::dtype::kFloat16);
+        b.AddInput("rt_4d", { 4 }, core::dtype::kInt64);
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddTensor(std::string(n) + "t", { H, -1, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("t_") + n, "Transpose", { n }, { std::string(n) + "t" })
+                .AddAttribute("perm", SpineDims{ 1, 0, 2 });
+            b.AddTensor(std::string(n) + "4", { 1, H, -1, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("r_") + n, "Reshape", { std::string(n) + "t", "rt_4d" }, { std::string(n) + "4" });
+        }
+        b.AddTensor("ctx", { 1, H, -1, D }, core::dtype::kFloat16);
+        b.AddNode("attn", "Attention", { "q4", "k4", "v4" }, { "ctx" })
+            .AddAttribute("q_num_heads", static_cast<int>(H));
+        b.AddOutput("y", { 1, -1, H, D }, core::dtype::kFloat16);
+        b.AddNode("out_t", "Transpose", { "ctx" }, { "y" }).AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+
+        auto graph = b.Build();
+        auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph);
+        RunPirPass(ir, pir::CreateAttentionLayoutPass());
+        const auto attns = FindOps(*ir.program, "pd_op.attention");
+        ASSERT_EQ(attns.size(), 1u);
+        EXPECT_EQ(pir::ValueDims(attns[0]->result(0)), (SpineDims{ 1, H, -1, D }));
+    }
+
+    // 5. Dynamic empty-axes Squeeze on [-1, 1, H, D] must NOT be folded by Form B
+    //    (at runtime the dynamic axis could equal 1 and also be squeezed).
+    {
+        SpineGraphTestBuilder b("dyn_empty_axes_squeeze_reject");
+        InitializerData       data;
+        b.AddInput("qkv", { -1, 3 * C }, core::dtype::kFloat16);
+        AddI64Init(b, data, "r4", { -1, 3, H, D });
+        b.AddTensor("qkv4", { -1, 3, H, D }, core::dtype::kFloat16);
+        b.AddNode("r", "Reshape", { "qkv", "r4" }, { "qkv4" });
+        for (const auto * n : { "q0", "k0", "v0" }) {
+            b.AddTensor(n, { -1, 1, H, D }, core::dtype::kFloat16);
+        }
+        auto & sp = b.AddNode("sp", "Split", { "qkv4" }, { "q0", "k0", "v0" });
+        sp.AddAttribute("axis", 1);
+        sp.AddAttribute("split", SpineDims{ 1, 1, 1 });
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddOutput(n, { -1, H, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("sq_") + n, "Squeeze", { std::string(n) + "0" }, { n });
+        }
+
+        auto graph = b.Build();
+        auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        RunPirPass(ir, pir::CreateAttentionLayoutPass());
+        // Split rewrites to last-axis [-1, C] -> Reshape([-1, 1, H, D]), while empty-axes Squeeze stays intact!
+        EXPECT_EQ(FindOps(*ir.program, "pd_op.squeeze").size(), 3u);
+    }
+
+    // 6. Branch Reshape that changes element count for any S > 0 (e.g. [1, S, H, D]
+    //    -> Reshape([2, 0, H, D]) -> [2, S, H, D], valid only when S == 0) must NOT
+    //    be rewritten into Reshape([2, -1, H, D]) which would silently accept S == 2.
+    {
+        SpineGraphTestBuilder b("dyn_qkv_branch_reshape_element_mismatch");
+        InitializerData       data;
+        b.AddInput("x", { -1, 3 * C }, core::dtype::kFloat16);
+        AddI64Init(b, data, "s_r1", { 0, 3, H, D });
+        AddI64Init(b, data, "s_bad", { 2, 0, H, D });
+        b.AddTensor("r1", { -1, 3, H, D }, core::dtype::kFloat16);
+        b.AddNode("reshape1", "Reshape", { "x", "s_r1" }, { "r1" });
+        b.AddTensor("tr", { 3, -1, H, D }, core::dtype::kFloat16);
+        b.AddNode("tr0", "Transpose", { "r1" }, { "tr" }).AddAttribute("perm", SpineDims{ 1, 0, 2, 3 });
+        for (const auto * n : { "q0", "k0", "v0" }) {
+            b.AddTensor(n, { 1, -1, H, D }, core::dtype::kFloat16);
+        }
+        auto & sp = b.AddNode("sp", "Split", { "tr" }, { "q0", "k0", "v0" });
+        sp.AddAttribute("axis", 0);
+        sp.AddAttribute("split", SpineDims{ 1, 1, 1 });
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddOutput(n, { 2, -1, H, D }, core::dtype::kFloat16);
+            b.AddNode(std::string("r_") + n, "Reshape", { std::string(n) + "0", "s_bad" }, { n });
+        }
+
+        auto graph = b.Build();
+        auto ir    = fe::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        RunPirPass(ir, pir::CreateAttentionLayoutPass());
+        ASSERT_TRUE(HasValidSsaOrder(*ir.program->block()));
+        // Must remain unrewritten (Split stays axis=0, Transpose preserved).
+        EXPECT_EQ(FindOps(*ir.program, "pd_op.transpose").size(), 1u);
+        const auto splits = FindOps(*ir.program, "pd_op.split");
+        ASSERT_EQ(splits.size(), 1u);
+        EXPECT_EQ(pir::IntAttr(splits[0], "axis"), 0);
     }
 }
 
