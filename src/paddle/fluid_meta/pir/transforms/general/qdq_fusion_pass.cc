@@ -1834,10 +1834,12 @@ bool TryFuseQdq(::pir::Operation *          q,
     return TryFuse(q, block, outputs, constants, commit_started);
 }
 
-QdqFusionPass::QdqFusionPass() : ::pir::Pass("qdq_fusion_pass", 2) {}
+QdqFusionPass::QdqFusionPass(bool allow_native_requantization)
+    : ::pir::Pass("qdq_fusion_pass", 2), allow_native_requantization_(allow_native_requantization) {}
 
-QdqFusionPass::QdqFusionPass(std::set<QdqBinding> bindings, bool dynamic_matmul)
-    : ::pir::Pass("qdq_fusion_pass", 2), extended_(true), bindings_(std::move(bindings)),
+QdqFusionPass::QdqFusionPass(std::set<QdqBinding> bindings, bool dynamic_matmul, bool allow_native_requantization)
+    : ::pir::Pass("qdq_fusion_pass", 2), allow_native_requantization_(allow_native_requantization),
+      extended_(true), bindings_(std::move(bindings)),
       dynamic_matmul_(dynamic_matmul) {}
 
 // Advance before rewriting so erasing the candidate is safe. Keep the
@@ -1855,6 +1857,62 @@ static void SweepToFixpoint(Block & block, Rewrite rewrite) {
     } while (changed);
 }
 
+// Runtime INT8 MatMul checks padded K. Both supported K tiles (8 and 16)
+// must fit before the frontend can select an integer reduction.
+static bool MatmulRequantizationSafe(Operation * mm, const TensorDataContext & constants) {
+    if (mm->num_operands() != 9 || !mm->operand_source(1)) return false;
+    auto * rhs = mm->operand_source(1).defining_op();
+    if (!IsNamed(rhs, "pd_op.dequantize_linear") || rhs->num_operands() != 3) return false;
+    const auto weight = rhs->operand_source(0);
+    const auto trans = mm->attribute<BoolAttribute>("transB");
+    const bool trans_b = trans && trans.data();
+    if (HasPackedMatmulWeight(weight, rhs->operand_source(2), constants)) {
+        return MatmulInt32AccumulationSafe(weight, trans_b, constants);
+    }
+    const auto dims = ValueDims(weight);
+    if (dims.empty()) return false;
+    const auto k = dims.size() == 1 ? dims.front() : dims[dims.size() - (trans_b ? 1 : 2)];
+    constexpr int64_t max_k = INT32_MAX / (4 * 128 * 128);
+    return k >= 0 && k <= max_k / 16 * 16;
+}
+
+// Only the final producer binding may relax division. Transport, bias folding,
+// standalone Q and rejected matches must see the original ONNX encoding.
+static bool TryBindOutput(Operation * q, Block & block, std::vector<Value> * outputs,
+                          TensorDataContext & constants, const std::set<QdqBinding> * extensions,
+                          bool allow_native_requantization) {
+    if (!allow_native_requantization || !IsNamed(q, "pd_op.quantize_linear") || !q->HasAttribute("quantize_dtype") ||
+        !ConvBoundarySupported(q, constants, -1, false, true) || !q->operand_source(0) ||
+        !ValueDtype(q->operand_source(0)).isa<Float32Type>()) {
+        return TryFuse(q, block, outputs, constants, nullptr, extensions);
+    }
+    auto * compute = q->operand_source(0).defining_op();
+    if (!compute) return false;
+    const auto division = q->attribute<StrAttribute>("quantize_dtype");
+    const float scale = static_cast<float>(constants.Read(q->operand_source(1)).front());
+    const float divisor = division.AsString() == "float16" ? static_cast<float>(phi::dtype::float16(scale)) : scale;
+    if (!std::isfinite(divisor) || divisor <= 0.f || !std::isfinite(1.f / scale) ||
+        (IsNamed(compute, "pd_op.matmul") && !MatmulRequantizationSafe(compute, constants))) {
+        return TryFuse(q, block, outputs, constants, nullptr, extensions);
+    }
+
+    // The normal matcher validates encodings, users and graph outputs. A new
+    // Conv2D binding must also prove its accumulator and epilogue bounds.
+    q->erase_attribute("quantize_dtype");
+    bool committing = false;
+    try {
+        if ((!IsConv(compute) || CanFuseConv(compute, q, constants, false, false)) &&
+            TryFuse(q, block, outputs, constants, &committing, extensions)) {
+            return true;  // The binding consumed Q.
+        }
+    } catch (...) {
+        if (!committing) q->set_attribute("quantize_dtype", division);
+        throw;
+    }
+    q->set_attribute("quantize_dtype", division);
+    return false;
+}
+
 void QdqFusionPass::Run(::pir::Operation * op) {
     if (!::pir::GraphTensors(*this)) {
         return;
@@ -1867,7 +1925,7 @@ void QdqFusionPass::Run(::pir::Operation * op) {
         // the shared binder's bias approximation or requantization cleanup.
         if (!bindings_.empty()) {
             SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator &) {
-                return TryFuse(candidate, block, outputs, constants, nullptr, &bindings_);
+                return TryBindOutput(candidate, block, outputs, constants, &bindings_, allow_native_requantization_);
             });
         }
         const bool real_matmul = bindings_.count(QdqBinding::RealMatmul);
@@ -1891,7 +1949,7 @@ void QdqFusionPass::Run(::pir::Operation * op) {
     SweepToFixpoint(block, [&](Operation * candidate, Block::Iterator & next) {
         // Constant, symmetric RHS and an existing activation DQ can use the
         // shared MMT4D lowering. Runtime matrices and new quantizers stay opt-in.
-        return TryFuseQdq(candidate, block, outputs, constants) ||
+        return TryBindOutput(candidate, block, outputs, constants, nullptr, allow_native_requantization_) ||
                (IsNamed(candidate, "pd_op.matmul") && !HasQuantizeConsumer(candidate) &&
                 TryBindRealMatmul(candidate, block, outputs, constants, next, /*real_matmul=*/true,
                                   /*dynamic_matmul=*/false, /*packed_only=*/true)) ||
@@ -1904,12 +1962,13 @@ void QdqFusionPass::Run(::pir::Operation * op) {
     });
 }
 
-std::unique_ptr<::pir::Pass> CreateQdqFusionPass() {
-    return std::make_unique<QdqFusionPass>();
+std::unique_ptr<::pir::Pass> CreateQdqFusionPass(bool allow_native_requantization) {
+    return std::make_unique<QdqFusionPass>(allow_native_requantization);
 }
 
-std::unique_ptr<::pir::Pass> CreateExtendedQdqFusionPass(std::set<QdqBinding> bindings, bool dynamic_matmul) {
-    return std::make_unique<QdqFusionPass>(std::move(bindings), dynamic_matmul);
+std::unique_ptr<::pir::Pass> CreateExtendedQdqFusionPass(std::set<QdqBinding> bindings, bool dynamic_matmul,
+                                                        bool allow_native_requantization) {
+    return std::make_unique<QdqFusionPass>(std::move(bindings), dynamic_matmul, allow_native_requantization);
 }
 
 QdqLegalizePass::QdqLegalizePass() : ::pir::Pass("qdq_legalize_pass", 2) {}

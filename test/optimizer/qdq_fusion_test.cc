@@ -208,8 +208,12 @@ TEST(OptimizerQdq, StaticInt8PointwiseChainedRequantAndOnnx23Precision) {
         EXPECT_EQ(imported.outputs[2].defining_op()->operand_source(0), imported.inputs[0]);
     }
 
-    // 3. ONNX23 explicit precision binds FP16 division only on supporting Default pointwise ops.
-    for (const bool native : { false, true }) {
+    // Explicit FP16 division survives strict binding and standalone Q.
+    for (const auto & [tile, level] : {
+             std::pair{ true,  1 },
+             std::pair{ false, 0 },
+             std::pair{ false, 1 }
+    }) {
         SpineGraphTestBuilder b("qdq_f16_div");
         InitializerData       data;
         b.AddInput("x", { 2, 7 }, core::dtype::kInt8);
@@ -223,10 +227,112 @@ TEST(OptimizerQdq, StaticInt8PointwiseChainedRequantAndOnnx23Precision) {
         auto & q = b.AddNode("q", "QuantizeLinear", { "r", "o_scale", "o_zero" }, { "y" });
         q.SetSinceVersion(23);
         q.AddAttribute("precision", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
-        OptimizedGraph opt(b.Build(), data, native);
-        auto *         out = opt.imported.outputs[0].defining_op();
-        EXPECT_EQ(out->name(), native ? "pd_op.relu" : "pd_op.quantize_linear");
-        EXPECT_EQ(out->attribute<pir::StrAttribute>("quantize_dtype").AsString(), "float16");
+        auto       graph = b.Build();
+        auto       ir    = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        const auto options =
+            tile ? cinn::tile_compiler::TileFrontendOptions(level) : cinn::tile_compiler::DefaultFrontendOptions(level);
+        cinn::tile_compiler::RunPassesFrontendCommon(ir, options);
+        auto * out = ir.outputs[0].defining_op();
+        ASSERT_NE(out, nullptr);
+        EXPECT_EQ(out->name(), tile ? "pd_op.quantize_linear" : "pd_op.relu");
+        ASSERT_EQ(out->HasAttribute("quantize_dtype"), tile || level == 0);
+        if (tile || level == 0) {
+            EXPECT_EQ(out->attribute<pir::StrAttribute>("quantize_dtype").AsString(), "float16");
+        }
+    }
+}
+
+TEST(OptimizerQdq, DenseAccuracyControlsOutputQuantization) {
+    for (const std::string kind : { "Conv", "MatMul", "Add" }) {
+        for (int level : { 0, 1 }) {
+            SCOPED_TRACE(kind + std::to_string(level));
+            SpineGraphTestBuilder b("explicit_division");
+            InitializerData       data;
+            const bool            conv = kind == "Conv";
+            const SpineDims       x    = conv ? SpineDims{ 1, 3, 3, 4 } : SpineDims{ 3, 4 };
+            const SpineDims       w    = conv ? SpineDims{ 4, 4, 1, 1 } : kind == "MatMul" ? SpineDims{ 4, 4 } : x;
+            b.AddInput("x", x, core::dtype::kInt8);
+            b.AddInitializer("w", w, core::dtype::kInt8);
+            data["w"] = Bytes(std::vector<int8_t>(kind == "Add" ? 12 : 16, 2));
+            AddEncoding(b, data, "x", .25f, -3);
+            AddEncoding(b, data, "w", .125f, 0);
+            AddEncoding(b, data, "y", .0625f, 5);
+            b.AddTensor("dx", x, core::dtype::kFloat32);
+            b.AddTensor("dw", w, core::dtype::kFloat32);
+            b.AddTensor("out", x, core::dtype::kFloat32);
+            b.AddOutput("y", x, core::dtype::kInt8);
+            b.AddNode("dx", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "dx" });
+            b.AddNode("dw", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "dw" });
+            auto & op = b.AddNode("compute", kind, { "dx", "dw" }, { "out" });
+            if (conv) {
+                op.OpDomain() = framework::kMSInternalNHWCDomain;
+            }
+            b.AddNode("q", "QuantizeLinear", { "out", "y_scale", "y_zero" }, { "y" }).SetSinceVersion(23);
+            auto graph = b.Build();
+            auto ir    = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+            cinn::tile_compiler::RunPassesFrontendCommon(ir, cinn::tile_compiler::DefaultFrontendOptions(level));
+            auto * out = ir.outputs[0].defining_op();
+            ASSERT_NE(out, nullptr);
+            if (!level && kind != "Add") {
+                EXPECT_EQ(out->name(), "pd_op.quantize_linear");
+            } else {
+                ASSERT_EQ(out->name(), conv ? "pd_op.conv2d" : kind == "MatMul" ? "pd_op.matmul" : "pd_op.add");
+                EXPECT_EQ(out->attribute<pir::StrAttribute>("precision").AsString(), "int8");
+                EXPECT_TRUE(
+                    out->operand_source(0).type().dyn_cast<pir::DenseTensorType>().dtype().isa<pir::Int8Type>());
+            }
+            EXPECT_EQ(out->HasAttribute("quantize_dtype"), level == 0);
+        }
+    }
+}
+
+TEST(OptimizerQdq, ExplicitDivisionSurvivesRejectedBindings) {
+    for (const std::string mode : { "runtime", "padded_k", "dynamic_k", "tiny_scale", "observed", "half" }) {
+        SCOPED_TRACE(mode);
+        SpineGraphTestBuilder b("runtime_requant");
+        InitializerData       data;
+        const int64_t         k     = mode == "padded_k" ? 32753 : mode == "dynamic_k" ? core::kSpineDynamicDim : 32752;
+        const auto            dtype = mode == "half" ? core::dtype::kFloat16 : core::dtype::kFloat32;
+        for (const std::string name : { "a", "b" }) {
+            const SpineDims shape = name == "a" ? SpineDims{ 1, k } : SpineDims{ k, 1 };
+            if (mode == "half" && name == "b") {
+                // A runtime RHS already rejects half results independently of the new policy.
+                b.AddInitializer(name, shape, core::dtype::kInt8);
+                data[name] = Bytes(std::vector<int8_t>(k, 1));
+            } else {
+                b.AddInput(name, shape, core::dtype::kInt8);
+            }
+            AddEncoding(b, data, name, .25f, 0);
+            b.AddTensor(name + "_real", shape, dtype);
+            auto & dq = b.AddNode(name + "_dq", "DequantizeLinear", { name, name + "_scale", name + "_zero" },
+                                  { name + "_real" });
+            dq.SetSinceVersion(23);
+            if (mode == "half") {
+                dq.AddAttribute("output_dtype", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
+            }
+        }
+        AddEncoding(b, data, "y", mode == "tiny_scale" ? std::numeric_limits<float>::denorm_min() : .5f, 0);
+        b.AddOutput("y", { 1, 1 }, core::dtype::kInt8);
+        if (mode == "observed") {
+            b.AddOutput("dot", { 1, 1 }, dtype);
+        } else {
+            b.AddTensor("dot", { 1, 1 }, dtype);
+        }
+        b.AddNode("mm", "MatMul", { "a_real", "b_real" }, { "dot" });
+        b.AddNode("q", "QuantizeLinear", { "dot", "y_scale", "y_zero" }, { "y" }).SetSinceVersion(23);
+        auto graph = b.Build();
+        auto ir    = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
+        cinn::tile_compiler::RunPassesFrontendCommon(ir, cinn::tile_compiler::DefaultFrontendOptions(1));
+        auto * out = ir.outputs[0].defining_op();
+        ASSERT_NE(out, nullptr);
+        if (mode == "runtime") {
+            ASSERT_EQ(out->name(), "pd_op.matmul");
+            EXPECT_EQ(out->attribute<pir::StrAttribute>("precision").AsString(), "int8");
+        } else {
+            ASSERT_EQ(out->name(), "pd_op.quantize_linear");
+            ASSERT_TRUE(out->HasAttribute("quantize_dtype"));
+            EXPECT_EQ(out->attribute<pir::StrAttribute>("quantize_dtype").AsString(), "float32");
+        }
     }
 }
 

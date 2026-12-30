@@ -87,13 +87,15 @@ bool TryFuseQdq(::pir::Operation *          q,
 /// explicit scale/zero-point operands, preserving output quantization.
 class QdqFusionPass : public ::pir::Pass {
   public:
-    QdqFusionPass();
-    QdqFusionPass(std::set<QdqBinding> bindings, bool dynamic_matmul);
+    explicit QdqFusionPass(bool allow_native_requantization = false);
+    QdqFusionPass(std::set<QdqBinding> bindings, bool dynamic_matmul,
+                  bool allow_native_requantization = false);
 
   protected:
     void Run(::pir::Operation * op) override;
 
   private:
+    bool allow_native_requantization_;
     bool extended_{false};
     std::set<QdqBinding> bindings_;
     bool dynamic_matmul_{false};
@@ -102,9 +104,10 @@ class QdqFusionPass : public ::pir::Pass {
 // The shared binder also owns bias folding and requantization cleanup.
 // An empty extension set with dynamic_matmul enabled binds only existing
 // dynamic activations, never falling back to the shared matcher.
-std::unique_ptr<::pir::Pass> CreateQdqFusionPass();
+std::unique_ptr<::pir::Pass> CreateQdqFusionPass(bool allow_native_requantization = false);
 std::unique_ptr<::pir::Pass> CreateExtendedQdqFusionPass(std::set<QdqBinding> bindings,
-                                                         bool dynamic_matmul = false);
+                                                         bool dynamic_matmul = false,
+                                                         bool allow_native_requantization = false);
 
 /// Align Concat inputs to its output encoding and Split outputs to its input
 /// encoding using explicit QDQ conversions before ordinary QDQ fusion.

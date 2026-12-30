@@ -456,7 +456,7 @@ DynamicQuantizeLinear 的 F16 输入选择已有的 F16 最小值和最大值 ke
 
 Default 导入时独立解析 `quantize_dtype`，与计算精度 `precision` 及逐点运算的 `compute_dtype` 区分开来。
 ONNX19/21 的 F16 数据和缩放因子同样解析为半精度除法。手工构建且未指定版本的 IR 及使用 F32 缩放因子的旧图仍沿用原有的倒数运算。
-Default Quantize 派发只选择一次精确的 F16/F32 除法 kernel。一元、二元算子和扩展归一化融合时会保留该属性。
-原生整数快速路径及其他会消除 Q 的改写无法吸收该属性。不支持它的使用方保留显式 Q。
+Default 的独立 Q 和保留该属性的融合算子按声明选择 F16/F32 除法。
+当 [Default 的精度策略](qdq_representation.md) 允许使用原生再量化且绑定成功时，融合算子不再携带该属性，沿用现有 INT8 kernel 和尾处理。
 共享的 TileCompiler 准入检查及 LowerElementwise 拒绝显式除法元数据。其现有 kernel ABI 和生成的双模板参数 Q 声明保持不变。
 常量 Q 算子在标量或 RVV 预运行序列中使用相同的派发逻辑。
