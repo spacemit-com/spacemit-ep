@@ -7,7 +7,9 @@
 #include "contrib_ops/whole_operator_workspace.h"
 #include "contrib_ops/yolo_decode.h"
 #include "spacemit_ep_core.h"
+#include "spe_kernel_artifacts.h"
 #include "spert.hpp"
+#include "spert_arch_info.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -988,6 +990,188 @@ TEST(SharedContribWorkspace, UnifiedPreparePlansReturnConsistentContextAndWorksp
     EXPECT_EQ(rot_no_ws.context.kernels, rot_plan.context.kernels);
     EXPECT_EQ(rot_no_ws.context.geometry.sequence, rot_plan.context.geometry.sequence);
     EXPECT_EQ(rot_no_ws.worker_bytes, 0u);
+}
+
+TEST(SharedAttentionWorkspace, EpcFlashAttentionSingleWorkerTcmIsolationAndRebind) {
+    if (cinn::backends::NativeSpeKernelCapabilities() != 0) {
+        const auto       info = spert::backend_info(spert::default_backend());
+        SpineArchInfoDef arch_info{};
+        SpineCoreInfo::GetSpineCoreArchInfo(arch_info, static_cast<SpineCoreArchID>(info.core_arch_id));
+        if (!(arch_info.fields.core_ext_info.fields.ime & 2U) || info.vlen != 128) {
+            GTEST_SKIP() << "Requires host x86_64 or K3 IME2 target";
+        }
+    }
+    SpineArchInfoDef k3_info{};
+    k3_info.fields.core_ext_info.fields.rvv = 1U;
+    k3_info.fields.core_ext_info.fields.ime = 2U;
+    k3_info.fields.vector_info              = 128U;
+    const uint64_t k3_arch                  = k3_info.value;
+
+    constexpr int64_t B = 1, H = 4, S = 288, Dq = 64, Dv = 72;
+    constexpr int64_t kWorkers = 4;
+    constexpr size_t  kTcmSize = 64 * 1024;
+    int64_t           qshape[]{ B, H, S, Dq }, vshape[]{ B, H, S, Dv };
+    DLTensor          qv = ::spacemit::core::MakeTensor(nullptr, Dtype<_Float16>(), 4, qshape);
+    DLTensor          kv = qv;
+    DLTensor          vv = ::spacemit::core::MakeTensor(nullptr, Dtype<_Float16>(), 4, vshape);
+    DLTensor          yv = vv;
+    DLTensor          inputs[]{ qv, kv, vv };
+
+    workspace::Prepared<attention::Context> prepared{};
+    ASSERT_EQ(attention::PreparePlan(inputs, 3, &yv, 1, "q_num_heads=4;qk_scale=0.125;v_scale=-0.5", false, k3_arch,
+                                     1024, true, &prepared),
+              nullptr);
+    const auto flash_plan = attention::PlanFlash(prepared.context, kWorkers, kTcmSize);
+    ASSERT_GT(flash_plan.br, 0);
+    ASSERT_LE(flash_plan.bytes, kTcmSize);
+
+    std::vector<_Float16> q_buf(B * H * S * Dq), k_buf(q_buf.size()), v_buf(B * H * S * Dv);
+    for (size_t i = 0; i < q_buf.size(); ++i) {
+        q_buf[i] = _Float16(float(int((i * 7 + i / 11) % 23) - 11) * .0625f);
+        k_buf[i] = _Float16(float(int((i * 13 + i / 5) % 23) - 11) * .0625f);
+    }
+    for (size_t i = 0; i < v_buf.size(); ++i) {
+        v_buf[i] = _Float16(float(int((i * 5 + i / 9) % 29) - 14) * .0625f);
+    }
+    std::vector<_Float16> y_buf(B * H * S * Dv + 2, _Float16(-99.f));
+    std::vector<_Float16> y_buf2(B * H * S * Dv + 2, _Float16(-99.f));
+
+    // Guarded TCM buffer (64 B canary before/after) + guarded external DDR buffer that MUST NOT be touched by Flash.
+    std::vector<uint8_t> tcm_raw(kTcmSize + 256, 0xa5);
+    auto * tcm_base = tcm_raw.data() + 64 + workspace::AlignPadding(reinterpret_cast<uintptr_t>(tcm_raw.data() + 64));
+    std::vector<uint8_t> ext_raw(prepared.worker_bytes + 256, 0x5a);
+    auto * ext_base = ext_raw.data() + 64 + workspace::AlignPadding(reinterpret_cast<uintptr_t>(ext_raw.data() + 64));
+
+    inputs[0].data = q_buf.data();
+    inputs[1].data = k_buf.data();
+    inputs[2].data = v_buf.data();
+    yv.data        = y_buf.data() + 1;
+
+    spert::Stream stream(spert::default_backend(), 1);
+    ASSERT_TRUE(stream.valid());
+    // Invoke each EPC worker independently (zero sync, zero cross-worker memory sharing!).
+    for (int64_t id = 0; id < kWorkers; ++id) {
+        ASSERT_TRUE(LaunchWorkers(stream, 1, [&](spert::Context *) {
+            attention::Forward(prepared.context, inputs, 3, &yv, 1, id, kWorkers, { tcm_base, kTcmSize },
+                               { ext_base, prepared.worker_bytes });
+        }));
+        EXPECT_TRUE(std::all_of(tcm_base - 64, tcm_base, [](uint8_t b) { return b == 0xa5; }));
+        EXPECT_TRUE(std::all_of(tcm_base + kTcmSize, tcm_base + kTcmSize + 64, [](uint8_t b) { return b == 0xa5; }));
+        // Flash ran purely in TCM -> external DDR scratch remains 100% untouched!
+        EXPECT_TRUE(std::all_of(ext_raw.begin(), ext_raw.end(), [](uint8_t b) { return b == 0x5a; }));
+    }
+    EXPECT_EQ(float(y_buf.front()), -99.f);
+    EXPECT_EQ(float(y_buf.back()), -99.f);
+
+    // Same shape with rebound output address and shrunk TCM (4 KiB -> safe fallback to external DDR!).
+    yv.data = y_buf2.data() + 1;
+    for (int64_t id = 0; id < kWorkers; ++id) {
+        ASSERT_TRUE(LaunchWorkers(stream, 1, [&](spert::Context *) {
+            attention::Forward(prepared.context, inputs, 3, &yv, 1, id, kWorkers, { tcm_base, 4 * 1024 },
+                               { ext_base, prepared.worker_bytes });
+        }));
+    }
+    EXPECT_EQ(float(y_buf2.front()), -99.f);
+    EXPECT_EQ(float(y_buf2.back()), -99.f);
+
+    // Flash output (TCM) and fallback Packed output (DDR) must match closely across all elements.
+    for (size_t i = 0; i < B * H * S * Dv; ++i) {
+        EXPECT_NEAR(float(y_buf[1 + i]), float(y_buf2[1 + i]), 0.002f) << "idx=" << i;
+    }
+
+    // Mixed per-worker TCM capacities in EPC Forward (0 B, 48 KiB Flash, 64 KiB Flash, 4 KiB fallback):
+    // prove worker ownership is 100% disjoint and complete across every output element.
+    {
+        const size_t                       total_elems = static_cast<size_t>(B * H * S * Dv);
+        constexpr uint16_t                 kSentinel   = 0x7eff;
+        const std::array<size_t, kWorkers> tcm_sizes   = { 0, 48 * 1024, kTcmSize, 4 * 1024 };
+        std::vector<int>                   write_count(total_elems, 0);
+        std::vector<uint16_t>              combined(total_elems, kSentinel);
+        for (int64_t id = 0; id < kWorkers; ++id) {
+            std::vector<uint16_t> worker_out(total_elems, kSentinel);
+            yv.data = worker_out.data();
+            ASSERT_TRUE(LaunchWorkers(stream, 1, [&](spert::Context *) {
+                attention::Forward(prepared.context, inputs, 3, &yv, 1, id, kWorkers,
+                                   { tcm_sizes[id] ? tcm_base : nullptr, tcm_sizes[id] },
+                                   { ext_base, prepared.worker_bytes });
+            }));
+            for (size_t i = 0; i < total_elems; ++i) {
+                if (worker_out[i] != kSentinel) {
+                    write_count[i] += 1;
+                    combined[i] = worker_out[i];
+                }
+            }
+        }
+        for (size_t i = 0; i < total_elems; ++i) {
+            ASSERT_EQ(write_count[i], 1) << "EPC mixed-TCM ownership violation at elem " << i;
+            _Float16 got{};
+            std::memcpy(&got, &combined[i], sizeof(_Float16));
+            EXPECT_NEAR(float(got), float(y_buf2[1 + i]), 0.002f) << "mixed idx=" << i;
+        }
+    }
+
+    // SwinAttention with two staged masks (+2048 scalar + reverse-row-stride -2048 mask) in EPC Flash mode!
+    {
+        constexpr int64_t     SwS = 289, SwD = 64, SwH = 2;
+        int64_t               sw_shape[]{ 1, SwH, SwS, SwD };
+        int64_t               m1_shape[]{ SwS, SwS }, m1_strides[]{ -SwS, 1 };
+        std::vector<_Float16> sq(SwH * SwS * SwD), sk(sq.size()), sv(sq.size());
+        for (size_t i = 0; i < sq.size(); ++i) {
+            sq[i] = _Float16(float(int((i * 7 + i / 5) % 19) - 9) * .0625f);
+            sk[i] = _Float16(float(int((i * 11 + i / 3) % 19) - 9) * .0625f);
+            sv[i] = _Float16(float(int((i * 5 + i / 7) % 23) - 11) * .0625f);
+        }
+        _Float16              m0_scalar = _Float16(2048.f);
+        std::vector<_Float16> m1_buf(SwS * SwS);
+        for (int64_t q = 0; q < SwS; ++q) {
+            for (int64_t k = 0; k < SwS; ++k) {
+                m1_buf[q * SwS + k] = _Float16(-2048.f + float((q + k) % 3) * 0.5f);
+            }
+        }
+        DLTensor sw_view = ::spacemit::core::MakeTensor(nullptr, Dtype<_Float16>(), 4, sw_shape);
+        DLTensor sw_ins[]{
+            sw_view,
+            sw_view,
+            sw_view,
+            ::spacemit::core::MakeTensor(nullptr, Dtype<_Float16>(), 0, nullptr),
+            ::spacemit::core::MakeTensor(nullptr, Dtype<_Float16>(), 2, m1_shape, m1_strides),
+        };
+        workspace::Prepared<attention::Context> sw_prep{};
+        ASSERT_EQ(attention::PreparePlan(sw_ins, 5, &sw_view, 1, "q_num_heads=2;qk_scale=0.125", true, k3_arch, 1024,
+                                         true, &sw_prep),
+                  nullptr);
+        ASSERT_GT(attention::PlanFlash(sw_prep.context, kWorkers, 48 * 1024).br, 0);
+
+        std::vector<_Float16> sy_flash(sq.size(), _Float16(-99.f)), sy_packed(sq.size(), _Float16(-99.f));
+        std::vector<uint8_t>  sw_ext(sw_prep.worker_bytes + 256, 0x5a);
+        auto *                sw_ext_base =
+            sw_ext.data() + 64 + workspace::AlignPadding(reinterpret_cast<uintptr_t>(sw_ext.data() + 64));
+        sw_ins[0].data = sq.data();
+        sw_ins[1].data = sk.data();
+        sw_ins[2].data = sv.data();
+        sw_ins[3].data = &m0_scalar;
+        sw_ins[4].data = m1_buf.data() + (SwS - 1) * SwS;
+
+        sw_view.data = sy_flash.data();
+        for (int64_t id = 0; id < kWorkers; ++id) {
+            ASSERT_TRUE(LaunchWorkers(stream, 1, [&](spert::Context *) {
+                attention::Forward(sw_prep.context, sw_ins, 5, &sw_view, 1, id, kWorkers, { tcm_base, 48 * 1024 },
+                                   { sw_ext_base, sw_prep.worker_bytes });
+            }));
+        }
+        EXPECT_TRUE(std::all_of(sw_ext.begin(), sw_ext.end(), [](uint8_t b) { return b == 0x5a; }));
+
+        sw_view.data = sy_packed.data();
+        for (int64_t id = 0; id < kWorkers; ++id) {
+            ASSERT_TRUE(LaunchWorkers(stream, 1, [&](spert::Context *) {
+                attention::Forward(sw_prep.context, sw_ins, 5, &sw_view, 1, id, kWorkers, {},
+                                   { sw_ext_base, sw_prep.worker_bytes });
+            }));
+        }
+        for (size_t i = 0; i < sy_flash.size(); ++i) {
+            EXPECT_NEAR(float(sy_flash[i]), float(sy_packed[i]), 0.002f) << "swin idx=" << i;
+        }
+    }
 }
 
 }  // namespace

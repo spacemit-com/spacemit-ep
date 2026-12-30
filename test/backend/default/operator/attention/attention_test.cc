@@ -3,8 +3,11 @@
 #include "backend/default/native_kernel.h"
 #include "backend/default/spine_default_capability.h"
 #include "common/se_module_test_graph.h"
+#include "contrib_ops/attention.h"
 #include "operator_test_utils.h"
 #include "pir_item_fixture.h"
+#include "spe_kernel_artifacts.h"
+#include "spert_arch_info.h"
 
 #include <algorithm>
 #include <array>
@@ -367,6 +370,673 @@ TEST(OperatorAttentionSchedule, CooperativeTilesCanShareOnePhysicalWorker_Full) 
     ASSERT_TRUE(future.valid());
     ASSERT_EQ(future.sync(), spert::Status::Ok);
     EXPECT_TRUE(std::all_of(y.begin(), y.end(), [](float v) { return std::abs(v - 1.f) < 1e-5f; }));
+}
+
+namespace {
+
+uint64_t MakeAttentionArch(bool has_rvv, uint8_t ime_bits, uint8_t vector_bytes) {
+    SpineArchInfoDef info{};
+    info.fields.core_ext_info.fields.rvv = has_rvv ? 1U : 0U;
+    info.fields.core_ext_info.fields.ime = ime_bits;
+    info.fields.vector_info              = vector_bytes;
+    return info.value;
+}
+
+bool CanExecuteFlashArchOnThisHost() {
+    if (cinn::backends::NativeSpeKernelCapabilities() == 0) {
+        return true;  // Host x86_64 runs scalar 16x32x8 kernels safely.
+    }
+    const auto       info = spert::backend_info(spert::default_backend());
+    SpineArchInfoDef arch_info{};
+    SpineCoreInfo::GetSpineCoreArchInfo(arch_info, static_cast<SpineCoreArchID>(info.core_arch_id));
+    return (arch_info.fields.core_ext_info.fields.ime & 2U) != 0 && info.vlen == 128;
+}
+
+std::vector<double> FlashAttentionRef(const std::vector<double> &                 q,
+                                      const std::vector<double> &                 k,
+                                      const std::vector<double> &                 v,
+                                      const std::vector<std::vector<double>> &    masks,
+                                      const std::vector<std::array<int64_t, 4>> & mask_shapes,
+                                      const std::vector<std::array<int64_t, 4>> & mask_strides,
+                                      const std::vector<int64_t> &                mask_bases,
+                                      bool                                        packed_rank3,
+                                      int64_t                                     batch,
+                                      int64_t                                     heads,
+                                      int64_t                                     sequence,
+                                      int64_t                                     dq,
+                                      int64_t                                     dv,
+                                      const std::array<float, 4> &                scales) {
+    const auto rounded = [](float value) {
+        return static_cast<float>(static_cast<_Float16>(value));
+    };
+    const auto offset = [&](int64_t b, int64_t h, int64_t s, int64_t d, int64_t width) {
+        return packed_rank3 ? ((b * sequence + s) * heads + h) * width + d :
+                              ((b * heads + h) * sequence + s) * width + d;
+    };
+    std::vector<double> output(v.size());
+    std::vector<float>  scores(static_cast<size_t>(sequence)), probs(static_cast<size_t>(sequence));
+    const float qs = rounded(scales[0]), ks = rounded(scales[1]), vs = rounded(scales[2]), ss = rounded(scales[3]);
+    for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t h = 0; h < heads; ++h) {
+            for (int64_t row = 0; row < sequence; ++row) {
+                float maximum = -std::numeric_limits<float>::infinity();
+                for (int64_t col = 0; col < sequence; ++col) {
+                    float dot = 0.0f;
+                    for (int64_t d = 0; d < dq; ++d) {
+                        const float a = rounded(rounded(static_cast<float>(q[offset(b, h, row, d, dq)])) * qs);
+                        const float c = rounded(rounded(static_cast<float>(k[offset(b, h, col, d, dq)])) * ks);
+                        dot += a * c;
+                    }
+                    float sc = rounded(rounded(dot) * ss);
+                    for (size_t m = 0; m < masks.size(); ++m) {
+                        const int64_t pt[]{ b, h, row, col };
+                        int64_t       idx = mask_bases[m];
+                        for (int ax = 0; ax < 4; ++ax) {
+                            if (mask_shapes[m][ax] != 1) {
+                                idx += pt[ax] * mask_strides[m][ax];
+                            }
+                        }
+                        sc = rounded(sc + rounded(static_cast<float>(masks[m][static_cast<size_t>(idx)])));
+                    }
+                    scores[static_cast<size_t>(col)] = sc;
+                    maximum                          = std::isnan(sc) ? sc : std::max(maximum, sc);
+                }
+                float sum = 0.0f;
+                for (int64_t col = 0; col < sequence; ++col) {
+                    probs[static_cast<size_t>(col)] = std::exp(scores[static_cast<size_t>(col)] - maximum);
+                    sum += probs[static_cast<size_t>(col)];
+                }
+                for (auto & p : probs) {
+                    p = rounded(p / sum);
+                }
+                for (int64_t d = 0; d < dv; ++d) {
+                    float dot = 0.0f;
+                    for (int64_t col = 0; col < sequence; ++col) {
+                        dot += probs[static_cast<size_t>(col)] *
+                               rounded(rounded(static_cast<float>(v[offset(b, h, col, d, dv)])) * vs);
+                    }
+                    output[offset(b, h, row, d, dv)] = rounded(dot);
+                }
+            }
+        }
+    }
+    return output;
+}
+
+}  // namespace
+
+TEST(OperatorAttentionFlash, PlannerSelectsExpectedTilesAndRespectsRegressionGuards) {
+    namespace attn = mlir::speir::speoperator::attention_detail;
+    namespace ws   = mlir::speir::speoperator::workspace_detail;
+    if (!CanExecuteFlashArchOnThisHost()) {
+        GTEST_SKIP() << "Requires host x86_64 or K3 IME2 target";
+    }
+    const uint64_t k3_arch = MakeAttentionArch(true, 2, 128);
+    const uint64_t k1_arch = MakeAttentionArch(true, 1, 32);
+
+    auto plan_for = [&](DType dtype, uint64_t arch, int64_t vbits, int64_t B, int64_t H, int64_t S, int64_t Dq,
+                        int64_t Dv, int64_t workers, size_t tcm_bytes, int64_t col_stride = 1, float k_scale = 1.0f) {
+        int64_t  qshape[]{ B, H, S, Dq }, vshape[]{ B, H, S, Dv };
+        int64_t  qstrides[]{ H * S * Dq * col_stride, S * Dq * col_stride, Dq * col_stride, col_stride };
+        int64_t  vstrides[]{ H * S * Dv * col_stride, S * Dv * col_stride, Dv * col_stride, col_stride };
+        DLTensor qv = core::MakeTensor(nullptr, dtype, 4, qshape, qstrides);
+        DLTensor kv = core::MakeTensor(nullptr, dtype, 4, qshape, qstrides);
+        DLTensor vv = core::MakeTensor(nullptr, dtype, 4, vshape, vstrides);
+        DLTensor yv = core::MakeTensor(nullptr, dtype, 4, vshape, vstrides);
+        DLTensor ins[]{ qv, kv, vv };
+        ws::Prepared<attn::Context> prepared{};
+        EXPECT_EQ(attn::BindPlan(attn::Select({ H, 1.0f, k_scale, 1.0f, 1.0f }, dtype, arch, vbits, false), ins, 3, &yv,
+                                 1, true, &prepared),
+                  nullptr);
+        return attn::PlanFlash(prepared.context, workers, tcm_bytes);
+    };
+
+    // Target 384 KiB K3 workloads: 0.8b (H=12, D=64), 2b (H=16, D=64), 30b (H=16, D=72), single-head BH=1.
+    const auto p_08b = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 12, 2304, 64, 64, 8, 384 * 1024);
+    EXPECT_EQ(p_08b.br, 288);
+    EXPECT_EQ(p_08b.bc, 512);
+    EXPECT_EQ(p_08b.m_sub, 64);
+    EXPECT_LE(p_08b.bytes, size_t(384 * 1024));
+
+    const auto p_2b = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 16, 2304, 64, 64, 8, 384 * 1024);
+    EXPECT_EQ(p_2b.br, 288);
+    EXPECT_EQ(p_2b.bc, 512);
+    EXPECT_EQ(p_2b.m_sub, 64);
+    EXPECT_LE(p_2b.bytes, size_t(384 * 1024));
+
+    const auto p_30b = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 16, 2304, 72, 72, 8, 384 * 1024);
+    EXPECT_EQ(p_30b.br, 288);
+    EXPECT_EQ(p_30b.bc, 512);
+    EXPECT_EQ(p_30b.m_sub, 32);
+    EXPECT_LE(p_30b.bytes, size_t(384 * 1024));
+
+    const auto p_bh1_64 = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 1, 2304, 64, 64, 8, 384 * 1024);
+    EXPECT_EQ(p_bh1_64.br, 288);
+    EXPECT_EQ(p_bh1_64.bc, 512);
+    EXPECT_EQ(p_bh1_64.m_sub, 64);
+    EXPECT_LE(p_bh1_64.bytes, size_t(384 * 1024));
+
+    const auto p_bh1_72 = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 1, 2304, 72, 72, 8, 384 * 1024);
+    EXPECT_EQ(p_bh1_72.br, 288);
+    EXPECT_EQ(p_bh1_72.bc, 512);
+    EXPECT_EQ(p_bh1_72.m_sub, 32);
+    EXPECT_LE(p_bh1_72.bytes, size_t(384 * 1024));
+
+    // Target 512 KiB K3 workloads (unit scale, m_sub=128 BH=1, and non-unit k_scale requiring scale_stage).
+    const auto p_512_d64 = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 12, 2304, 64, 64, 8, 512 * 1024);
+    EXPECT_EQ(p_512_d64.br, 576);
+    EXPECT_EQ(p_512_d64.bc, 512);
+    EXPECT_EQ(p_512_d64.m_sub, 64);
+    EXPECT_LE(p_512_d64.bytes, size_t(512 * 1024));
+
+    const auto p_512_d72 = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 16, 2304, 72, 72, 8, 512 * 1024);
+    EXPECT_EQ(p_512_d72.br, 288);
+    EXPECT_EQ(p_512_d72.bc, 512);
+    EXPECT_EQ(p_512_d72.m_sub, 64);
+    EXPECT_LE(p_512_d72.bytes, size_t(512 * 1024));
+
+    const auto p_512_bh1_64 = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 1, 2304, 64, 64, 8, 512 * 1024);
+    EXPECT_EQ(p_512_bh1_64.br, 288);
+    EXPECT_EQ(p_512_bh1_64.bc, 512);
+    EXPECT_EQ(p_512_bh1_64.m_sub, 128);
+    EXPECT_LE(p_512_bh1_64.bytes, size_t(512 * 1024));
+
+    const auto p_512_d64_ks =
+        plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 12, 2304, 64, 64, 8, 512 * 1024, 1, 0.5f);
+    EXPECT_EQ(p_512_d64_ks.br, 576);
+    EXPECT_EQ(p_512_d64_ks.bc, 512);
+    EXPECT_EQ(p_512_d64_ks.m_sub, 32);
+    EXPECT_LE(p_512_d64_ks.bytes, size_t(512 * 1024));
+
+    const auto p_512_d72_ks =
+        plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 16, 2304, 72, 72, 8, 512 * 1024, 1, 0.5f);
+    EXPECT_EQ(p_512_d72_ks.br, 288);
+    EXPECT_EQ(p_512_d72_ks.bc, 512);
+    EXPECT_EQ(p_512_d72_ks.m_sub, 32);
+    EXPECT_LE(p_512_d72_ks.bytes, size_t(512 * 1024));
+
+    // Extreme workers == INT64_MAX must never overflow signed arithmetic in PlanFlash.
+    const auto p_max_w = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 1, 2304, 64, 64,
+                                  std::numeric_limits<int64_t>::max(), 384 * 1024);
+    EXPECT_GT(p_max_w.br, 0);
+    EXPECT_LE(p_max_w.bytes, size_t(384 * 1024));
+
+    // Tight TCM (256 KiB): gracefully steps down br/bc/m_sub.
+    const auto p_tight = plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 16, 2304, 72, 72, 8, 256 * 1024);
+    EXPECT_GT(p_tight.br, 0);
+    EXPECT_LE(p_tight.br, 288);
+    EXPECT_GE(p_tight.m_sub, 16);
+    EXPECT_LE(p_tight.bytes, size_t(256 * 1024));
+
+    // Regression guards: MUST stay on existing Packed / Cooperative / Reference paths (br == 0).
+    EXPECT_EQ(plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 12, 197, 64, 64, 8, 384 * 1024).br, 0);
+    EXPECT_EQ(plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 12, 576, 64, 64, 8, 384 * 1024).br, 0);
+    EXPECT_EQ(plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 12, 1024, 64, 64, 8, 384 * 1024).br, 0);
+    EXPECT_EQ(plan_for(core::dtype::kFloat32, k3_arch, 1024, 1, 12, 2304, 64, 64, 8, 384 * 1024).br, 0);
+    EXPECT_EQ(plan_for(core::dtype::kFloat16, k1_arch, 256, 1, 12, 2304, 64, 64, 8, 384 * 1024).br, 0);
+    EXPECT_EQ(plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 12, 2304, 64, 64, 8, 4 * 1024).br, 0);
+    EXPECT_EQ(plan_for(core::dtype::kFloat16, k3_arch, 1024, 1, 12, 2304, 64, 64, 8, 384 * 1024, 2).br, 0);
+}
+
+TEST(OperatorAttentionFlash, LongSequenceAccuracyTailsScalesAndLayout) {
+    if (!CanExecuteFlashArchOnThisHost()) {
+        GTEST_SKIP() << "Requires host x86_64 or K3 IME2 target";
+    }
+    const uint64_t k3_arch = MakeAttentionArch(true, 2, 128);
+
+    struct FlashCase {
+        const char *         label;
+        int64_t              B, H, S, Dq, Dv;
+        uint32_t             workers;
+        size_t               tcm_bytes;
+        bool                 packed_rank3;
+        bool                 strided_qkv_pitch;
+        std::array<float, 4> scales;
+        int                  logit_pattern;  // 0=normal, 1=cross-block max shift + +/-V cancel, 2=uniform, 3=spiky
+        bool                 require_cluster_aligned{ false };
+        int64_t              require_m_sub{ 0 };
+    };
+
+    const std::vector<FlashCase> cases = {
+        { "S2304_D64_BH1_t8",     1, 1,  2304, 64, 64, 8, 384 * 1024, false, false, { 1.f, 1.f, 1.f, 0.125f },   0, false, 0 },
+        { "S2304_D72_BH1_t8",     1, 1,  2304, 72, 72, 8, 384 * 1024, true,  false, { 1.f, 1.f, 1.f, 0.125f },   1, false, 0 },
+        { "S2303_tail_D63x73",
+         1,                          1,
+         2303,                                 63,
+         73,                                           4,
+         384 * 1024,
+         false,                                                              false,
+         { .5f, -.75f, 1.25f, .25f },
+         1,                                                                                                         false,
+         0                                                                                                                   },
+        { "S2305_tail_D65x72",    1, 1,  2305, 65, 72, 8, 384 * 1024, false, false, { 1.f, 1.f, 1.f, 1.f },      3, false, 0 },
+        { "MSub128_S2304_BH1_t8",
+         1,                          1,
+         2304,                                 64,
+         64,                                           8,
+         512 * 1024,
+         false,                                                              false,
+         { 1.f, 1.f, 1.f, 0.125f },
+         1,                                                                                                         false,
+         128                                                                                                                 },
+        { "Rank3_3HD_pitch",      1, 4,  320,  64, 64, 4, 48 * 1024,  true,  true,  { .75f, 1.f, -.5f, -.125f }, 1, false, 0 },
+        { "Cluster_H12_t8",       1, 12, 256,  64, 64, 8, 64 * 1024,  false, false, { 1.f, 1.f, 1.f, .25f },     0, true,  0 },
+        { "Cluster_H16_t8_D72",   1, 16, 256,  72, 72, 8, 72 * 1024,  false, false, { 1.f, 1.f, 1.f, .125f },    2, true,  0 },
+        { "SingleThread_t1",      2, 2,  291,  65, 63, 1, 48 * 1024,  false, false, { -.5f, .5f, 1.f, -.25f },   3, false, 0 },
+    };
+
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(tc.label);
+        const auto dtype  = core::dtype::kFloat16;
+        const Dims qshape = tc.packed_rank3 ? Dims{ tc.B, tc.S, tc.H * tc.Dq } : Dims{ tc.B, tc.H, tc.S, tc.Dq };
+        const Dims vshape = tc.packed_rank3 ? Dims{ tc.B, tc.S, tc.H * tc.Dv } : Dims{ tc.B, tc.H, tc.S, tc.Dv };
+        const auto offset = [&](int64_t b, int64_t h, int64_t s, int64_t d, int64_t width) {
+            return tc.packed_rank3 ? ((b * tc.S + s) * tc.H + h) * width + d : ((b * tc.H + h) * tc.S + s) * width + d;
+        };
+
+        std::vector<double> q_data(static_cast<size_t>(tc.B * tc.H * tc.S * tc.Dq));
+        std::vector<double> k_data(q_data.size());
+        std::vector<double> v_data(static_cast<size_t>(tc.B * tc.H * tc.S * tc.Dv));
+        for (int64_t b = 0; b < tc.B; ++b) {
+            for (int64_t h = 0; h < tc.H; ++h) {
+                for (int64_t s = 0; s < tc.S; ++s) {
+                    for (int64_t d = 0; d < tc.Dq; ++d) {
+                        const int64_t idx = offset(b, h, s, d, tc.Dq);
+                        if (tc.logit_pattern == 2) {
+                            q_data[idx] = 0.25;
+                            k_data[idx] = 0.25;
+                        } else if (tc.logit_pattern == 3) {
+                            q_data[idx] = (d == 0) ? 2.0 : ((s + d) % 7 - 3) * 0.03125;
+                            k_data[idx] = (d == 0) ? ((s == tc.S - 5) ? 4.0 : -0.5) : ((s * 3 + d) % 5 - 2) * 0.03125;
+                        } else if (tc.logit_pattern == 1) {
+                            // Cross-K-block max shift: keys in later blocks score higher for alternating queries.
+                            const double qv = ((b * 5 + h * 7 + s * 11 + d * 13) % 23 - 11) * 0.0625;
+                            double       kv = ((b * 3 + h * 13 + s * 7 + d * 5) % 23 - 11) * 0.0625;
+                            if (d == 0 && s >= tc.S / 2) {
+                                kv += 1.5;
+                            }
+                            q_data[idx] = qv;
+                            k_data[idx] = kv;
+                        } else {
+                            q_data[idx] = ((b * 7 + h * 11 + s * 13 + d * 5) % 31 - 15) * 0.0625;
+                            k_data[idx] = ((b * 13 + h * 5 + s * 7 + d * 11) % 31 - 15) * 0.0625;
+                        }
+                    }
+                    for (int64_t d = 0; d < tc.Dv; ++d) {
+                        const int64_t idx = offset(b, h, s, d, tc.Dv);
+                        double        val = ((b * 11 + h * 3 + s * 17 + d * 7) % 29 - 14) * 0.0625;
+                        if (tc.logit_pattern == 1) {
+                            // Deliberate +/- V cancellation across K blocks.
+                            val = (s % 2 == 0 ? 1.0 : -1.0) * (1.0 + (d % 7) * 0.125) + 0.0625 * ((s % 5) - 2);
+                        }
+                        v_data[idx] = val;
+                    }
+                }
+            }
+        }
+
+        auto q_t = MakeTensor(dtype, qshape, q_data);
+        auto k_t = MakeTensor(dtype, qshape, k_data);
+        auto v_t = MakeTensor(dtype, vshape, v_data);
+        auto y_t = v_t;
+        std::fill(y_t.bytes.begin(), y_t.bytes.end(), 0xff);
+
+        // Optional strided packed QKV layout (row pitch = 3 * H * D, matching fused QKV projection output!).
+        std::vector<_Float16> qkv_packed;
+        std::vector<int64_t>  q_strides, v_strides;
+        DLTensor              qv{}, kv{}, vv{}, yv{};
+        if (tc.strided_qkv_pitch) {
+            const int64_t hd = tc.H * tc.Dq;
+            qkv_packed.resize(static_cast<size_t>(tc.B * tc.S * 3 * hd));
+            const auto * q_src = reinterpret_cast<const _Float16 *>(q_t.bytes.data());
+            const auto * k_src = reinterpret_cast<const _Float16 *>(k_t.bytes.data());
+            const auto * v_src = reinterpret_cast<const _Float16 *>(v_t.bytes.data());
+            for (int64_t bs = 0; bs < tc.B * tc.S; ++bs) {
+                std::memcpy(qkv_packed.data() + bs * 3 * hd + 0 * hd, q_src + bs * hd, static_cast<size_t>(hd) * 2);
+                std::memcpy(qkv_packed.data() + bs * 3 * hd + 1 * hd, k_src + bs * hd, static_cast<size_t>(hd) * 2);
+                std::memcpy(qkv_packed.data() + bs * 3 * hd + 2 * hd, v_src + bs * hd, static_cast<size_t>(hd) * 2);
+            }
+            q_strides = { tc.S * 3 * hd, 3 * hd, 1 };
+            qv = core::MakeTensor(qkv_packed.data() + 0 * hd, dtype, qshape.size(), qshape.data(), q_strides.data());
+            kv = core::MakeTensor(qkv_packed.data() + 1 * hd, dtype, qshape.size(), qshape.data(), q_strides.data());
+            vv = core::MakeTensor(qkv_packed.data() + 2 * hd, dtype, vshape.size(), vshape.data(), q_strides.data());
+            yv = core::MakeTensor(y_t.bytes.data(), dtype, vshape.size(), vshape.data());
+        } else {
+            qv = core::MakeTensor(q_t.bytes.data(), dtype, qshape.size(), qshape.data());
+            kv = core::MakeTensor(k_t.bytes.data(), dtype, qshape.size(), qshape.data());
+            vv = core::MakeTensor(v_t.bytes.data(), dtype, vshape.size(), vshape.data());
+            yv = core::MakeTensor(y_t.bytes.data(), dtype, vshape.size(), vshape.data());
+        }
+
+        PirItems          ops;
+        pir::AttributeMap attrs{
+            { "q_num_heads", ops.builder.int64_attr(tc.H)         },
+            { "q_scale",     ops.builder.float_attr(tc.scales[0]) },
+            { "k_scale",     ops.builder.float_attr(tc.scales[1]) },
+            { "v_scale",     ops.builder.float_attr(tc.scales[2]) },
+            { "qk_scale",    ops.builder.float_attr(tc.scales[3]) },
+        };
+        auto                               item = ops.Wire("pd_op.attention", { &qv, &kv, &vv }, { &yv }, {}, attrs);
+        operator_impl::NativeKernelOptions options{ k3_arch, 1024, tc.workers, tc.tcm_bytes };
+        item->KernelDispatch(options);
+        ASSERT_EQ(item->DispatchName(), "attention_flash");
+        if (tc.require_cluster_aligned || tc.require_m_sub > 0) {
+            namespace attn = mlir::speir::speoperator::attention_detail;
+            namespace ws   = mlir::speir::speoperator::workspace_detail;
+            DLTensor ins_meta[]{
+                core::MakeTensor(nullptr, dtype, qshape.size(), qshape.data()),
+                core::MakeTensor(nullptr, dtype, qshape.size(), qshape.data()),
+                core::MakeTensor(nullptr, dtype, vshape.size(), vshape.data()),
+            };
+            DLTensor                    y_meta = core::MakeTensor(nullptr, dtype, vshape.size(), vshape.data());
+            ws::Prepared<attn::Context> prep{};
+            ASSERT_EQ(attn::BindPlan(attn::Select({ tc.H, tc.scales[0], tc.scales[1], tc.scales[2], tc.scales[3] },
+                                                  dtype, k3_arch, 1024, false),
+                                     ins_meta, 3, &y_meta, 1, true, &prep),
+                      nullptr);
+            const auto plan = attn::PlanFlash(prep.context, tc.workers, tc.tcm_bytes);
+            ASSERT_GT(plan.br, 0);
+            if (tc.require_cluster_aligned) {
+                const int64_t q_blocks = (tc.S + plan.br - 1) / plan.br;
+                ASSERT_EQ(q_blocks % 4, 0) << "Expected cluster-head-grouped schedule (q_blocks=" << q_blocks << ")";
+            }
+            if (tc.require_m_sub > 0) {
+                ASSERT_EQ(plan.m_sub, tc.require_m_sub);
+            }
+        }
+
+        std::unique_ptr<void, decltype(&spert::Free)> scratch(spert::Alloc(item->WorkspaceBytes()), &spert::Free);
+        ASSERT_NE(scratch, nullptr);
+        spert::Stream stream(spert::default_backend(), tc.workers);
+        auto          future = stream.launch(spert::Grid(tc.workers), [&](spert::Context * context) {
+            item->Predict(context->program_id(0), tc.workers, context, scratch.get());
+        });
+        ASSERT_TRUE(future.valid());
+        ASSERT_EQ(future.sync(), spert::Status::Ok);
+
+        // Verify numerical accuracy against exact reference (sample rows for S>=2300 to keep unit test fast, all rows otherwise).
+        if (tc.S <= 576) {
+            const auto expected = FlashAttentionRef(Values(q_t), Values(k_t), Values(v_t), {}, {}, {}, {},
+                                                    tc.packed_rank3, tc.B, tc.H, tc.S, tc.Dq, tc.Dv, tc.scales);
+            ExpectTensorNear(y_t, dtype, vshape, expected, 0.002);
+        } else {
+            const auto q_vals = Values(q_t), k_vals = Values(k_t), v_vals = Values(v_t), y_vals = Values(y_t);
+            const auto rd = [](float v) {
+                return static_cast<float>(static_cast<_Float16>(v));
+            };
+            const float qs = rd(tc.scales[0]), ks = rd(tc.scales[1]), vs = rd(tc.scales[2]), ss = rd(tc.scales[3]);
+            // Verify first, boundary (including m_sub=128 boundaries), middle, and tail query rows across every Q-block.
+            std::vector<int64_t> check_rows{ 0,   1,   15,  16,   127,  128,       255,      256,     287,
+                                             288, 575, 576, 1151, 1152, tc.S - 17, tc.S - 2, tc.S - 1 };
+            std::vector<float>   sc(static_cast<size_t>(tc.S)), pr(static_cast<size_t>(tc.S));
+            for (int64_t row : check_rows) {
+                if (row < 0 || row >= tc.S) {
+                    continue;
+                }
+                float maximum = -std::numeric_limits<float>::infinity();
+                for (int64_t col = 0; col < tc.S; ++col) {
+                    float dot = 0.0f;
+                    for (int64_t d = 0; d < tc.Dq; ++d) {
+                        dot += rd(rd(static_cast<float>(q_vals[offset(0, 0, row, d, tc.Dq)])) * qs) *
+                               rd(rd(static_cast<float>(k_vals[offset(0, 0, col, d, tc.Dq)])) * ks);
+                    }
+                    sc[static_cast<size_t>(col)] = rd(rd(dot) * ss);
+                    maximum                      = std::max(maximum, sc[static_cast<size_t>(col)]);
+                }
+                float sum = 0.0f;
+                for (int64_t col = 0; col < tc.S; ++col) {
+                    pr[static_cast<size_t>(col)] = std::exp(sc[static_cast<size_t>(col)] - maximum);
+                    sum += pr[static_cast<size_t>(col)];
+                }
+                for (auto & p : pr) {
+                    p = rd(p / sum);
+                }
+                for (int64_t d = 0; d < tc.Dv; ++d) {
+                    float dot = 0.0f;
+                    for (int64_t col = 0; col < tc.S; ++col) {
+                        dot += pr[static_cast<size_t>(col)] *
+                               rd(rd(static_cast<float>(v_vals[offset(0, 0, col, d, tc.Dv)])) * vs);
+                    }
+                    EXPECT_NEAR(y_vals[offset(0, 0, row, d, tc.Dv)], rd(dot), 0.002) << "row=" << row << " d=" << d;
+                }
+            }
+            for (double v : y_vals) {
+                ASSERT_TRUE(std::isfinite(v));
+            }
+        }
+    }
+}
+
+TEST(OperatorAttentionFlash, MasksSwinAllMaskedAndRebindABA) {
+    if (!CanExecuteFlashArchOnThisHost()) {
+        GTEST_SKIP() << "Requires host x86_64 or K3 IME2 target";
+    }
+    const uint64_t      k3_arch = MakeAttentionArch(true, 2, 128);
+    constexpr int64_t   B = 1, H = 2, S = 293, D = 64;
+    const auto          dtype = core::dtype::kFloat16;
+    const Dims          shape{ B, H, S, D };
+    std::vector<double> q_data(B * H * S * D), k_data(q_data.size()), v_data(q_data.size());
+    for (size_t i = 0; i < q_data.size(); ++i) {
+        q_data[i] = (static_cast<int>((i * 7 + i / 13) % 23) - 11) * 0.0625;
+        k_data[i] = (static_cast<int>((i * 11 + i / 7) % 23) - 11) * 0.0625;
+        v_data[i] = (static_cast<int>((i * 5 + i / 11) % 29) - 14) * 0.0625;
+    }
+    auto q_t = MakeTensor(dtype, shape, q_data);
+    auto k_t = MakeTensor(dtype, shape, k_data);
+    auto v_t = MakeTensor(dtype, shape, v_data);
+    auto y_t = v_t;
+
+    // 1. SwinAttention (2 masks: +2048 scalar and -2048 + delta, plus first-K-block all -inf!)
+    {
+        std::vector<double> m0_data{ 2048.0 };
+        std::vector<double> m1_data(S * S);
+        for (int64_t q = 0; q < S; ++q) {
+            for (int64_t k = 0; k < S; ++k) {
+                m1_data[q * S + k] = -2048.0 + static_cast<double>((q + k) % 3) * 0.5;
+            }
+        }
+        // Row 0 has first K-block completely masked with -inf, finite later blocks!
+        for (int64_t k = 0; k < 128; ++k) {
+            m1_data[0 * S + k] = -std::numeric_limits<double>::infinity();
+        }
+        auto m0_t = MakeTensor(dtype, {}, m0_data);
+        auto m1_t = MakeTensor(dtype, { S, S }, m1_data);
+        std::fill(y_t.bytes.begin(), y_t.bytes.end(), 0xff);
+
+        int64_t  m1_shape[]{ S, S };
+        DLTensor qv = core::MakeTensor(q_t.bytes.data(), dtype, 4, shape.data());
+        DLTensor kv = core::MakeTensor(k_t.bytes.data(), dtype, 4, shape.data());
+        DLTensor vv = core::MakeTensor(v_t.bytes.data(), dtype, 4, shape.data());
+        DLTensor m0 = core::MakeTensor(m0_t.bytes.data(), dtype, 0, nullptr);
+        DLTensor m1 = core::MakeTensor(m1_t.bytes.data(), dtype, 2, m1_shape);
+        DLTensor yv = core::MakeTensor(y_t.bytes.data(), dtype, 4, shape.data());
+
+        PirItems          ops;
+        pir::AttributeMap attrs{
+            { "q_num_heads", ops.builder.int64_attr(H)      },
+            { "qk_scale",    ops.builder.float_attr(0.125f) },
+        };
+        auto item = ops.Wire("pd_op.swin_attention", { &qv, &kv, &vv, &m0, &m1 }, { &yv }, {}, attrs);
+        item->KernelDispatch({ k3_arch, 1024, 4, 48 * 1024 });
+        ASSERT_EQ(item->DispatchName(), "swin_attention_flash");
+
+        std::unique_ptr<void, decltype(&spert::Free)> scratch(spert::Alloc(item->WorkspaceBytes()), &spert::Free);
+        ASSERT_NE(scratch, nullptr);
+        spert::Stream stream(spert::default_backend(), 4);
+        auto          future = stream.launch(spert::Grid(4), [&](spert::Context * context) {
+            item->Predict(context->program_id(0), 4, context, scratch.get());
+        });
+        ASSERT_TRUE(future.valid());
+        ASSERT_EQ(future.sync(), spert::Status::Ok);
+
+        const auto expected = FlashAttentionRef(Values(q_t), Values(k_t), Values(v_t),
+                                                {
+                                                    Values(m0_t), Values(m1_t)
+        },
+                                                { { 1, 1, 1, 1 }, { 1, 1, S, S } }, { { 0, 0, 0, 0 }, { 0, 0, S, 1 } },
+                                                { 0, 0 }, false, B, H, S, D, D, { 1.f, 1.f, 1.f, 0.125f });
+        ExpectTensorNear(y_t, dtype, shape, expected, 0.002);
+    }
+
+    // 2. Single broadcast mask with an all-masked (-inf) query row -> NaN (matching Reference) + Rebind A -> B -> A.
+    {
+        std::vector<double> m_data(S * S, 0.0);
+        for (int64_t k = 0; k < S; ++k) {
+            m_data[3 * S + k] = -std::numeric_limits<double>::infinity();
+        }
+        auto     m_t = MakeTensor(dtype, { 1, 1, S, S }, m_data);
+        DLTensor qv  = core::MakeTensor(q_t.bytes.data(), dtype, 4, shape.data());
+        DLTensor kv  = core::MakeTensor(k_t.bytes.data(), dtype, 4, shape.data());
+        DLTensor vv  = core::MakeTensor(v_t.bytes.data(), dtype, 4, shape.data());
+        DLTensor mv  = core::MakeTensor(m_t.bytes.data(), dtype, 4, m_t.shape.data());
+        DLTensor yv  = core::MakeTensor(y_t.bytes.data(), dtype, 4, shape.data());
+
+        PirItems          ops;
+        pir::AttributeMap attrs{
+            { "q_num_heads", ops.builder.int64_attr(H) },
+        };
+        auto item = ops.Wire("pd_op.attention", { &qv, &kv, &vv, &mv }, { &yv }, {}, attrs);
+        // A: tight TCM -> Flash
+        operator_impl::NativeKernelOptions opts{ k3_arch, 1024, 4, 48 * 1024 };
+        item->KernelDispatch(opts);
+        ASSERT_EQ(item->DispatchName(), "attention_flash");
+
+        // B: generous TCM (full head fits) -> Packed ("attention")
+        opts.shared_mem_bytes = 512 * 1024;
+        item->KernelReDispatch(opts);
+        EXPECT_EQ(item->DispatchName(), "attention");
+
+        // Tiny TCM (even min Flash doesn't fit) -> fallback ("attention")
+        opts.shared_mem_bytes = 4 * 1024;
+        item->KernelReDispatch(opts);
+        EXPECT_EQ(item->DispatchName(), "attention");
+
+        // Back to A: tight TCM -> Flash again!
+        opts.shared_mem_bytes = 48 * 1024;
+        item->KernelReDispatch(opts);
+        ASSERT_EQ(item->DispatchName(), "attention_flash");
+
+        std::unique_ptr<void, decltype(&spert::Free)> scratch(spert::Alloc(item->WorkspaceBytes()), &spert::Free);
+        ASSERT_NE(scratch, nullptr);
+        spert::Stream stream(spert::default_backend(), 4);
+        auto          future = stream.launch(spert::Grid(4), [&](spert::Context * context) {
+            item->Predict(context->program_id(0), 4, context, scratch.get());
+        });
+        ASSERT_TRUE(future.valid());
+        ASSERT_EQ(future.sync(), spert::Status::Ok);
+
+        const auto y_vals = Values(y_t);
+        for (int64_t h = 0; h < H; ++h) {
+            for (int64_t d = 0; d < D; ++d) {
+                EXPECT_TRUE(std::isnan(y_vals[(h * S + 3) * D + d])) << "all-masked row must produce NaN";
+                EXPECT_TRUE(std::isfinite(y_vals[(h * S + 0) * D + d]));
+            }
+        }
+    }
+}
+
+TEST(OperatorAttentionFlash, MixedTcmOwnershipDisjointAndComplete) {
+    namespace attn = mlir::speir::speoperator::attention_detail;
+    namespace ws   = mlir::speir::speoperator::workspace_detail;
+    if (!CanExecuteFlashArchOnThisHost()) {
+        GTEST_SKIP() << "Requires host x86_64 or K3 IME2 target";
+    }
+    const uint64_t    k3_arch = MakeAttentionArch(true, 2, 128);
+    constexpr int64_t B = 1, H = 12, S = 256, D = 64, kWorkers = 8;
+    constexpr size_t  kPlanTcm = 64 * 1024;
+    const auto        dtype    = core::dtype::kFloat16;
+    const Dims        shape{ B, H, S, D };
+    const size_t      total_elems = static_cast<size_t>(B * H * S * D);
+
+    std::vector<double> q_data(total_elems), k_data(total_elems), v_data(total_elems);
+    for (size_t i = 0; i < total_elems; ++i) {
+        q_data[i] = (static_cast<int>((i * 7 + i / 11) % 23) - 11) * 0.0625;
+        k_data[i] = (static_cast<int>((i * 11 + i / 7) % 23) - 11) * 0.0625;
+        v_data[i] = (static_cast<int>((i * 5 + i / 13) % 29) - 14) * 0.0625;
+    }
+    auto q_t = MakeTensor(dtype, shape, q_data);
+    auto k_t = MakeTensor(dtype, shape, k_data);
+    auto v_t = MakeTensor(dtype, shape, v_data);
+
+    DLTensor meta_ins[]{
+        core::MakeTensor(nullptr, dtype, 4, shape.data()),
+        core::MakeTensor(nullptr, dtype, 4, shape.data()),
+        core::MakeTensor(nullptr, dtype, 4, shape.data()),
+    };
+    DLTensor                    meta_y = core::MakeTensor(nullptr, dtype, 4, shape.data());
+    ws::Prepared<attn::Context> prepared{};
+    ASSERT_EQ(attn::BindPlan(attn::Select({ H, 1.f, 1.f, 1.f, 0.125f }, dtype, k3_arch, 1024, false), meta_ins, 3,
+                             &meta_y, 1, true, &prepared),
+              nullptr);
+    const auto plan = attn::PlanFlash(prepared.context, kWorkers, kPlanTcm);
+    ASSERT_GT(plan.br, 0);
+    ASSERT_EQ(((S + plan.br - 1) / plan.br) % 4, 0) << "Must test cluster-head-grouped ownership";
+    const size_t worker_ext_bytes = std::max(prepared.worker_bytes, plan.bytes);
+
+    const auto expected = FlashAttentionRef(Values(q_t), Values(k_t), Values(v_t), {}, {}, {}, {}, false, B, H, S, D, D,
+                                            { 1.f, 1.f, 1.f, 0.125f });
+
+    // Scenario A: mixed TCM sizes (0 B, 4 KiB, 16 KiB, 64 KiB) with planned external workspace.
+    // Scenario B: worker 0 has 0 B TCM AND 0 B external (per-owned-block Reference fallback).
+    for (int scenario = 0; scenario < 2; ++scenario) {
+        SCOPED_TRACE(scenario == 0 ? "MixedTcmWithExtFallback" : "MixedTcmWithZeroExtReferenceFallback");
+        std::vector<uint8_t> tcm_pool(kPlanTcm + 128, 0);
+        auto *               tcm_ptr = tcm_pool.data() + ws::AlignPadding(reinterpret_cast<uintptr_t>(tcm_pool.data()));
+        std::vector<uint8_t> ext_pool(worker_ext_bytes + 128, 0);
+        auto *               ext_ptr = ext_pool.data() + ws::AlignPadding(reinterpret_cast<uintptr_t>(ext_pool.data()));
+
+        const std::array<size_t, kWorkers> worker_tcm_sizes = {
+            0, 4 * 1024, 16 * 1024, kPlanTcm, kPlanTcm, 4 * 1024, kPlanTcm, 0,
+        };
+        const std::array<size_t, kWorkers> worker_ext_sizes = {
+            scenario == 1 ? size_t{ 0 } : worker_ext_bytes,
+            worker_ext_bytes,
+            scenario == 1 ? size_t{ 0 } : worker_ext_bytes,
+            worker_ext_bytes,
+            worker_ext_bytes,
+            worker_ext_bytes,
+            worker_ext_bytes,
+            worker_ext_bytes,
+        };
+
+        // Sentinel 0x7eff is a non-canonical NaN bit pattern never emitted by valid FP16 writes.
+        constexpr uint16_t    kSentinel = 0x7eff;
+        std::vector<int>      write_count(total_elems, 0);
+        std::vector<uint16_t> combined(total_elems, kSentinel);
+
+        DLTensor live_ins[]{
+            core::MakeTensor(q_t.bytes.data(), dtype, 4, shape.data()),
+            core::MakeTensor(k_t.bytes.data(), dtype, 4, shape.data()),
+            core::MakeTensor(v_t.bytes.data(), dtype, 4, shape.data()),
+        };
+
+        spert::Stream stream(spert::default_backend(), 1);
+        ASSERT_TRUE(stream.valid());
+        for (int64_t w = 0; w < kWorkers; ++w) {
+            std::vector<uint16_t>         worker_out(total_elems, kSentinel);
+            DLTensor                      live_y = core::MakeTensor(worker_out.data(), dtype, 4, shape.data());
+            const spert::SharedBufferView tcm_view{ worker_tcm_sizes[w] ? tcm_ptr : nullptr, worker_tcm_sizes[w] };
+            const spert::SharedBufferView ext_view{ worker_ext_sizes[w] ? ext_ptr : nullptr, worker_ext_sizes[w] };
+            auto                          future = stream.launch(spert::Grid(1), [&](spert::Context *) {
+                attn::ForwardFlash(prepared.context, plan, live_ins, 3, &live_y, w, kWorkers, tcm_view, ext_view);
+            });
+            ASSERT_TRUE(future.valid());
+            ASSERT_EQ(future.sync(), spert::Status::Ok);
+            for (size_t i = 0; i < total_elems; ++i) {
+                if (worker_out[i] != kSentinel) {
+                    write_count[i] += 1;
+                    combined[i] = worker_out[i];
+                }
+            }
+        }
+
+        for (size_t i = 0; i < total_elems; ++i) {
+            ASSERT_EQ(write_count[i], 1) << "Ownership violation at elem " << i << " (count=" << write_count[i] << ")";
+        }
+        Tensor y_combined{ dtype, shape, std::vector<uint8_t>(total_elems * 2) };
+        std::memcpy(y_combined.bytes.data(), combined.data(), total_elems * 2);
+        ExpectTensorNear(y_combined, dtype, shape, expected, 0.002);
+    }
 }
 
 TEST(OperatorAttentionDynamic, ResolvedGeometryUpdatesTheExistingDispatch) {

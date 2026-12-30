@@ -89,6 +89,7 @@ Y = T(float_accumulate(P @ V'))
 
 Softmax 沿完整键序列以 FP32 归约。各缩放阶段不合并，也不跨越舍入边界移动，不同内核的累加顺序可以不同。
 打包路径和标量回退路径均遵循这些边界。
+在 K3 IME2 FP16（`m16n32k8`）长序列场景下，当单头完整打包超出 TCM 预算而 TCM 常驻分块 FlashAttention 可容纳时，仍保留全部 Q/K/V/分数缩放与有序同 dtype 掩码舍入边界（无掩码时 `T(scores * T(qk_scale))` 融合在 `spe_flash_online_softmax_f16` 寄存器内执行并保持相同 FP16 舍入）；区别在于在线 Softmax 按 `B_c` 列块将未归一化概率 `P_tilde_b = FP16(exp(scores_b - m_b))` 窄化为 FP16 送入 FP32 折叠累加器，并在块末以 `Y = FP16(O / l)` 一次性归一化，从而以按块未归一化 FP16 概率边界替代整行归一化 `P = FP16(softmax(scores))` 边界，数值保持在既有 FP16 容差契约内。
 浮点属性使用经典区域设置和 `max_digits10` 精度序列化，确保运行时能收到精确的 FP32 值，包括次正规数。
 
 转置核心匹配器还识别以 `[B,spatial...,H*(2*Dq+Dv)]` 为根、通道优先布局的完整闭包。
@@ -203,7 +204,9 @@ INT8 模型保留显式边界和已有的封闭区域 FP16 策略，未提供原
 
 ### Default Attention 的计划与执行
 
-[Default 适配器](../../src/backend/default/impl/spine_compute_attention_impl.cc)在 `ReDispatch` 时为普通 Attention 调用
+[Default 适配器](../../src/backend/default/impl/spine_compute_attention_impl.cc)在 `ReDispatch` 时先检查单头完整打包能否放入每核 TCM 预算；若放不下且满足 K3 IME2 FP16 `m16n32k8` 打包与微内核条件，优先调用 [`PlanFlash`](../../src/contrib_ops/attention_impl.cc) 规划无锁、零共享 DDR、零网格屏障的 TCM 常驻分块 FlashAttention（枚举 `(br, bc, m_sub)`，`DispatchName()` 返回 `attention_flash` 或 `swin_attention_flash`，`cooperative_` 为空且 `worker_bytes_` 至少预留 `flash_.bytes`）。`Run` 在 `flash_.br && worker_num == workers_` 时始终通过 `ForwardFlash` 执行，所有 worker 按确定性的簇内同头分组映射 `ForEachFlashOwnedBlock` 划分 `(head, q_block)` 归属，与各核实时 TCM 大小无关：TCM 足够时直接驻留 TCM，否则使用已预留的外部私有工作区（或按同一归属逐块回退 `Packed`/`Reference`），杜绝混合 TCM 容量下的归属偏移或竞态。
+
+若未命中 FlashAttention，则为普通 Attention 调用
 [`PlanCooperative`](../../src/contrib_ops/attention_impl.cc)，先检查每核 TCM 预算能否容纳完整打包 K/V 和至少一个查询行的暂存。
 若能容纳，保留按连续查询行独立执行的计划。否则，多个逻辑任务可用同一套 v2 打包和矩阵乘内核协作处理一个头。
 协作要求每个任务至少分得一个 K 列块，且单核预算能容纳两个阶段中较大的临时需求。
@@ -251,10 +254,10 @@ QK 后的分数缩放也使用同一内核原地执行。标量操作数与张�
 类型转换后标量等于一时省略调用。Q 缩放因子转换后为一时，暂存方案还会省略 Q 暂存，直接按实际偏移和行距打包原始来源。
 独立调度下，若转换后 K/V 的任一标量不为一，暂存方案会预留一个逻辑大小为 `S*max(Dq,Dv)*sizeof(T)` 的可复用缓冲区。
 先用同一 2D 复制内核按源行距复制 K，再缩放、打包，随后 V 在打包前复用该缓冲区。打包总在缩放后补零，即使 FP16 标量溢出也如此。
-只有实际暂存的操作数才将源行距替换为紧凑暂存行距，转置 V 打包时交换两个步幅。优先使用完整且合法的实际 TCM 方案。
+只有实际暂存的操作数才将源行距替换为紧凑暂存行距，转置 V 打包时交换两个步幅。优先使用完整且合法的实际 TCM 方案；若单头完整打包超出 TCM 容量而该核实际 TCM 可容纳 `PlanFlash`，`Forward` 通过 `RunFlashRange` 严格在当前 worker 自有的连续行区间 `[begin, end)` 内执行无同步 FlashAttention，保持不同 worker 在异构 TCM 容量下的绝对归属一致。
 没有 TCM 或容量不足时使用预先准备的外部线程切片，存放完整的打包 K/V 和至多一个所选 GEMM 的 `mb` 查询块，绝不分配大小无上限的 S×S 分数矩阵。
 精确且带校验的区域规划器同时决定字节数和执行偏移。打包步幅或自然对齐不满足要求、内核缺失时保留 Reference 路径。
-缩放绝不折叠进 GEMM 或 Softmax。准备时记录的掩码数为零时，打包路径完全跳过分数掩码循环。
+除无掩码 FlashAttention 在线 Softmax 寄存器内保持精确 FP16 舍入的 `qk_scale` 融合外，缩放绝不折叠进 GEMM 或 Softmax。准备时记录的掩码数为零时，打包路径完全跳过分数掩码循环。
 否则在 QK 缩放和 Softmax 之间按操作数顺序应用掩码，每次相加都按张量 dtype 舍入。
 Q/K 打包和 QK 归约使用 Dq，V 打包、PV 输出列及 V 和输出的头偏移使用 Dv。Q 暂存使用 `rows*Dq` 个元素。
 填充区覆盖最长的补齐归约行（Dq 或 S），所选转置 V 打包读取标量填充值，而其 NK 视图回退路径的源行宽为 S。因此 Dv 不会扩大填充区。

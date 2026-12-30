@@ -123,6 +123,32 @@ template <typename T, int MB, int NB, bool Transposed> Kernels LookupAttentionKe
         result.add_mask =
             sk::get_spe_binary_function(arch, typeid(T), typeid(T), typeid(T), sk::spe_binary_op::ADD, false);
     }
+    if constexpr (std::is_same_v<T, _spe_fp16_> && MB == 16 && NB == 32 && !Transposed) {
+        namespace ske      = mlir::speir::spekernel_ext;
+        const auto pv_art  = ske::get_spe_mmt4d_kchunk_acc_function<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                                    ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>>(arch);
+        const auto sm_art  = ske::get_spe_flash_online_softmax_f16_function(arch);
+        const auto rs_art  = pv_art.fn ? ske::get_spe_flash_acc_rescale_f32_function(arch, pv_art.acc_type) :
+                                         ske::spe_flash_acc_rescale_f32_artifact{};
+        const auto fin_art = pv_art.fn ? ske::get_spe_flash_acc_finalize_f16_function(arch, pv_art.acc_type) :
+                                         ske::spe_flash_acc_finalize_f16_artifact{};
+        const auto pv_fused =
+            pv_art.fn ? ske::get_spe_flash_pv_acc_function(arch, pv_art.acc_type) : ske::spe_flash_pv_acc_artifact{};
+        const auto packv_art = ske::get_spe_flash_pack_v_f16_function(arch);
+        if (pv_art.fn && pv_art.acc_tile_bytes == 2048 && sm_art.fn && rs_art.fn && fin_art.fn) {
+            result.pv_acc               = pv_art.fn;
+            result.acc_tile_bytes       = pv_art.acc_tile_bytes;
+            result.flash_online_softmax = sm_art.fn;
+            result.flash_acc_rescale    = rs_art.fn;
+            result.flash_acc_finalize   = fin_art.fn;
+            if (pv_fused.fn && pv_fused.acc_tile_bytes == pv_art.acc_tile_bytes) {
+                result.flash_pv_acc = pv_fused.fn;
+            }
+            if (packv_art.fn) {
+                result.flash_pack_v = packv_art.fn;
+            }
+        }
+    }
     return result;
 }
 
@@ -130,8 +156,13 @@ template <typename T> Kernels ResolveAttentionKernels(uint64_t arch, int64_t vec
     namespace inventory = cinn::backends;
     const int  fp16     = static_cast<int>(inventory::SpeKernelDType::kFloat16);
     const bool ime2     = std::is_same_v<T, _spe_fp16_> &&
-                      inventory::SelectSpeMmt4dNs(arch, fp16, fp16, fp16, 16, 32, 8, false, EPILOGUE_TYPE_NONE).arch ==
-                          inventory::SpeKernelArch::kIme2;
+                      (inventory::SelectSpeMmt4dNs(arch, fp16, fp16, fp16, 16, 32, 8, false, EPILOGUE_TYPE_NONE).arch ==
+                           inventory::SpeKernelArch::kIme2 ||
+                       (inventory::NativeSpeKernelCapabilities() == 0 &&
+                        inventory::SelectSpeMmt4dNs(
+                            inventory::SpeKernelTarget(arch, inventory::kSpeKernelRvv | inventory::kSpeKernelIme2),
+                            fp16, fp16, fp16, 16, 32, 8, false, EPILOGUE_TYPE_NONE)
+                                .arch == inventory::SpeKernelArch::kIme2));
     const auto complete = [](const Kernels & k) {
         return k.gemm && k.pack_a && k.pack_k && k.pack_v && k.copy && k.softmax && k.scale;
     };
@@ -341,6 +372,101 @@ bool CanPack(const Context & c) {
         return false;
     }
     return true;
+}
+
+bool CanFlash(const Context & c) {
+    if (c.dtype != ::spacemit::core::dtype::kFloat16 || !CanPack(c)) {
+        return false;
+    }
+    if (c.sequence <= 0 || c.qk_dimension <= 0 || c.value_dimension <= 0 || c.batch <= 0 || c.attributes.heads <= 0) {
+        return false;
+    }
+    const auto & k = *c.kernels;
+    return k.mb == 16 && k.nb == 32 && k.kb == 8 && !k.value_nk_view && k.pv_acc && k.acc_tile_bytes == 2048 &&
+           k.flash_online_softmax && k.flash_acc_rescale && k.flash_acc_finalize;
+}
+
+FlashPlan TryFlashLayout(const Context & c, int64_t br, int64_t bc, int64_t m_sub, size_t capacity) {
+    FlashPlan plan{};
+    if (br <= 0 || br > c.sequence || bc < 32 || (bc % 32) != 0 || m_sub < 16 || (m_sub % 16) != 0) {
+        return plan;
+    }
+    constexpr uint64_t element     = sizeof(_Float16);
+    const uint64_t     mc          = CeilDiv(br, 16);
+    const int64_t      eff_m_sub   = std::min<int64_t>(m_sub, static_cast<int64_t>(mc) * 16);
+    const uint64_t     mc_sub      = static_cast<uint64_t>(eff_m_sub / 16);
+    const uint64_t     dc          = CeilDiv(c.qk_dimension, 8);
+    const uint64_t     dn          = CeilDiv(c.value_dimension, 32);
+    const uint64_t     bn          = static_cast<uint64_t>(bc / 32);
+    const uint64_t     bk          = static_cast<uint64_t>(bc / 8);
+    const bool         stage_q     = static_cast<_Float16>(c.attributes.q_scale) != _Float16(1);
+    const bool         stage_k     = static_cast<_Float16>(c.attributes.k_scale) != _Float16(1);
+    const bool         stage_v     = static_cast<_Float16>(c.attributes.v_scale) != _Float16(1);
+    const bool         stage_any   = stage_q || stage_k || stage_v;
+    uint64_t           stage_elems = 0;
+    if (stage_q) {
+        stage_elems = std::max(stage_elems, uint64_t(std::min<int64_t>(br, 16)) * uint64_t(c.qk_dimension));
+    }
+    if (stage_k) {
+        stage_elems = std::max(stage_elems, uint64_t(bc) * uint64_t(c.qk_dimension));
+    }
+    if (stage_v) {
+        stage_elems = std::max(stage_elems, uint64_t(bc) * uint64_t(c.value_dimension));
+    }
+    const uint64_t pad_elems = std::max({ dc * 8, uint64_t(bc), dn * 32 });
+
+    size_t cursor = 0;
+    if (!AddRegion(capacity, &cursor, &plan.q_packed, { mc, dc, 16, 8, element }) ||
+        !AddRegion(capacity, &cursor, &plan.o_acc, { mc, dn, uint64_t(c.kernels->acc_tile_bytes) }) ||
+        !AddRegion(capacity, &cursor, &plan.k_tile, { bn, dc, 32, 8, element }) ||
+        !AddRegion(capacity, &cursor, &plan.v_tile, { dn, bk, 32, 8, element }) ||
+        !AddRegion(capacity, &cursor, &plan.scores_sub, { uint64_t(eff_m_sub), uint64_t(bc), element }) ||
+        !AddRegion(capacity, &cursor, &plan.p_packed_sub, { mc_sub, bk, 16, 8, element }) ||
+        (stage_any && !AddRegion(capacity, &cursor, &plan.scale_stage, { stage_elems, element })) ||
+        !AddRegion(capacity, &cursor, &plan.m_buf, { uint64_t(br), sizeof(float) }) ||
+        !AddRegion(capacity, &cursor, &plan.l_buf, { uint64_t(br), sizeof(float) }) ||
+        !AddRegion(capacity, &cursor, &plan.alpha_sub, { uint64_t(eff_m_sub), sizeof(float) }) ||
+        !AddRegion(capacity, &cursor, &plan.pad, { pad_elems, element }) ||
+        !workspace_detail::Align(cursor, &plan.bytes) || plan.bytes > capacity) {
+        return {};
+    }
+    plan.br    = br;
+    plan.bc    = bc;
+    plan.m_sub = eff_m_sub;
+    return plan;
+}
+
+template <typename T>
+void AddScoreMasksTile(const Context &  c,
+                       const DLTensor * inputs,
+                       T *              scores,
+                       int64_t          score_col_stride,
+                       int64_t          b,
+                       int64_t          h,
+                       int64_t          q_begin,
+                       int64_t          k_begin,
+                       int64_t          rows,
+                       int64_t          cols) {
+    constexpr int64_t element = sizeof(T);
+    for (int64_t i = 0; i < c.mask_count; ++i) {
+        const auto & mask    = inputs[3 + i];
+        const auto * strides = c.broadcast_strides_bytes[i];
+        const bool   contiguous =
+            c.kernels->add_mask && strides[3] == element && reinterpret_cast<uintptr_t>(mask.data) % alignof(T) == 0;
+        const int64_t head_offset = b * strides[0] + h * strides[1] + k_begin * strides[3];
+        for (int64_t row = 0; row < rows; ++row) {
+            auto *        dst    = scores + row * score_col_stride;
+            const int64_t offset = head_offset + (q_begin + row) * strides[2];
+            if (contiguous) {
+                c.kernels->add_mask(dst, 0, element, static_cast<char *>(mask.data) + offset, 0, element, dst, 0,
+                                    element, cols, cols, cols);
+            } else {
+                for (int64_t col = 0; col < cols; ++col) {
+                    dst[col] = static_cast<T>(float(dst[col]) + Load<T>(mask, offset + col * strides[3]));
+                }
+            }
+        }
+    }
 }
 
 template <typename T> Scratch Plan(const Context & c, int64_t row_limit, size_t capacity) {
@@ -587,7 +713,312 @@ size_t AttentionWorkspaceBytes(const Context & c) {
         plan.rows ? plan.bytes : size_t(c.sequence) * (c.dtype == ::spacemit::core::dtype::kFloat16 ? 2 : 4);
     return workspace_detail::Align(bytes, &result) ? result : 0;
 }
+
+// Deterministic worker ownership for FlashAttention blocks, independent of
+// per-worker TCM availability so heterogeneous workers always partition work
+// into a disjoint, complete cover of all (head, q_block) tiles.
+template <typename Fn>
+void ForEachFlashOwnedBlock(int64_t total_heads, int64_t q_blocks, int64_t worker, int64_t workers, Fn && fn) {
+    // Cluster-head-grouped scheduling: keep all 4 cores in a cluster working on
+    // the same head's K/V simultaneously so raw K+V stays resident in 1 MiB L2.
+    constexpr int64_t kClusterCores = 4;
+    const int64_t     num_clusters  = workers / kClusterCores;
+    if (workers >= kClusterCores && (workers % kClusterCores) == 0 && total_heads >= num_clusters &&
+        (total_heads % num_clusters) == 0 && (q_blocks % kClusterCores) == 0) {
+        const int64_t cluster_id      = worker / kClusterCores;
+        const int64_t lane            = worker % kClusterCores;
+        const auto [bh_begin, bh_end] = workspace_detail::PartitionWork(total_heads, cluster_id, num_clusters);
+        for (int64_t bh = bh_begin; bh < bh_end; ++bh) {
+            for (int64_t q_idx = lane; q_idx < q_blocks; q_idx += kClusterCores) {
+                fn(bh, q_idx);
+            }
+        }
+    } else {
+        const auto [task_begin, task_end] = workspace_detail::PartitionWork(total_heads * q_blocks, worker, workers);
+        for (int64_t task = task_begin; task < task_end; ++task) {
+            fn(task / q_blocks, task % q_blocks);
+        }
+    }
+}
+
+template <typename VisitSlices>
+void RunFlashSlices(const Context &   c,
+                    const FlashPlan & plan,
+                    const DLTensor *  inputs,
+                    const DLTensor &  output,
+                    char *            base,
+                    VisitSlices &&    visit_slices) {
+    const auto &      k              = *c.kernels;
+    constexpr int64_t element        = sizeof(_Float16);
+    const int64_t     S              = c.sequence;
+    const int64_t     Dq             = c.qk_dimension;
+    const int64_t     Dv             = c.value_dimension;
+    const int64_t     dc             = CeilDiv(Dq, 8);
+    const int64_t     dn             = CeilDiv(Dv, 32);
+    const int64_t     ab             = 16 * 8 * element;
+    const int64_t     bb             = 32 * 8 * element;
+    const int64_t     bc             = plan.bc;
+    const int64_t     m_sub          = plan.m_sub > 0 ? plan.m_sub : 16;
+    const int         row_axis       = c.rank == 3 ? 1 : 2;
+    const int64_t     out_row_stride = c.strides_bytes[3][row_axis];
+    const bool        stage_q        = static_cast<_Float16>(c.attributes.q_scale) != _Float16(1);
+    const bool        stage_k        = static_cast<_Float16>(c.attributes.k_scale) != _Float16(1);
+    const bool        stage_v        = static_cast<_Float16>(c.attributes.v_scale) != _Float16(1);
+    const _Float16    qk_scale_h     = static_cast<_Float16>(c.attributes.qk_scale);
+    const bool        fuse_qk_scale  = (c.mask_count == 0);
+    const float       softmax_scale  = fuse_qk_scale ? c.attributes.qk_scale : 1.0f;
+    const int64_t     score_row      = bc * element;
+
+    char * q_packed     = base + plan.q_packed;
+    char * o_acc        = base + plan.o_acc;
+    char * k_tile       = base + plan.k_tile;
+    char * v_tile       = base + plan.v_tile;
+    auto * scores_sub   = reinterpret_cast<_Float16 *>(base + plan.scores_sub);
+    char * p_packed_sub = base + plan.p_packed_sub;
+    void * stage        = (stage_q || stage_k || stage_v) ? (base + plan.scale_stage) : nullptr;
+    auto * m_buf        = reinterpret_cast<float *>(base + plan.m_buf);
+    auto * l_buf        = reinterpret_cast<float *>(base + plan.l_buf);
+    auto * alpha_sub    = reinterpret_cast<float *>(base + plan.alpha_sub);
+    void * pad          = base + plan.pad;
+    std::memset(pad, 0, std::max({ uint64_t(dc) * 8, uint64_t(bc), uint64_t(dn) * 32 }) * element);
+
+    sk::spe_epilogue_params_t<float> epilogue{};
+    auto *                           out_base = static_cast<char *>(output.data);
+
+    const auto run_slice = [&](int64_t bh, int64_t q0, int64_t rows_q) {
+        const int64_t b = bh / c.attributes.heads;
+        const int64_t h = bh % c.attributes.heads;
+
+        if (!stage_q) {
+            PackInput<_Float16>(c, inputs, 0, b, h, q0, 0, rows_q, Dq, nullptr, q_packed, pad);
+        } else {
+            for (int64_t r0 = 0; r0 < rows_q; r0 += 16) {
+                const int64_t sub_rows = std::min<int64_t>(16, rows_q - r0);
+                PackInput<_Float16>(c, inputs, 0, b, h, q0 + r0, 0, sub_rows, Dq, stage, q_packed + (r0 / 16) * dc * ab,
+                                    pad);
+            }
+        }
+
+        for (int64_t k0 = 0; k0 < S; k0 += bc) {
+            const int64_t valid_k     = std::min(bc, S - k0);
+            const int64_t kc_cur      = CeilDiv(valid_k, 8);
+            const int64_t k_pad8      = kc_cur * 8;
+            const bool    first_block = (k0 == 0);
+
+            PackInput<_Float16>(c, inputs, 1, b, h, k0, 0, valid_k, Dq, stage_k ? stage : nullptr, k_tile, pad);
+            if (k.flash_pack_v) {
+                const void * v_src   = static_cast<const char *>(inputs[2].data) + Offset(c, 2, b, h, k0, 0);
+                int64_t      v_pitch = c.strides_bytes[2][row_axis];
+                if (stage_v) {
+                    k.copy(const_cast<void *>(v_src), 0, v_pitch, stage, 0, Dv * element, valid_k, Dv);
+                    Scale(k, static_cast<_Float16 *>(stage), static_cast<_Float16>(c.attributes.v_scale), valid_k * Dv);
+                    v_src   = stage;
+                    v_pitch = Dv * element;
+                }
+                k.flash_pack_v(v_src, { v_pitch, element }, v_tile, { kc_cur * bb, bb }, valid_k, Dv);
+            } else {
+                PackInput<_Float16>(c, inputs, 2, b, h, k0, 0, valid_k, Dv, stage_v ? stage : nullptr, v_tile, pad);
+            }
+
+            for (int64_t r0 = 0; r0 < rows_q; r0 += m_sub) {
+                const int64_t sub_rows = std::min(m_sub, rows_q - r0);
+                const int64_t r_tile   = r0 / 16;
+                const int64_t mc_sub   = CeilDiv(sub_rows, 16);
+
+                k.gemm(q_packed + r_tile * dc * ab, 0, { dc * ab, ab }, k_tile, 0, { dc * bb, bb }, scores_sub, 0,
+                       { 16 * score_row, score_row }, sub_rows, valid_k, dc * 8, 0, 0, &epilogue);
+
+                if (!fuse_qk_scale && qk_scale_h != _Float16(1)) {
+                    if (valid_k == bc) {
+                        Scale(k, scores_sub, qk_scale_h, sub_rows * bc);
+                    } else {
+                        for (int64_t r = 0; r < sub_rows; ++r) {
+                            Scale(k, scores_sub + r * bc, qk_scale_h, valid_k);
+                        }
+                    }
+                }
+                if (c.mask_count > 0) {
+                    AddScoreMasksTile(c, inputs, scores_sub, bc, b, h, q0 + r0, k0, sub_rows, valid_k);
+                }
+
+                const bool need_rescale = k.flash_online_softmax(scores_sub, sub_rows, valid_k, k_pad8, bc, m_buf + r0,
+                                                                 l_buf + r0, alpha_sub, first_block, softmax_scale);
+
+                k.pack_a(scores_sub, 0, { score_row, element }, p_packed_sub, 0, { kc_cur * ab, ab },
+                         { sub_rows, k_pad8 }, { mc_sub, kc_cur, 16, 8 }, pad);
+
+                char * o_sub = o_acc + r_tile * dn * k.acc_tile_bytes;
+                if (k.flash_pv_acc) {
+                    k.flash_pv_acc(p_packed_sub, { kc_cur * ab, ab }, v_tile, { kc_cur * bb, bb }, o_sub,
+                                   { dn * k.acc_tile_bytes, k.acc_tile_bytes }, alpha_sub, sub_rows, Dv, kc_cur,
+                                   first_block, need_rescale);
+                } else {
+                    if (need_rescale) {
+                        for (int64_t mr = 0; mr < sub_rows; mr += 16) {
+                            const int64_t tile_rows = std::min<int64_t>(16, sub_rows - mr);
+                            k.flash_acc_rescale(o_sub + (mr / 16) * dn * k.acc_tile_bytes, tile_rows, dn,
+                                                alpha_sub + mr);
+                        }
+                    }
+                    k.pv_acc(p_packed_sub, { kc_cur * ab, ab }, v_tile, { kc_cur * bb, bb }, o_sub,
+                             { dn * k.acc_tile_bytes, k.acc_tile_bytes }, sub_rows, Dv, kc_cur, first_block);
+                }
+            }
+        }
+
+        for (int64_t r0 = 0; r0 < rows_q; r0 += 16) {
+            const int64_t sub_rows = std::min<int64_t>(16, rows_q - r0);
+            const int64_t r_tile   = r0 / 16;
+            char *        o_sub    = o_acc + r_tile * dn * k.acc_tile_bytes;
+            void *        dst_ptr  = out_base + Offset(c, 3, b, h, q0 + r0, 0);
+            k.flash_acc_finalize(o_sub, dst_ptr, out_row_stride, sub_rows, Dv, dn, l_buf + r0);
+        }
+    };
+
+    visit_slices(run_slice);
+}
+
+void RunFlash(const Context &   c,
+              const FlashPlan & plan,
+              const DLTensor *  inputs,
+              const DLTensor &  output,
+              int64_t           worker,
+              int64_t           workers,
+              char *            base) {
+    const int64_t q_blocks    = CeilDiv(c.sequence, plan.br);
+    const int64_t total_heads = c.batch * c.attributes.heads;
+    RunFlashSlices(c, plan, inputs, output, base, [&](const auto & run_slice) {
+        ForEachFlashOwnedBlock(total_heads, q_blocks, worker, workers, [&](int64_t bh, int64_t q_idx) {
+            const int64_t q0     = q_idx * plan.br;
+            const int64_t rows_q = std::min(plan.br, c.sequence - q0);
+            run_slice(bh, q0, rows_q);
+        });
+    });
+}
+
+void RunFlashRange(const Context &   c,
+                   const FlashPlan & plan,
+                   const DLTensor *  inputs,
+                   const DLTensor &  output,
+                   int64_t           begin,
+                   int64_t           end,
+                   char *            base) {
+    const int64_t S = c.sequence;
+    RunFlashSlices(c, plan, inputs, output, base, [&](const auto & run_slice) {
+        for (int64_t task = begin; task < end;) {
+            const int64_t bh     = task / S;
+            const int64_t q0     = task % S;
+            const int64_t rows_q = std::min({ plan.br, S - q0, end - task });
+            run_slice(bh, q0, rows_q);
+            task += rows_q;
+        }
+    });
+}
 }  // namespace
+
+FlashPlan PlanFlash(const Context & c, int64_t workers, size_t capacity) {
+    if (workers <= 0 || !capacity || !CanFlash(c)) {
+        return {};
+    }
+    capacity = std::min(capacity, workspace_detail::kLimit);
+    // Keep the existing full-head Packed path whenever it already fits in TCM.
+    if (PlanAttention(c, c.sequence, capacity).rows) {
+        return {};
+    }
+    const int64_t S         = c.sequence;
+    const int64_t bh        = c.batch * c.attributes.heads;
+    const int64_t dc        = CeilDiv(c.qk_dimension, 8);
+    const int64_t dn        = CeilDiv(c.value_dimension, 32);
+    const int64_t max_mc    = CeilDiv(S, 16);
+    const int64_t max_n     = max_mc;
+    const int64_t min_q_par = std::min(max_n, std::max<int64_t>(1, CeilDiv(workers, bh)));
+    const int64_t bc_cap    = CeilDiv(S, 32) * 32;
+
+    FlashPlan best{};
+    double    best_cost = std::numeric_limits<double>::infinity();
+
+    const auto evaluate = [&](int64_t br, int64_t bc, int64_t m_sub) {
+        const FlashPlan cand = TryFlashLayout(c, br, bc, m_sub, capacity);
+        if (!cand.br) {
+            return;
+        }
+        const int64_t br_pad          = CeilDiv(cand.br, 16) * 16;
+        const int64_t q_blocks        = CeilDiv(S, cand.br);
+        const int64_t k_blocks        = CeilDiv(S, cand.bc);
+        const int64_t waves           = CeilDiv(bh * q_blocks, workers);
+        const bool    cluster_penalty = workers >= 4 && (workers % 4) == 0 && bh >= 2 && (q_blocks % 4) != 0;
+        const double  compute         = double(br_pad) * double(S) * (0.08 * double(dc + dn) + 0.25);
+        const double  acc_state       = double(br_pad) * double(k_blocks) * (35.0 * double(dn) + 45.0);
+        const double  strip_oh        = double(k_blocks) * double(CeilDiv(br_pad, cand.m_sub)) * 1200.0;
+        const double  kv_pack         = double(S) * double(dc + dn) * (cluster_penalty ? 18.0 : 4.5);
+        const double  cost            = double(waves) * (compute + acc_state + strip_oh + kv_pack);
+        if (!best.br || cost < best_cost ||
+            (cost == best_cost &&
+             (cand.bc > best.bc ||
+              (cand.bc == best.bc && (cand.m_sub > best.m_sub || (cand.m_sub == best.m_sub && cand.br > best.br)))))) {
+            best      = cand;
+            best_cost = cost;
+        }
+    };
+
+    int64_t prev_bc = 0;
+    for (int64_t bc_raw : { int64_t{ 512 }, int64_t{ 256 }, int64_t{ 128 }, int64_t{ 64 } }) {
+        const int64_t bc = std::min(bc_raw, bc_cap);
+        if (bc == prev_bc || bc < 32) {
+            continue;
+        }
+        prev_bc = bc;
+        for (int64_t m_sub : { int64_t{ 128 }, int64_t{ 64 }, int64_t{ 32 }, int64_t{ 16 } }) {
+            if (!TryFlashLayout(c, std::min<int64_t>(S, 16), bc, m_sub, capacity).br) {
+                continue;
+            }
+            int64_t lo = 1, hi = max_mc;
+            while (lo < hi) {
+                const int64_t mid = lo + (hi - lo + 1) / 2;
+                if (TryFlashLayout(c, std::min(S, mid * 16), bc, m_sub, capacity).br) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            const int64_t br_max = std::min(S, lo * 16);
+            const int64_t n_min  = CeilDiv(S, br_max);
+            evaluate(br_max, bc, m_sub);
+
+            const auto try_q_blocks = [&](int64_t target_n) {
+                if (target_n < n_min || target_n > max_n) {
+                    return;
+                }
+                int64_t br = CeilDiv(S, target_n);
+                if (br < S) {
+                    br = std::min(S, CeilDiv(br, 16) * 16);
+                }
+                br = std::min(br, br_max);
+                evaluate(br, bc, m_sub);
+            };
+
+            const auto try_q_blocks_multiple = [&](int64_t base, int64_t step) {
+                if (step <= 0 || step > max_n) {
+                    return;
+                }
+                const int64_t mult = CeilDiv(base, step);
+                if (mult <= max_n / step) {
+                    try_q_blocks(mult * step);
+                }
+            };
+
+            for (int64_t delta = 0; delta < 8 && n_min <= max_n - delta; ++delta) {
+                try_q_blocks(n_min + delta);
+            }
+            try_q_blocks_multiple(n_min, 4);
+            try_q_blocks_multiple(n_min, 8);
+            try_q_blocks_multiple(n_min, workers);
+            try_q_blocks(min_q_par);
+            try_q_blocks_multiple(min_q_par, 4);
+        }
+    }
+    return best;
+}
 
 // Keep the independent schedule if a whole head fits. Otherwise QK and PV
 // can reuse the same local memory on opposite sides of the grid barrier.
@@ -816,6 +1247,16 @@ void Forward(const Context &         c,
     if (shared.size) {
         plan = packed_view(shared, c.sequence);
     }
+    if (!plan.rows && aligned && shared.size) {
+        const auto tcm = workspace_detail::AlignView(shared);
+        if (tcm.size) {
+            const auto flash = PlanFlash(c, workers, tcm.size);
+            if (flash.br) {
+                RunFlashRange(c, flash, inputs, outputs[0], begin, end, static_cast<char *>(tcm.data));
+                return;
+            }
+        }
+    }
     if (!plan.rows && external.size) {
         const auto fallback = packed_view(external, std::min(c.sequence, c.kernels->mb));
         if (fallback.rows) {
@@ -839,6 +1280,83 @@ void Forward(const Context &         c,
             Reference<float>(c, inputs, outputs[0], begin, end, shared);
         }
     }
+}
+
+void ForwardFlash(const Context &         c,
+                  const FlashPlan &       plan,
+                  const DLTensor *        inputs,
+                  int64_t                 input_size,
+                  const DLTensor *        output,
+                  int64_t                 worker,
+                  int64_t                 workers,
+                  spert::SharedBufferView scratch,
+                  spert::SharedBufferView external) {
+    const bool aligned = ValidateForward(c, inputs, input_size, output, 1, worker, workers);
+    if (!plan.br) {
+        Forward(c, inputs, input_size, output, 1, worker, workers, scratch, external);
+        return;
+    }
+    const auto tcm = workspace_detail::AlignView(scratch);
+    const auto ext = workspace_detail::AlignView(external);
+    if (aligned && CanFlash(c)) {
+        if (tcm.size >= plan.bytes) {
+            RunFlash(c, plan, inputs, *output, worker, workers, static_cast<char *>(tcm.data));
+            return;
+        }
+        // When runtime TCM is smaller than planned (e.g. null context or shrunk
+        // scratch), keep strip-mined Flash in per-worker external DDR scratch:
+        // O(S) tiles stay L2-resident and outperform O(S^2) Packed DDR fallback
+        // while preserving identical Flash worker block ownership across threads.
+        if (ext.size >= plan.bytes) {
+            RunFlash(c, plan, inputs, *output, worker, workers, static_cast<char *>(ext.data));
+            return;
+        }
+    }
+    // Preserve exact Flash worker ownership even when a worker's scratch and
+    // external views are too small or live tensors are unaligned.
+    const auto packed_view = [&](spert::SharedBufferView view, int64_t rows) {
+        return aligned && view.data && workspace_detail::AlignPadding(reinterpret_cast<uintptr_t>(view.data)) == 0 ?
+                   PlanAttention(c, rows, view.size) :
+                   Scratch{};
+    };
+    Scratch                 fb_plan{};
+    spert::SharedBufferView fb_view = scratch;
+    if (tcm.size) {
+        fb_plan = packed_view(tcm, std::min(c.sequence, c.kernels->mb));
+        if (fb_plan.rows) {
+            fb_view = tcm;
+        }
+    }
+    if (!fb_plan.rows && ext.size) {
+        fb_plan = packed_view(ext, std::min(c.sequence, c.kernels->mb));
+        if (fb_plan.rows) {
+            fb_view = ext;
+        }
+    }
+    if (!fb_plan.rows && external.size > fb_view.size) {
+        fb_view = external;
+    }
+    const int64_t q_blocks    = CeilDiv(c.sequence, plan.br);
+    const int64_t total_heads = c.batch * c.attributes.heads;
+    ForEachFlashOwnedBlock(total_heads, q_blocks, worker, workers, [&](int64_t bh, int64_t q_idx) {
+        const int64_t q0        = q_idx * plan.br;
+        const int64_t rows_q    = std::min(plan.br, c.sequence - q0);
+        const int64_t row_begin = bh * c.sequence + q0;
+        const int64_t row_end   = row_begin + rows_q;
+        if (c.dtype == ::spacemit::core::dtype::kFloat16) {
+            if (fb_plan.rows) {
+                Packed<_Float16>(c, inputs, *output, row_begin, row_end, fb_view, fb_plan);
+            } else {
+                Reference<_Float16>(c, inputs, *output, row_begin, row_end, fb_view);
+            }
+        } else {
+            if (fb_plan.rows) {
+                Packed<float>(c, inputs, *output, row_begin, row_end, fb_view, fb_plan);
+            } else {
+                Reference<float>(c, inputs, *output, row_begin, row_end, fb_view);
+            }
+        }
+    });
 }
 
 namespace {
