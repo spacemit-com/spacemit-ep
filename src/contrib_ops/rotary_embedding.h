@@ -4,6 +4,7 @@
 #include "contrib_ops/whole_operator_workspace.h"
 #include "core/core.h"
 #include "spacemit_epc_core.h"
+#include "spe_kernel_ext.h"
 #include "spe_kernel_func_types.h"
 
 namespace mlir::speir::speoperator {
@@ -19,9 +20,10 @@ struct Geometry {
 };
 
 struct Kernels {
-    spekernel::spe_binary_function_def     multiply, add, subtract;
-    spekernel::spe_permute_3d_function_def permute;
-    spekernel::spe_memcpy_function_def     copy;
+    spekernel::spe_binary_function_def           multiply, add, subtract;
+    spekernel::spe_permute_3d_function_def       permute;
+    spekernel::spe_memcpy_function_def           copy;
+    spekernel_ext::spe_rotary_non_interleaved_fn rotary_non_interleaved;
 };
 
 struct Context {
@@ -61,6 +63,8 @@ const char * PreparePlan(const DLTensor *                      inputs,
                          uint32_t                              workers,
                          size_t                                preferred_budget,
                          workspace_detail::Prepared<Context> * result);
+
+bool CanUseScratch(const Context & context, size_t aligned_bytes);
 
 void Forward(const Context &          context,
              const DLTensor * const * inputs,

@@ -10,6 +10,7 @@ spine_add_executable(
   kernel_abi_test.cc
   qdq_fusion_test.cc
   pattern_fusion_test.cc
+  rotary_attention_fusion_test.cc
   canonicalization_test.cc
   slice_propagation_test.cc
   spine_graph_importer_test.cc

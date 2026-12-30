@@ -119,6 +119,8 @@ set(PADDLE_OPERATOR_DIALECT_SRCS
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/gelu_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/geglu_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/swiglu_fusion_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/rotary_embedding_fusion_pass.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/attention_layout_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/attention_fusion_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/attention_precision_pass.cc
     ${PADDLE_ROOT}/fluid_meta/pir/transforms/general/matmul_dequant_fusion_pass.cc

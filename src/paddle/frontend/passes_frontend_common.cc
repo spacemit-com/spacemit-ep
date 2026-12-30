@@ -11,8 +11,10 @@
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
 
 #include "paddle/fluid_meta/pir/transforms/general/attention_fusion_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/attention_layout_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_precision_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/matmul_dequant_fusion_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/rotary_embedding_fusion_pass.h"
 
 #include "paddle/fluid_meta/pir/transforms/general/constant_folding_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/external_port_copy_pass.h"
@@ -50,6 +52,7 @@ FrontendPassOptions DefaultFrontendOptions(int64_t dense_accuracy_level) {
     FrontendPassOptions options;
     options.fp32_attention_to_fp16 = dense_accuracy_level == 1;
     options.move_attention_casts = options.fp32_attention_to_fp16;
+    options.expand_attention_fp16_region = options.fp32_attention_to_fp16;
     options.qdq.transport_max = true;
     options.qdq.dynamic_matmul = true;
     options.qdq.bindings = {QdqBinding::RealConv, QdqBinding::RealMatmul, QdqBinding::RuntimeMatmul,
@@ -128,6 +131,20 @@ static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & grap
     // MatMul split-bias/view canonicalization so split outputs carry refined shapes.
     pm.AddPass(graph.Bind(pir::CreateGeGLUFusionPass()));
     pm.AddPass(graph.Bind(pir::CreateSwiGLUFusionPass()));
+    // Clean internal identity ops (including 1-output Split, Assign, no-op
+    // Cast, and 1-input Concat) before RoPE fusion and Attention layout
+    // canonicalization so identity Splits between head transposes and Attention
+    // do not block rank-4 -> rank-3 lowering. Preserve Concat/Split ops that
+    // directly touch graph ports so ExternalPortCopyPass still materializes
+    // boundary CopyOps on degenerate pass-through graphs.
+    pm.AddPass(graph.Bind(pir::CreateIdentityOpCleanPass(/*preserve_direct_port_copy=*/true)));
+    // Fuse half-rotate RoPE subgraphs and canonicalize QKV/Attention head
+    // layouts before external-port copies, identity cleanup, and precision passes.
+    pm.AddPass(graph.Bind(pir::CreateRotaryEmbeddingFusionPass()));
+    pm.AddPass(graph.Bind(pir::CreateAttentionLayoutPass()));
+    pm.AddPass(graph.Bind(pir::CreateTensorViewCanonicalizePass()));
+    pm.AddPass(graph.Bind(pir::CreateRemoveRedundantTransposePass()));
+    pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
     // Atomic view ops (concat / split) must never straddle a caller port: an
     // edge that is a graph input or a graph output gets its own pd_op.copy so
     // the view op stays a pure alias and the data movement becomes an ordinary
@@ -139,8 +156,8 @@ static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & grap
     }
     pm.AddPass(graph.Bind(pir::CreateIdentityOpCleanPass()));
     // Precision policy follows structural/QDQ binding, before the final shape pass.
-    pm.AddPass(graph.Bind(pir::CreateAttentionPrecisionPass(frontend.fp32_attention_to_fp16,
-                                                           frontend.move_attention_casts)));
+    pm.AddPass(graph.Bind(pir::CreateAttentionPrecisionPass(
+        frontend.fp32_attention_to_fp16, frontend.move_attention_casts, frontend.expand_attention_fp16_region)));
     pm.AddPass(graph.Bind(pir::CreateMatmulDequantFusionPass()));
     // Catch MatMul+Add exposed by transpose folding, view folding, or real-output dequant fusion.
     pm.AddPass(graph.Bind(pir::CreateMatmulBiasFusionPass()));
@@ -200,6 +217,9 @@ void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPa
         // Max transport may expose a different output encoding; the ordinary
         // binder folds that DQ/Q to requantize without widening its compute set.
         if (qdq.fuse) pm.AddPass(graph.Bind(pir::CreateQdqFusionPass()));
+        if (options.expand_attention_fp16_region) {
+            pm.AddPass(graph.Bind(pir::CreateHalfDynamicQuantizeCleanPass()));
+        }
         pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
         pm.Run(program);
     }

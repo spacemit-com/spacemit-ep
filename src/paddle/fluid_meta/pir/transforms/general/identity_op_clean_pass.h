@@ -14,16 +14,22 @@
 
 namespace pir {
 
-/// Removes identity operations (useless cast / concat) that pass their input
-/// through unchanged.
+/// Removes identity operations (useless cast / concat / 1-output split) that
+/// pass their input through unchanged. When `preserve_direct_port_copy` is
+/// true (used prior to ExternalPortCopyPass), skips folding single-input
+/// Concat and 1-output Split ops that touch a graph input or exported output so
+/// ExternalPortCopyPass can materialize the required boundary CopyOp.
 class IdentityOpCleanPass : public ::pir::Pass {
   public:
-    IdentityOpCleanPass();
+    explicit IdentityOpCleanPass(bool preserve_direct_port_copy = false);
 
   protected:
     void Run(::pir::Operation * op) override;
+
+  private:
+    bool preserve_direct_port_copy_{ false };
 };
 
-std::unique_ptr<::pir::Pass> CreateIdentityOpCleanPass();
+std::unique_ptr<::pir::Pass> CreateIdentityOpCleanPass(bool preserve_direct_port_copy = false);
 
 }  // namespace pir

@@ -16,6 +16,7 @@ struct FrontendPassOptions {
     bool fp32_attention_to_fp16{false};
     ::pir::QdqPolicy qdq;
     bool move_attention_casts{false};
+    bool             expand_attention_fp16_region{ false };
 };
 
 FrontendPassOptions DefaultFrontendOptions(int64_t dense_accuracy_level);

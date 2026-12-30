@@ -259,6 +259,8 @@ void RetainScalarKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_col_scale<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_colsum<int8_t, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rotary_non_interleaved<float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rotary_non_interleaved<_spe_fp16_>>();
     using namespace mlir::speir::spekernel;
 
     RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, int32_t, 16, 32, 16, EPILOGUE_TYPE_NONE);
@@ -659,6 +661,8 @@ void RetainRvvExtensionKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_col_scale<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum<int8_t, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rotary_non_interleaved<float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rotary_non_interleaved<_spe_fp16_>>();
     RETAIN_CONVTRANSPOSE_I32(rvv)
     RETAIN_CONVTRANSPOSE(rvv, float)
     RETAIN_CONVTRANSPOSE(rvv, _spe_fp16_)
@@ -5734,6 +5738,29 @@ spe_flash_pv_acc_artifact get_spe_flash_pv_acc_function(uint64_t arch, std::type
         }
     }
     return {};
+}
+
+spe_rotary_non_interleaved_fn get_spe_rotary_non_interleaved_function(uint64_t arch, std::type_index dtype) {
+#if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
+    const cinn::backends::SpeKernelTarget target(arch);
+    if (cinn::backends::HasRvv(target)) {
+        if (dtype == typeid(float)) {
+            return &rvv::spe_rotary_non_interleaved<float>;
+        }
+        if (dtype == typeid(_spe_fp16_)) {
+            return &rvv::spe_rotary_non_interleaved<_spe_fp16_>;
+        }
+    }
+#else
+    (void) arch;
+#endif
+    if (dtype == typeid(float)) {
+        return &scalar::spe_rotary_non_interleaved<float>;
+    }
+    if (dtype == typeid(_spe_fp16_)) {
+        return &scalar::spe_rotary_non_interleaved<_spe_fp16_>;
+    }
+    return nullptr;
 }
 
 }  // namespace mlir::speir::spekernel_ext
