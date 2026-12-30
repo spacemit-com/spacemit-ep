@@ -33,7 +33,7 @@ struct PointwiseOpDescriptor {
     X(leaky_relu,   LeakyRelu,   kSpecial,  true,  false, true,  false, true)            \
     X(hard_sigmoid, HardSigmoid, kPreserve, true,  true,  true,  false, true)            \
     X(hard_swish,   HardSwish,   kPreserve, true,  true,  true,  true,  true)            \
-    X(sigmoid,      Sigmoid,     kPreserve, true,  true,  true,  false, true)            \
+    X(sigmoid,      Sigmoid,     kPreserve, true,  true,  true,  true,  true)            \
     X(swish,        Swish,       kPreserve, true,  true,  true,  true,  true)            \
     X(gelu,         GeluErf,     kPreserve, true,  true,  true,  true,  true)            \
     X(elu,          Elu,         kSpecial,  true,  false, true,  false, true)            \

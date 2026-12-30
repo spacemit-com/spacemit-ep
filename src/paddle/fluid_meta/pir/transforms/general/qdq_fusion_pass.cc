@@ -835,6 +835,9 @@ bool HasConfigurableOutputEncoding(::pir::Operation * op) {
         !paddle::dialect::QuantizationOperandCount(op->name())) return false;
     if (paddle::dialect::IsLocalMaxPool(op->name()) || op->name() == "pd_op.poolnd_global_max") return false;
     const auto kind = op->name();
+    // Fusing Sigmoid preserves its output rounding. Retargeting it to a
+    // different Concat encoding would remove that rounding boundary.
+    if (kind == "pd_op.sigmoid") return false;
     if ((::common::pointwise_quantization::DefaultUnaryKind(kind) ||
          ::common::pointwise_quantization::DefaultBinaryKind(kind)) &&
         !::common::pointwise_quantization::TileCompilerUnaryKind(kind) &&

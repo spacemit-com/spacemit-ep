@@ -157,6 +157,52 @@ TEST(OptimizerQdq, WeightAccumulationProofAndHpFoldedBiasFallback) {
     }
 }
 
+TEST(OptimizerQdq, TileSigmoidPreservesObservedFloatAndConcatEncoding) {
+    enum class Use { Direct, Observed, Concat };
+    for (auto use : { Use::Direct, Use::Observed, Use::Concat }) {
+        SpineGraphTestBuilder b("qdq_sigmoid");
+        InitializerData       data;
+        AddEncoding(b, data, "a", .125f, 3);
+        AddEncoding(b, data, "s", 1.f / 256, -128);
+        b.AddInput("x", { 2, 3 }, core::dtype::kInt8);
+        b.AddTensor("dx", { 2, 3 }, core::dtype::kFloat32);
+        if (use == Use::Observed) {
+            b.AddOutput("f", { 2, 3 }, core::dtype::kFloat32);
+        } else {
+            b.AddTensor("f", { 2, 3 }, core::dtype::kFloat32);
+        }
+        if (use == Use::Concat) {
+            b.AddTensor("q", { 2, 3 }, core::dtype::kInt8);
+            b.AddTensor("dq", { 2, 3 }, core::dtype::kFloat32);
+            b.AddTensor("cat", { 2, 6 }, core::dtype::kFloat32);
+            b.AddOutput("y", { 2, 6 }, core::dtype::kInt8);
+        } else {
+            b.AddOutput("q", { 2, 3 }, core::dtype::kInt8);
+        }
+        b.AddNode("decode", "DequantizeLinear", { "x", "a_scale", "a_zero" }, { "dx" });
+        b.AddNode("sig", "Sigmoid", { "dx" }, { "f" });
+        b.AddNode("encode", "QuantizeLinear", { "f", "s_scale", "s_zero" }, { "q" });
+        if (use == Use::Concat) {
+            b.AddNode("decode_sig", "DequantizeLinear", { "q", "s_scale", "s_zero" }, { "dq" });
+            b.AddNode("concat", "Concat", { "dx", "dq" }, { "cat" }).AddAttribute("axis", 1);
+            b.AddNode("out", "QuantizeLinear", { "cat", "a_scale", "a_zero" }, { "y" });
+        }
+        OptimizedGraph opt(b.Build(), data);
+        const auto     sig = opt.Forward("pd_op.sigmoid");
+        ASSERT_EQ(sig.size(), 1u);
+        if (use == Use::Observed) {
+            EXPECT_EQ(opt.imported.outputs[0], sig.front()->result(0));
+            EXPECT_EQ(opt.Forward("pd_op.quantize_linear").size(), 1u);
+            continue;
+        }
+        ASSERT_EQ(sig.front()->num_operands(), 5u);
+        ExpectEncoding(opt, sig.front(), 1, .125f, 3);
+        ExpectEncoding(opt, sig.front(), 3, 1.f / 256, -128);
+        EXPECT_TRUE(opt.Forward("pd_op.quantize_linear").empty());
+        EXPECT_EQ(opt.Forward("pd_op.requantize_linear").size(), use == Use::Concat ? 1u : 0u);
+    }
+}
+
 TEST(OptimizerQdq, StaticInt8PointwiseChainedRequantAndOnnx23Precision) {
     // 1. Broadcast binary Add/Mul retain independent operand encodings in module_init.
     for (const auto * kind : { "Add", "Mul" }) {

@@ -532,7 +532,7 @@ template <typename I, typename O, bool RVV = false> void RequantizePitchedRows()
         }
 #endif
         candidate(input.data(), 3, ip, actual.data(), 5, op, rows, cols, 0.125f, 3, 0.25f, 5);
-        // Add the output zero point before rounding. This encoding is exact in FP32.
+        // Add the output zero point before rounding. This encoding is exact in FP16 and FP32.
         const float minimum = static_cast<float>(std::numeric_limits<O>::lowest());
         const float maximum = static_cast<float>(std::numeric_limits<O>::max());
         for (int64_t r = 0; r < rows; ++r) {
@@ -1588,13 +1588,14 @@ TEST(Pointwise2DRvv, RequantizeAliasSaturatesLargeRatios) {
 }
 
 TEST(Pointwise2DRvv, SignedRequantizeIsIndependentOfRowGrouping) {
-    // With these scales, -112 maps to -97.48042 in FP32 but -97.5 with FP16 parameters.
+    // With these scales, -112 maps to -97.48042 in FP32 but rounds to -97.5 after the FP16 FMA.
     constexpr float   in_scale = 0.050138872f, out_scale = 0.03798511f;
     constexpr int64_t cols = 517, in_pitch = cols + 7, out_pitch = cols + 11;
     for (int64_t rows : { 1, 3, 4, 5, 8 }) {
         SCOPED_TRACE(rows);
         std::vector<int8_t> input(3 + rows * in_pitch, 42);
-        std::vector<int8_t> grouped(5 + rows * out_pitch, 27), single = grouped;
+        std::vector<int8_t> grouped(5 + rows * out_pitch, 27), single = grouped, expected = grouped;
+        const float         ratio = static_cast<_Float16>(in_scale / out_scale);
         for (int64_t r = 0; r < rows; ++r) {
             for (int64_t c = 0; c < cols; ++c) {
                 input[3 + r * in_pitch + c] = static_cast<int8_t>(c % 256 - 128);
@@ -1608,9 +1609,27 @@ TEST(Pointwise2DRvv, SignedRequantizeIsIndependentOfRowGrouping) {
         requantize(0, rows, grouped);
         for (int64_t r = 0; r < rows; ++r) {
             requantize(r, 1, single);
-            EXPECT_EQ(grouped[5 + r * out_pitch + 16], -97);
+            for (int64_t c = 0; c < cols; ++c) {
+                const float centered = input[3 + r * in_pitch + c] + 123;
+                const float scaled   = static_cast<_Float16>(std::fma(centered, ratio, -112.f));
+                expected[5 + r * out_pitch + c] =
+                    static_cast<int8_t>(std::nearbyintf(std::clamp(scaled, -128.f, 127.f)));
+            }
+            EXPECT_EQ(grouped[5 + r * out_pitch + 16], -98);
         }
         EXPECT_EQ(grouped, single);
+        EXPECT_EQ(grouped, expected);
+    }
+}
+
+TEST(Pointwise2DRvv, SignedRequantizePreservesZeroAndSaturation) {
+    std::array<int8_t, 3> input{ 125, 126, 127 }, output{};
+    for (float scale : { 256.f, 300.125f, 65536.f, std::numeric_limits<float>::max() }) {
+        for (int zero : { -128, 1, 127 }) {
+            ext::rvv::spe_requantize_2d<int8_t, int8_t>(input.data(), 0, 3, output.data(), 0, 3, 1, 3, scale, 126, 1.f,
+                                                        zero);
+            EXPECT_EQ(output, (std::array<int8_t, 3>{ -128, static_cast<int8_t>(zero), 127 }));
+        }
     }
 }
 #endif
@@ -1652,6 +1671,25 @@ TEST(Pointwise2DRvv, UnarySaturatedConversionKeepsZeroPoint) {
 
 // Fusion must preserve DQ -> F32 Sigmoid -> Q even at output-code
 // boundaries; a one-code unary tolerance can accumulate through SE gates.
+TEST(Pointwise2DScalar, SignedSigmoidRoundsBeforeOddZeroPoint) {
+    std::array<int8_t, 256> input{}, fused{}, expected{};
+    std::array<float, 256>  decoded{}, sigmoid{};
+    for (int i = 0; i < 256; ++i) {
+        input[i]   = static_cast<int8_t>(i - 128);
+        decoded[i] = (input[i] - 3) * .125f;
+    }
+    ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sigmoid>(decoded.data(), 0, sizeof(decoded), sigmoid.data(),
+                                                                   0, sizeof(sigmoid), 1, 256, nullptr);
+    for (int zero : { -3, 1 }) {
+        ext::scalar::spe_quantize_2d<float, int8_t>(sigmoid.data(), 0, sizeof(sigmoid), expected.data(), 0, 256, 1, 256,
+                                                    1.f, zero);
+        ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>(
+            input.data(), 0, 256, fused.data(), 0, 256, 1, 256, nullptr, .125f, 3, 1.f, zero);
+        EXPECT_EQ(fused[131], zero);  // Sigmoid(0) = 0.5 rounds to even zero.
+        EXPECT_EQ(fused, expected);
+    }
+}
+
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, SignedSigmoidPreservesExplicitQdqRounding) {
     spe_unary_config config{};
