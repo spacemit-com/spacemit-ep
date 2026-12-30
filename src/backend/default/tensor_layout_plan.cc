@@ -46,19 +46,14 @@ bool ReadImmutableReshapeShape(const pir::Operation * op, core::SpineDims * targ
         !op->HasAttribute("shape")) {
         return false;
     }
+    bool allow_zero = false;
     if (const auto allow_attr = op->attribute("allowzero")) {
         if (allow_attr.isa<pir::BoolAttribute>()) {
-            if (allow_attr.dyn_cast<pir::BoolAttribute>().data()) {
-                return false;
-            }
+            allow_zero = allow_attr.dyn_cast<pir::BoolAttribute>().data();
         } else if (allow_attr.isa<pir::Int64Attribute>()) {
-            if (allow_attr.dyn_cast<pir::Int64Attribute>().data() != 0) {
-                return false;
-            }
+            allow_zero = allow_attr.dyn_cast<pir::Int64Attribute>().data() != 0;
         } else if (allow_attr.isa<pir::Int32Attribute>()) {
-            if (allow_attr.dyn_cast<pir::Int32Attribute>().data() != 0) {
-                return false;
-            }
+            allow_zero = allow_attr.dyn_cast<pir::Int32Attribute>().data() != 0;
         } else {
             return false;
         }
@@ -69,7 +64,8 @@ bool ReadImmutableReshapeShape(const pir::Operation * op, core::SpineDims * targ
     }
     target->clear();
     target->reserve(shape_attr.size());
-    int inferred_count = 0;
+    int  inferred_count = 0;
+    bool has_zero       = false;
     for (size_t i = 0; i < shape_attr.size(); ++i) {
         int64_t dim = 0;
         if (const auto i64 = shape_attr.at(i).dyn_cast<pir::Int64Attribute>()) {
@@ -82,10 +78,17 @@ bool ReadImmutableReshapeShape(const pir::Operation * op, core::SpineDims * targ
         if (dim < -1) {
             return false;
         }
+        if (dim == 0) {
+            has_zero = true;
+        }
         if (dim == -1 && ++inferred_count > 1) {
             return false;
         }
         target->push_back(dim);
+    }
+    // `allowzero=1` only changes target semantics when a literal `0` appears.
+    if (allow_zero && has_zero) {
+        return false;
     }
     return true;
 }
@@ -298,13 +301,22 @@ int64_t TensorLayoutPlan::GuaranteedContiguousSuffix(pir::Value                 
         if (recipe.axis == static_cast<int64_t>(dims.size()) - 1) {
             return dims.back() > 0 ? dims.back() : 0;
         }
+        // An axis-0 Split on a pitched parent preserves any contiguous inner
+        // suffix that lies strictly inside axes 1..rank-1.
+        if (recipe.axis == 0 && dims.size() >= 2) {
+            const int64_t parent_suffix = GuaranteedContiguousSuffix(recipe.parent, visiting);
+            size_t        split_pos     = 0;
+            if (parent_suffix > 0 && SplitSuffixProduct(dims, parent_suffix, &split_pos) && split_pos >= 1) {
+                return parent_suffix;
+            }
+        }
         return 0;
     }
     const int64_t parent_suffix = GuaranteedContiguousSuffix(recipe.parent, visiting);
     if (parent_suffix <= 0) {
         return 0;
     }
-    if (const auto * op = value.defining_op(); op && op->name() == "pd_op.concat" && Shape(recipe.parent) == dims) {
+    if (recipe.is_full_rejoin) {
         return parent_suffix;
     }
     return DynamicReshapePreservesSuffix(recipe.parent, value, parent_suffix) ? parent_suffix : 0;
@@ -328,8 +340,8 @@ bool TensorLayoutPlan::Reshapeable(pir::Value source, pir::Value destination) co
     std::unordered_set<pir::Value> visiting;
     const int64_t                  suffix = GuaranteedContiguousSuffix(source, visiting);
     if (suffix > 0) {
-        if (const auto * op = destination.defining_op();
-            op && op->name() == "pd_op.concat" && Shape(source) == Shape(destination)) {
+        if (const auto it = recipes_.find(destination);
+            it != recipes_.end() && it->second.parent == source && it->second.is_full_rejoin) {
             return true;
         }
         if (DynamicReshapePreservesSuffix(source, destination, suffix)) {
@@ -506,8 +518,9 @@ void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult
                 rejoin            = part.partition_id == first.partition_id && part.section == i;
             }
             if (rejoin) {
-                auto next   = recipes_.at(value);
-                next.parent = first.parent;
+                auto next           = recipes_.at(value);
+                next.parent         = first.parent;
+                next.is_full_rejoin = true;
                 assign(value, std::move(next));
             } else {
                 const size_t  pid = partition_specs_.size();

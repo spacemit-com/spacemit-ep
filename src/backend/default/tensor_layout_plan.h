@@ -59,6 +59,8 @@ class TensorLayoutPlan {
         size_t     partition_id{ SIZE_MAX };
         int64_t    axis{ -1 };
         size_t     section{ 0 };
+        // True when this value is an exact ordered Concat rejoin of a complete Split partition.
+        bool       is_full_rejoin{ false };
     };
 
     struct CompiledPartition {
