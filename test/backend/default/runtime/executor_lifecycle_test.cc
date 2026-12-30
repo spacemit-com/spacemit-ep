@@ -1342,6 +1342,41 @@ TEST(SharedAttentionWorkspace, DefaultBorrowsPlannedScratchWithoutAWorkerContext
     spert::Free(scratch);
 }
 
+TEST(BinaryBroadcastSchedule, KeepsBroadcastColumnPairsWithinWorkers) {
+    namespace detail = operator_impl::detail;
+    detail::BinaryBroadcastSchedule schedule;
+    for (int64_t width : { 2, 3, 5, 256, 257 }) {
+        schedule.Schedule({ 5, width }, { 5, 1 }, { 5, width });
+        for (int64_t workers : { 1, 3, 4, 8, 16 }) {
+            ASSERT_EQ(schedule.WorkerStart(0, workers, true), 0);
+            ASSERT_EQ(schedule.WorkerStart(workers, workers, true), schedule.Count());
+            for (int64_t w = 0; w < workers; ++w) {
+                EXPECT_EQ(schedule.WorkerStart(w, workers, false),
+                          detail::PartitionStart(schedule.Count(), w, workers));
+                auto       begin = schedule.WorkerStart(w, workers, true);
+                const auto end   = schedule.WorkerStart(w + 1, workers, true);
+                ASSERT_LE(begin, end);
+                if (width >= 256) {
+                    EXPECT_LT(begin, end);
+                }
+                while (begin < end) {
+                    const auto slice = schedule.Slice(begin, end);
+                    ASSERT_GE(slice.lhs_cols, 2);
+                    ASSERT_EQ(slice.rhs_cols, 1);
+                    begin += slice.rows * slice.cols;
+                }
+                EXPECT_EQ(begin, end);
+            }
+        }
+    }
+    schedule.Schedule({ 500, 2 }, { 500, 2 }, { 500, 2 });
+    EXPECT_EQ(schedule.WorkerStart(1, 8, true), 125);
+    schedule.Schedule({ 500, 1 }, { 500, 2 }, { 500, 2 });
+    EXPECT_EQ(schedule.WorkerStart(1, 8, true), 125);
+    schedule.Schedule({ 0, 2 }, { 0, 1 }, { 0, 2 });
+    EXPECT_EQ(schedule.WorkerStart(1, 8, true), 0);
+}
+
 TEST(BinaryBroadcastSchedule, PreservesBroadcastBoundariesMixedWidthsAndValidation) {
     namespace detail = operator_impl::detail;
     // Mixed-width unary + pitched binary view address helpers.

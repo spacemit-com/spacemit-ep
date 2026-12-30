@@ -199,6 +199,8 @@ RVV 路径先将全宽整数或浮点值与零比较，float/f16 使用 `vmfne`�
 ## 参考语义与数值兼容性
 
 普通运算保留对应架构已有的计算方式。二元运算先按广播规则选择各输入的行和列，再按操作数顺序执行。
+
+RVV FP16 除法在两侧列数相同时直接相除，右侧按列广播时先将倒数舍入到 FP16 再乘。Default 将右侧按列广播的除法按每行两列一组分配给线程，奇数尾列并入末组，避免单列切片改变舍入方式。
 只有 `MUL_ADD` 同时读写输出，即 `out = lhs * rhs + old_out`。其他二元运算均只赋值。
 `GegluErf`、`GegluTanh` 与 `Swiglu` 禁止广播（`lhs_rows != rhs_rows || lhs_cols != rhs_cols` 时抛出异常），FP32 与 FP16 均在 FP32 域计算 `act_f32(float(x)) * float(gate)` 后向输出类型窄化一次。RVV `GegluErf` 沿用现有分段 erf 多项式近似，RVV `GegluTanh` 沿用现有 Padé 有理近似（仅将 Padé 自变量钳位到 `[-9, 9]`，不对最终输出做 `[-256, 256]` 截断），RVV `Swiglu` 沿用现有 `SpeSigmoidConstants` 指数多项式与 2 步 Newton-Raphson 倒数近似（直接通过 IEEE-754 `vfncvt` 窄化到 FP16，不做 `±65504` 截断以保留 `NaN`/`±Inf`）。
 新增逐元素内核在数值与边界上与 ORT CPU 对齐：`Round` 执行与舍入模式无关的 ties-to-even（RNE）并保留 `-0.0`/`±Inf`/`NaN`；`Sign` 对浮点 `NaN` 和 `±0.0` 返回 `+0.0`；`ThresholdedRelu` 按严格 `x > alpha`（`NaN` 返回 `0`）；`Shrink` 按 FP32 域比较与偏移截断转换回目标类型（`NaN` 返回 `0`）；`Mish` 标量采用稳定 `double` 形式、RVV 采用基于单次 `exp(-|x|)` 的有理形式；`ModFloor`/`ModTrunc` 整数除零在写输出前抛出 `std::invalid_argument`，并安全处理 `INT_MIN % -1 == 0`；`BitShift`（`ShiftLeft`/`ShiftRight`）在 `shift >= sizeof(T) * 8` 时返回 `0`；`spe_nary_2d` 中 `Sum`/`Mean` 对 FP16 采用 FP32 累加并在 `Mean` 除法后单次窄化，`Max`/`Min` 浮点采用 PropagateNaN 且与输入 0 完整同形时支持原地别名。

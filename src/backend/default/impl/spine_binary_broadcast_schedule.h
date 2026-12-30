@@ -89,6 +89,17 @@ class BinaryBroadcastSchedule {
 
     int64_t Count() const { return count_; }
 
+    int64_t WorkerStart(int64_t worker, int64_t workers, bool preserve_rhs_broadcast) const {
+        if (!preserve_rhs_broadcast || inner_ < 2 || rhs_stride_.back() != 0 || lhs_stride_.back() != 1) {
+            return PartitionStart(count_, worker, workers);
+        }
+        // A one-column slice loses the distinction between a row scalar and a vector.
+        // Split each row into pairs, with an odd tail included in the last pair.
+        const auto pairs = inner_ / 2;
+        const auto group = PartitionStart((count_ / inner_) * pairs, worker, workers);
+        return (group / pairs) * inner_ + (group % pairs) * 2;
+    }
+
     // A physical output rectangle never crosses an incompatible broadcast
     // boundary. The optional capacity also bounds every FP32 bridge buffer.
     Rectangle Slice(int64_t begin, int64_t end, int64_t capacity = INT64_MAX) const {
