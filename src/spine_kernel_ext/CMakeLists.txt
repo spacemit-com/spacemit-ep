@@ -68,6 +68,11 @@ target_link_libraries(
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64"
    AND CMAKE_CXX_COMPILER_LINKER_ID STREQUAL "GNU")
+  # Align extension kernel entry points and hot loops to K1/K3 64-byte I-cache
+  # lines so unrelated text growth never shifts a tight loop across a fetch
+  # boundary (e.g., spe_gather in Swin Transformer).
+  target_compile_options(${TARGET_NAME} PRIVATE -falign-functions=64
+                                                -falign-loops=64)
   math(EXPR SPINE_KERNEL_TEXT_INDEX_PERIOD "64 * 1024 / 4")
   set(SPINE_KERNEL_TEXT_ALIGNMENT
       "MAX(CONSTANT (COMMONPAGESIZE), ${SPINE_KERNEL_TEXT_INDEX_PERIOD})")
