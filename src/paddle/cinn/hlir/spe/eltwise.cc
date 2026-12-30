@@ -383,6 +383,8 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
                               ::common::errors::InvalidArgument("encoded Clip requires canonical real bounds"));
             reads.push_back(MakeSpeUnaryConfig("clip", { ir::Expr(bounds.minimum), ir::Expr(bounds.maximum) },
                                                unary_precision_mode));
+        } else if (quantized && op->name() == "pd_op.sigmoid") {
+            reads.push_back(MakeSpeUnaryConfig("sigmoid", {}, unary_precision_mode));
         } else if (op->name() == "pd_op.swish") {
             reads.push_back(MakeSpeUnaryConfig("swish", {}, unary_precision_mode));
         } else if (op->name() == "pd_op.gelu") {

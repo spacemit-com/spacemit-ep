@@ -37,11 +37,11 @@ void spe_unary_2d_quantize(void *  in,
         beta  = unary_cfg->parameters.HardSigmoid.beta;
     }
 
-    constexpr bool signed_clip =
-        op == spe_unary_op::Clip && std::is_same_v<in_type, int8_t> && std::is_same_v<out_type, int8_t>;
+    constexpr bool explicit_f32_qdq = (op == spe_unary_op::Clip || op == spe_unary_op::Sigmoid) &&
+                                      std::is_same_v<in_type, int8_t> && std::is_same_v<out_type, int8_t>;
     auto operator_impl = [&](double in_val) {
         double out_val;
-        if constexpr (signed_clip) {
+        if constexpr (explicit_f32_qdq) {
             in_val = (static_cast<float>(in_val) - static_cast<float>(in_zero_point)) * in_scale;
         } else {
             in_val = (in_val - in_zero_point) * in_scale;
@@ -97,8 +97,8 @@ void spe_unary_2d_quantize(void *  in,
             throw std::runtime_error("Unsupported spe_unary_op in spe_unary_quantize.");
         }
         if (typeid(float) != typeid(out_type)) {
-            if constexpr (signed_clip) {
-                // Match signed RVV Clip; U8 keeps its legacy add-before-RNE order.
+            if constexpr (explicit_f32_qdq) {
+                // Match explicit Q by rounding before adding the integer zero point.
                 const float normalized = static_cast<float>(out_val) * (1.0f / out_scale);
                 out_val                = static_cast<double>(std::nearbyintf(normalized)) + out_zero_point;
             } else {

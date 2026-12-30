@@ -16,7 +16,9 @@ SPINE_FORCE_INLINE void _spe_memcpy2d_quantize_s8(const int8_t * in,
                                                   float          scale,
                                                   int8_t         in_zp,
                                                   int8_t         out_zp) {
-    // A tile boundary must not change the single-row FP32 rounding sequence.
+    // For any nonzero centered code, ratios >= 256 already saturate INT8.
+    // Bounding the ratio keeps the FP16 FMA finite, including at the zero point.
+    const _Float16 ratio = static_cast<_Float16>(scale > 256.0f ? 256.0f : scale);
     for (int64_t row = 0; row < n; ++row) {
         const auto * src = in + row * in_stride;
         auto *       dst = out + row * out_stride;
@@ -24,15 +26,10 @@ SPINE_FORCE_INLINE void _spe_memcpy2d_quantize_s8(const int8_t * in,
             const size_t vl         = __riscv_vsetvl_e8m1(c - col);
             vint8m1_t    vec_in_s8  = __riscv_vle8_v_i8m1(src + col, vl);
             vint16m2_t   vec_in_s16 = __riscv_vwsub_vx_i16m2(vec_in_s8, static_cast<int16_t>(in_zp), vl);
-            vfloat32m4_t vec_in_f32 = __riscv_vfmul_vf_f32m4(__riscv_vfwcvt_f_x_v_f32m4(vec_in_s16, vl), scale, vl);
-
-            vec_in_f32 = __riscv_vfadd_vf_f32m4(vec_in_f32, static_cast<float>(out_zp), vl);
-#if (__riscv_v_intrinsic > 11000)
-            vint8m1_t vec_out =
-                __riscv_vnclip_wx_i8m1(__riscv_vfncvt_x_f_w_i16m2(vec_in_f32, vl), 0, __RISCV_VXRM_RNU, vl);
-#else
-            vint8m1_t vec_out = __riscv_vnclip_wx_i8m1(__riscv_vfncvt_x_f_w_i16m2(vec_in_f32, vl), 0, vl);
-#endif
+            vfloat16m2_t centered   = __riscv_vfcvt_f_x_v_f16m2(vec_in_s16, vl);
+            vfloat16m2_t bias       = __riscv_vfmv_v_f_f16m2(static_cast<_Float16>(out_zp), vl);
+            vfloat16m2_t scaled     = __riscv_vfmadd_vf_f16m2(centered, ratio, bias, vl);
+            vint8m1_t    vec_out    = __riscv_vfncvt_x_f_w_i8m1(scaled, vl);
             __riscv_vse8_v_i8m1(dst + col, vec_out, vl);
             col += vl;
         }

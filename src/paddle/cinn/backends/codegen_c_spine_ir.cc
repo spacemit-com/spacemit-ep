@@ -1677,18 +1677,12 @@ void CodeGenCSpine::EmitUnaryConfigExpression(const ir::Call * op) {
     PADDLE_ENFORCE_EQ(std::holds_alternative<int>(precision->second), true,
                       ::common::errors::InvalidArgument("spe_unary_config precision mode must be an integer"));
     const std::string mode = std::to_string(std::get<int>(precision->second));
-    if (kind == "gelu") {
+    if (kind == "gelu" || kind == "swish" || kind == "sigmoid") {
         PADDLE_ENFORCE_EQ(op->read_args.empty(), true,
-                          ::common::errors::InvalidArgument("gelu config takes no operands"));
-        str_ += std::string(kSpineTemp) + "(" + kSpineUnaryConfig +
-                "(spe_unary_op::GeluErf, 0.0f, 0.0f, 1.0f, 0.0f, " + mode + "))";
-        return;
-    }
-    if (kind == "swish") {
-        PADDLE_ENFORCE_EQ(op->read_args.empty(), true,
-                          ::common::errors::InvalidArgument("swish config takes no operands"));
-        str_ += std::string(kSpineTemp) + "(" + kSpineUnaryConfig + "(spe_unary_op::Swish, 0.0f, 0.0f, 1.0f, 0.0f, " +
-                mode + "))";
+                          ::common::errors::InvalidArgument("parameterless unary config takes no operands"));
+        const char * opcode = kind == "gelu" ? "GeluErf" : kind == "swish" ? "Swish" : "Sigmoid";
+        str_ += std::string(kSpineTemp) + "(" + kSpineUnaryConfig + "(spe_unary_op::" + opcode +
+                ", 0.0f, 0.0f, 1.0f, 0.0f, " + mode + "))";
         return;
     }
     if (kind == "clip") {

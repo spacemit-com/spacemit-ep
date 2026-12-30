@@ -27,12 +27,13 @@ TileCompiler 的能力检查和 lowering 会拒绝显式除法，不会为此生
 | Add / Subtract / Multiply / Divide | lhs, rhs, lhs_scale, lhs_zp, rhs_scale, rhs_zp, Out_scale, Out_zp |
 | Pool（窗口或全局，平均或最大） | x, x_scale, x_zp, Out_scale, Out_zp |
 | LayerNorm (S8 → FP16 → S8) | x, gamma, beta, x_scale, x_zp, Out_scale, Out_zp |
-| Swish / HardSwish / GELU / Clip | x, x_scale, x_zp, Out_scale, Out_zp |
+| Sigmoid / Swish / HardSwish / GELU / Clip | x, x_scale, x_zp, Out_scale, Out_zp |
 | SE（INT8 边界，内部提升为 FP16） | F, W0, B0, W1, B1, F_scale, F_zp, Sigmoid_scale, Sigmoid_zp, Out_scale, Out_zp |
 
 浮点算子的量化操作数留空。无偏置的 MatMul 保留空的 Bias 槽位。
 完整的 QDQ 融合将输入接到 DQ 的整数操作数上，再用普通算子的 i8 结果替换输出 Q 的结果。上游 Q 仍是编码边界，下游 DQ 仍是解码边界。
 图输出绑定随各使用位置一并重定向。若浮点结果可被独立观察，则不执行改写。输出 Q/DQ 参数不匹配时不吸收该边界。
+Sigmoid 保留原输出编码。下游 Concat 使用不同编码时，保留中间舍入和再量化。
 
 共享的整数 MatMul 绑定器要求右操作数的整数值是 `TensorDataContext` 中的初始化器。
 在权重验证之前就排除运行时右操作数的候选项，为 TileCompiler 保留 DQ → 浮点 MatMul → Q。
