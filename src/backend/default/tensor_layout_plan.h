@@ -80,6 +80,7 @@ class TensorLayoutPlan {
     void             FreezeRecipes();
     bool             Valid() const;
     bool             Compact(pir::Value value) const;
+    int64_t          GuaranteedContiguousSuffix(pir::Value value, std::unordered_set<pir::Value> & visiting) const;
     bool             Disjoint(pir::Value a, pir::Value b) const;
     bool             Exact(pir::Value a, pir::Value b) const;
     bool             Reshapeable(pir::Value source, pir::Value destination) const;

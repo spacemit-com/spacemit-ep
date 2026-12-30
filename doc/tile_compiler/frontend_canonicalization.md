@@ -497,7 +497,7 @@ SE 不会吸收 Conv 和 Pool 尾处理中的激活函数。只有当激活属�
 此外，`RunPassesFrontendCommon` 在 `SwiGLUFusionPass` 之后、`ExternalPortCopyPass` 与 `AttentionPrecisionPass` 之前依次运行 `IdentityOpCleanPass`、`RotaryEmbeddingFusionPass` 与 `AttentionLayoutPass`：
 - `IdentityOpCleanPass` 提前折叠输出类型不变的单输出 `pd_op.split`、`pd_op.assign`、同类型 `pd_op.cast` 与单输入 `pd_op.concat`，避免 1 输出恒等 Split 阻断后续注意力布局规约。
 - `RotaryEmbeddingFusionPass` 识别分半旋转模式 `Add(Mul(x, cos_full), Mul(Concat(Neg|Mul(-1)(hi), lo, axis=-1), sin_full))`（兼容 `Split` 与 `Slice`、交换律以及三维 `[S,H,D]` 与四维 `[B,H,S,D]`/`[B,S,H,D]`），在静态证明 `cos`/`sin` 前后半段逐位一致（常量初始化器校验 `memcmp` 与有限值后注册紧凑 `[B,S,D/2]` 缓冲，动态路径校验同 SSA 的 `Concat`/`Tile` 与纯逐元素 `Cos`/`Sin`/`Cast` 并块内复用）后融合为 `pd_op.rotary_embedding`。
-- `AttentionLayoutPass` 将私有的 `Reshape → Transpose(split_axis→0) → Split(axis=0)` 以及无转置的直接 `Reshape → Split(axis=prefix_len)`（含分支上可选的仅移动单例轴 `Transpose` 与 `Squeeze`/`Reshape`）规范化为末轴 `Split` 加分支视图（保证 Default `TensorLayoutPlan` 零拷贝别名），并将前后带头换轴且无掩码的三输入四维 `pd_op.attention` 规范化为三维 `[B,S,H*Dv]` 形式（严格拒绝带掩码 Attention、`pd_op.swin_attention`、共享/导出输出及会破坏末轴 Split 零拷贝别名的分头步幅）。
+- `AttentionLayoutPass` 将私有的 `Reshape → Transpose(split_axis→0) → Split(axis=0)` 以及无转置的直接 `Reshape → Split(axis=prefix_len)`（含分支上可选的仅移动单例轴 `Transpose` 与 `Squeeze`/`Reshape`）规范化为末轴 `Split` 加分支视图（为 Default 的末轴 `Split` 别名规划提供候选；是否零拷贝取决于下游视图、输出边界及布局证明），并将前后带头换轴且无掩码的三输入四维 `pd_op.attention` 规范化为三维 `[B,S,H*Dv]` 形式（同时支持经 `ShapeConstraintIRAnalysis` 证明符号维相等的动态前导/批/序列维；严格拒绝带掩码 Attention、`pd_op.swin_attention`、未证明动态维、共享/导出输出及会破坏末轴 Split 零拷贝别名的分头步幅）。
 
 ## 四维加性掩码注意力
 
@@ -881,8 +881,8 @@ Default 通过 `SelectBinaryDispatch`（`pd_op.geglu` / `pd_op.geglu_tanh` / `pd
 1. **`identity_op_clean_pass(preserve_direct_port_copy=true)`**：提前清理内部 1-output `pd_op.split`（单输出且与输入类型一致）、`pd_op.assign`、同类型 `pd_op.cast` 与单输入 `pd_op.concat`，避免恒等 `Split` 阻断后续 Attention 布局重写；对直接连接图输入或图输出端口的单输入 `Concat` / 单输出 `Split` 延迟至 `external_port_copy_pass` 之后再清理，以确保退化直通图仍物化边界 `pd_op.copy`。
 2. **`rotary_embedding_fusion_pass`**：匹配静态正尺寸且末轴 `D` 为偶数的完整半旋转模式 `Add(Mul(x, cos_full), Mul(Concat(Neg|Mul(-1)(hi), lo, axis=-1), sin_full))`（兼容 `Split` 与 `Slice`、交换律及 3D `[S, H, D]` / 4D `[B, H, S, D]`）。仅在逐位证明常量缓存前后半段严格相等（`memcmp`）或动态缓存来自同一 SSA 值 `Concat(u, u)` / `Cos|Sin(Concat(u, u))` / `Tile(u, 2)` 时，提取紧凑 `[1|B, S, D/2]` 半宽缓存（同块 Q/K 共享）并重写为非交错 `pd_op.rotary_embedding(interleaved=0)`。
 3. **`attention_layout_pass`**：
-   - 规则 1（QKV 切分规范化）：将 `Reshape([...prefix..., N, ...inner...]) -> [Transpose(N -> axis 0)] -> Split(axis=0|prefix_len, [1,...,1]) -> [unit-axis Transpose] -> Squeeze/Reshape` 重写为末轴 `Split(x, axis=-1, sections=[inner,...]) -> Reshape`，供 Default 的 `TensorLayoutPlan` 零拷贝别名规划使用。拒绝动态维度、共享或已导出的中间 `Reshape`/`Split` 结果，以及交换非单例轴的 `Transpose`。
-   - 规则 2（无掩码 4D→3D Attention）：将三输入无掩码 `pd_op.attention` 两侧的头维转置规范化为 rank-3 `[B, S, H*D]` `pd_op.attention`，显式拒绝四输入带掩码 `pd_op.attention` 与 `pd_op.swin_attention`。
+   - 规则 1（QKV 切分规范化）：将 `Reshape([...prefix..., N, ...inner...]) -> [Transpose(N -> axis 0)] -> Split(axis=0|prefix_len, [1,...,1]) -> [unit-axis Transpose] -> Squeeze/Reshape` 重写为末轴 `Split(x, axis=-1, sections=[inner,...]) -> Reshape`，供 Default 的 `TensorLayoutPlan` 零拷贝别名规划使用。在 `ShapeConstraintIRAnalysis` 证明前缀符号维一致且切分份数与内层尾轴均为静态正数时支持动态前缀维（通过 `0` 复制对齐动态轴且至多一个 `-1` 构造合法 `Reshape`）；拒绝未证明或不可表示的动态维度、共享或已导出的中间 `Reshape`/`Split` 结果，以及交换非单例轴的 `Transpose`。
+   - 规则 2（无掩码 4D→3D Attention）：将三输入无掩码 `pd_op.attention` 两侧的头维转置规范化为 rank-3 `[B, S, H*D]` `pd_op.attention`；在 `ShapeConstraintIRAnalysis` 证明各分支输入/输出头换轴链符号维一致且 `H`、`D`、`Dv` 为静态正数时支持动态 `B` / `S`，显式拒绝四输入带掩码 `pd_op.attention`、`pd_op.swin_attention` 及会跨过末轴 Split 步幅边界的合并。
 
 输入缩放吸收与精度策略边界：
 
