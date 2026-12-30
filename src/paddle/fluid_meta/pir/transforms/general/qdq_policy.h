@@ -17,6 +17,8 @@ struct QdqPolicy {
     // Also controls scaled MatMulInteger legalization when fusion is disabled.
     bool dynamic_matmul{false};
     std::set<QdqBinding> bindings;
+    // A fused producer may use its native requantization instead of explicit ONNX division.
+    bool allow_native_requantization{false};
 };
 
 }  // namespace pir

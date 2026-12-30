@@ -53,6 +53,7 @@ FrontendPassOptions DefaultFrontendOptions(int64_t dense_accuracy_level) {
     options.fp32_attention_to_fp16 = dense_accuracy_level == 1;
     options.move_attention_casts = options.fp32_attention_to_fp16;
     options.expand_attention_fp16_region = options.fp32_attention_to_fp16;
+    options.qdq.allow_native_requantization = dense_accuracy_level != 0;
     options.qdq.transport_max = true;
     options.qdq.dynamic_matmul = true;
     options.qdq.bindings = {QdqBinding::RealConv, QdqBinding::RealMatmul, QdqBinding::RuntimeMatmul,
@@ -108,7 +109,7 @@ static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & grap
     // binding so Q(MatMul + bias) binds as a single quantized dense op.
     pm.AddPass(graph.Bind(pir::CreateMatmulBiasFusionPass()));
     if (options.fuse) {
-        pm.AddPass(graph.Bind(pir::CreateQdqFusionPass()));
+        pm.AddPass(graph.Bind(pir::CreateQdqFusionPass(options.allow_native_requantization)));
     }
     pm.AddPass(graph.Bind(pir::CreateConstantFoldingPass()));
     pm.AddPass(graph.Bind(pir::CreateRemoveRedundantTransposePass()));
@@ -212,11 +213,12 @@ void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPa
             pm.AddPass(graph.Bind(pir::CreateQdqPropagatePass(qdq.transport_max)));
         }
         if (extended_fusion) {
-            pm.AddPass(graph.Bind(pir::CreateExtendedQdqFusionPass(qdq.bindings, qdq.dynamic_matmul)));
+            pm.AddPass(graph.Bind(pir::CreateExtendedQdqFusionPass(
+                qdq.bindings, qdq.dynamic_matmul, qdq.allow_native_requantization)));
         }
         // Max transport may expose a different output encoding; the ordinary
         // binder folds that DQ/Q to requantize without widening its compute set.
-        if (qdq.fuse) pm.AddPass(graph.Bind(pir::CreateQdqFusionPass()));
+        if (qdq.fuse) pm.AddPass(graph.Bind(pir::CreateQdqFusionPass(qdq.allow_native_requantization)));
         if (options.expand_attention_fp16_region) {
             pm.AddPass(graph.Bind(pir::CreateHalfDynamicQuantizeCleanPass()));
         }

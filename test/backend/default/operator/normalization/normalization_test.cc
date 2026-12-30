@@ -237,8 +237,11 @@ INSTANTIATE_TEST_SUITE_P(Fast, OperatorNormalization, ::testing::ValuesIn(Normal
 TEST(OperatorNormalizationQuantization, HonorsDeclaredDivisionPrecisionAtRoundingBoundary) {
     // RMS(1) is one. FP16 division rounds to 2.5 (RNE -> 2),
     // whereas FP32 division remains above 2.5 (RNE -> 3).
-    for (const auto precision :
-         { ONNX_NAMESPACE::TensorProto_DataType_FLOAT16, ONNX_NAMESPACE::TensorProto_DataType_FLOAT }) {
+    for (const auto & [level, precision] : {
+             std::pair{ 0, ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 },
+             std::pair{ 0, ONNX_NAMESPACE::TensorProto_DataType_FLOAT   },
+             std::pair{ 1, ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 }
+    }) {
         GraphBuilder builder("normalization_division_precision");
         TensorMap    initializers;
         const Dims   shape{ 2, 3, 7 };
@@ -263,10 +266,11 @@ TEST(OperatorNormalizationQuantization, HonorsDeclaredDivisionPrecisionAtRoundin
                                      {
                                          { "x", MakeTensor(core::dtype::kInt8, shape, std::vector<double>(42, 1)) }
         },
-                                     initializers, 3, "rms_norm_int8");
-        ExpectTensorNear(actual.at("y"), core::dtype::kInt8, shape,
-                         std::vector<double>(42, precision == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ? -5 : -4),
-                         0);
+                                     initializers, 3, "rms_norm_int8", level);
+        ExpectTensorNear(
+            actual.at("y"), core::dtype::kInt8, shape,
+            std::vector<double>(42, level == 0 && precision == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 ? -5 : -4),
+            0);
     }
 }
 
