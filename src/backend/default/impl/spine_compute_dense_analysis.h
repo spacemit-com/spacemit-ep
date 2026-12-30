@@ -11,20 +11,21 @@
 namespace spacemit::operator_impl::detail {
 
 struct MatMulTileConfig {
-    int64_t    m_tile{ 0 };
-    int64_t    n_tile{ 0 };
-    int64_t    k_tile{ 0 };
-    int64_t    m_thread{ 1 };
-    int64_t    n_thread{ 1 };
-    int64_t    split_k{ 1 };
-    DenseKMode k_mode{ DenseKMode::None };
-    bool       prefer_nm{ false };
+    int64_t         m_tile{ 0 };
+    int64_t         n_tile{ 0 };
+    int64_t         k_tile{ 0 };
+    int64_t         m_thread{ 1 };
+    int64_t         n_thread{ 1 };
+    int64_t         split_k{ 1 };
+    DenseKMode      k_mode{ DenseKMode::None };
+    bool            prefer_nm{ false };
     // Optional macro-block bounds for double-buffered tiled Split-K (0 = full M/N).
-    int64_t    m_macro{ 0 };
-    int64_t    n_macro{ 0 };
-    // True when K-blocked schedules (SeqK/SplitK) pre-pack A once over full K
-    // into shared workspace and gather K-chunks via CopyPackedBChunk.
-    bool       use_shared_a{ false };
+    int64_t         m_macro{ 0 };
+    int64_t         n_macro{ 0 };
+    // Explicit A reuse policy chosen by analysis (None / SharedFull / SharedSlab / WorkerTile).
+    DenseAReuseMode a_reuse{ DenseAReuseMode::None };
+    // None/SeqK shared-A slab rows (`a_reuse == SharedSlab`), separate from Split-K partial macro bounds.
+    int64_t         shared_a_m_macro{ 0 };
 };
 
 struct DenseAnalysisOptions {
@@ -38,6 +39,10 @@ struct DenseAnalysisOptions {
     // shared workspace, avoiding strided K-slice TLB thrashing and N-loop repacking.
     bool                                            allow_k_shared_packed_a{ false };
     bool                                            allow_a_cache{ false };
+    bool                                            allow_tiled_shared_a{ false };
+    bool                                            allow_a_tile_cache{ false };
+    bool                                            pack_row_aliasing{ false };
+    int64_t                                         shared_a_budget{ 8 * 1024 * 1024 };
     bool                                            allow_nm{ true };
     bool                                            allow_2d_grid{ false };
     bool                                            with_im2col{ false };

@@ -1971,6 +1971,15 @@ sum(input, 0, {row_pitch_bytes, sizeof(float)}, output, 0,
     - 明确不注册 `MULSCALAR`、`PRELU*`、`LEAKYRELU*`、`SWISH*` 与已移除的 `InplaceADD` 组合掩码。
 - `spe_im2col_pack_kslice_2d` 与 `spe_im2col_pack_kslice_3d` 分别直接从 1D/2D（NWC 折算为 `ih=oh=kh=sh=dh=1, pad_t=0` / NHWC）与 3D（NDHWC）输入打包 `[m_start, m_start + m_count) × [k_begin, k_begin + k_count)`（`k_begin` 须为 `kb` 的整数倍），输出 `[mc, kc_chunk, mb, kb]`，空输入安全填充 `pad`。
 
+#### Default 常量 MatMul 调度
+
+- 分析层通过显式枚举 `DenseAReuseMode`（`None` / `SharedFull` / `SharedSlab` / `WorkerTile`）统一决策 A 复用策略，直接写入 `MatMulTileConfig` 与 `DenseSchedule`，调度与派发层按枚举直连执行，避免跨层反推失配。
+- `MakeDenseSchedule` 对常量 B 派发路径的 A 复用能力保持按需开启（opt-in）。`None` / `SeqK` 可将全 K 维度 A 打包至上限 `8 MiB` 的共享工作区；激活体量超过旧 `4 MiB` 上限（或更小显式共享预算）时，通过 `shared_a_m_macro` M 宏块分片（`SharedSlab`，与 Split-K 的 `m_macro`/`n_macro` 独立）参与竞价。候选生成区分 **workspace 上限**（`shared_a_budget / a_panel_bytes`）与 **单簇有效 L2 驻留目标**（`l2_usable / a_panel_bytes`），两者均作为候选交由 Roofline 代价模型按整/尾 slab 实际 worker 区间、B 扫描次数、A 写回量及 `2 * slabs - 1` 次同步 barrier 公平竞价，绝不因更小 slab 而盲目强制。
+- `4–8 MiB` 区间内 `None` 模式在 `nt > 1` 时同时评估私有 `None` 与全 M 共享 `SharedFull` 两个候选（`<= 4 MiB` 保持旧逻辑零漂移）；超过旧 `4 MiB` 上限的 `SharedFull` 仅在硬件 TCM 目标上 A 分块可驻留 TCM 时准入并计入原始 A 读取、打包 A 写回与打包 barrier 开销，若不满足则合法私有 2D 候选仍可正常胜出。非分片协作 K 共享保留聚合簇 L2 容量，分片 slab 与私有 tile 缓存按单簇 L2 容量建模；分片候选须相对非分片最优方案提升 ≥ 3%（同时保留既有 `None`→K 分块 5% 切换阈值）。
+- 8 KiB 行步长别名打包惩罚与多轮 B 扫描 L2 漂移仅作用于开启 opt-in 且激活体量超过旧 `4 MiB` `None` 缓存上限（或更小显式共享预算）、或存在行步长别名的负载，不改变小规模非别名调度、运行时 MatMul 与卷积的默认策略；FP32 `None` 保持原有 `4 MiB` 共享阈值。
+- 协作打包阶段所有参与 worker（含无输出行的尾部空闲 worker）均按 slab 相对偏移打包所分配面板并同步；每个计算区间重新获取 TCM 并重置面板复用状态，进入下一 slab 复用共享 A 前再次同步。Split-K 在 N 宏块循环前完成当前 M 条带的共享 A 打包，并复用第一阶段 barrier 结束 A 读取。无 `context` 时回退至私有 DDR 暂存、不执行协作打包；入口通过 O(1) 无拷贝 `AlgorithmEpilogue::Validate` 在进入任何 barrier 前统一校验后处理绑定与标量边界。
+- 当 `SeqK` 仅有一个活跃 N worker 且开启 `allow_a_tile_cache` 时，在已满足全 A 共享准入、全 A 超预算或重复打包需别名安全暂存的场景下，可在同样 `8 MiB` 聚合预算内选择无 barrier 的逐 worker 单 full-K M tile 私有缓存（`WorkerTile`，关闭该开关则保留原 `SharedFull` 分配）。小规模非别名调度维持原有分块几何；缓存行数在输出/残差 pitch 与转置批次边界截断，`None` 既有的逐 worker NM 缓存保留独立 `4 MiB` 上限，共享打包要求非转置紧凑输入与紧凑输出/残差。
+
 #### 证据
 
 `spacemit_ep_test_spine_kernel_ext`（`SpeDenseKChunkTest.*`）覆盖标量、RVV、IME1 与 IME2 的 SeqK（`init_zero=false`）与 Split-K（`split_count>1`）正确性、FP16 `+4097/-4096` 抵消与 HP 偏置舍入边界、FP32/FP16/FP16-HP/INT8-REQUANT/INT8-HP-REQUANT/INT8-DEQUANT/INT8-HP-DEQUANT 全部残差加路径（`out_rhs == out` 原地与 `out_rhs != out` 独立跨步非原地均对照主线 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2`）、`unpack_matrix_ref` 对硬件折叠累加器视图的逐元素校验、IME1/IME2 DirectConv2D（3×3 s1）与 DirectConv1D（1×{3,5,7,11} s1）、2D/3D 融合 im2col 字节级对比，以及裁剪后处理/累加器布局失配反例；`DenseKBlocking.*` 验证 Default 派发层在 K1/K3 统一代价模型、宏块双缓冲 Tiled Split-K、1D/2D/3D 卷积（含 `conv_nd_mmt4d`、`conv_nd_mmt4d_with_binary` 与 `conv1d_direct_int8`，以及 `icg < kb` 保持 `None`）、批量 `transA` Split-K、动态形状/同 shape 重绑定/非紧凑步长、外部 scratch 别名保护与回退路径下的端到端一致性。

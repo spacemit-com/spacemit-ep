@@ -21,15 +21,18 @@
 namespace spacemit::operator_impl::detail {
 
 namespace {
-constexpr double kSharedAReplication    = 0.35;
-constexpr double kClusterL2BSkew        = 0.25;
-constexpr double kSecondaryRoofline     = 0.25;
-constexpr double kPerCoreDdrShare       = 0.30;     // Single core achieves ~30% of SoC peak DDR BW
-constexpr double kLoopLaunchTieSec      = 1.0e-8;   // 10 ns per tile iteration tie-breaker
-constexpr double kUnusedTcmTieSec       = 1.0e-12;  // 1 ps per unused TCM byte tie-breaker
-constexpr double kChunkDispatchSec      = 1.5e-7;   // 150 ns per outer K-chunk launch
-constexpr double kMicroTileRestartFlops = 600.0;  // Fixed micro-tile prologue/acc-RW/tail overhead in FLOP-equivalents
-constexpr double kKModeHysteresis       = 0.95;   // Require >= 5% speedup to leave None
+constexpr double kSharedAReplication     = 0.35;
+constexpr double kClusterL2BSkew         = 0.25;
+constexpr double kClusterL2BDriftSkew    = 0.65;
+constexpr double kAliasPackBwScale       = 0.50;
+constexpr double kTiledSharedAHysteresis = 0.97;
+constexpr double kSecondaryRoofline      = 0.25;
+constexpr double kPerCoreDdrShare        = 0.30;     // Single core achieves ~30% of SoC peak DDR BW
+constexpr double kLoopLaunchTieSec       = 1.0e-8;   // 10 ns per tile iteration tie-breaker
+constexpr double kUnusedTcmTieSec        = 1.0e-12;  // 1 ps per unused TCM byte tie-breaker
+constexpr double kChunkDispatchSec       = 1.5e-7;   // 150 ns per outer K-chunk launch
+constexpr double kMicroTileRestartFlops  = 600.0;  // Fixed micro-tile prologue/acc-RW/tail overhead in FLOP-equivalents
+constexpr double kKModeHysteresis        = 0.95;   // Require >= 5% speedup to leave None
 }  // namespace
 
 struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
@@ -71,15 +74,16 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
     }
 
     struct Evaluation {
-        double cost{ std::numeric_limits<double>::infinity() };
-        bool   prefer_nm{ false };
-        bool   use_shared_a{ false };
+        double          cost{ std::numeric_limits<double>::infinity() };
+        bool            prefer_nm{ false };
+        DenseAReuseMode a_reuse{ DenseAReuseMode::None };
     };
 
     struct NoneFixed {
         int64_t m_blocks{ 0 }, n_blocks{ 0 };
         int64_t a_panel_bytes{ 0 }, b_panel_bytes{ 0 };
         double  total_a_bytes{ 0.0 }, total_b_bytes{ 0.0 };
+        double  full_a_bytes{ 0.0 };
     };
 
     struct KChunkFixed {
@@ -95,6 +99,21 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
         const int64_t n_panels = detail::CeilDivide(n_tile, nb);
         const int64_t m_acc    = Multiply(m_panels, std::max<int64_t>(1, options_.acc_tiles_per_m_block));
         return Align(Multiply(Multiply(m_acc, n_panels), options_.acc_tile_bytes));
+    }
+
+    double EffectiveBRep(int64_t active_m,
+                         int64_t clusters_m,
+                         double  per_b_bytes,
+                         int64_t b_dram_passes,
+                         double  total_a_bytes) const {
+        // Only opt-in workloads with full-A pressure change the existing B reuse model.
+        const bool pressure =
+            total_a_bytes > std::min(options_.shared_a_budget, kDensePackedACacheBudget) || options_.pack_row_aliasing;
+        const bool drift = pressure && options_.element_bytes < 4 &&
+                           (options_.allow_tiled_shared_a || options_.allow_a_tile_cache) &&
+                           per_b_bytes > static_cast<double>(l2_usable_) && b_dram_passes > 1;
+        const double skew = drift ? kClusterL2BDriftSkew : kClusterL2BSkew;
+        return static_cast<double>(clusters_m) + skew * static_cast<double>(active_m - clusters_m);
     }
 
     // Baseline `None` evaluator. With `for_k_compare == false`, this matches
@@ -114,7 +133,40 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
                             int64_t                  b_tile_bytes,
                             double                   per_a_bytes,
                             double                   per_b_bytes,
-                            bool                     for_k_compare = false) const {
+                            bool                     for_k_compare = false,
+                            int                      forced_order  = -1,
+                            bool                     tiled_slab    = false) const {
+        if (cfg.a_reuse == DenseAReuseMode::SharedSlab && cfg.shared_a_m_macro > 0 && cfg.shared_a_m_macro < m_) {
+            const int64_t macro_mc = detail::CeilDivide(cfg.shared_a_m_macro, mb);
+            const int64_t macros   = detail::CeilDivide(fixed.m_blocks, macro_mc);
+            Evaluation    best;
+            for (const bool nm : { false, true }) {
+                double cost = 0.0;
+                for (const bool tail : { false, true }) {
+                    const int64_t count    = tail ? 1 : macros - 1;
+                    const int64_t mc       = tail ? fixed.m_blocks - (macros - 1) * macro_mc : macro_mc;
+                    auto          slab     = fixed;
+                    slab.m_blocks          = mc;
+                    slab.total_a_bytes     = static_cast<double>(mc) * fixed.a_panel_bytes;
+                    auto local             = cfg;
+                    local.shared_a_m_macro = 0;
+                    const double per_a =
+                        static_cast<double>(detail::CeilDivide(mc, cfg.m_thread)) * fixed.a_panel_bytes;
+                    const auto eval = EvaluateNone(local, mb, nb, slab, a_tile_bytes, b_tile_bytes, per_a, per_b_bytes,
+                                                   for_k_compare, nm ? 1 : 0, true);
+                    cost += static_cast<double>(count) * eval.cost;
+                }
+                if (cost < best.cost) {
+                    best.cost      = cost;
+                    best.prefer_nm = nm;
+                    best.a_reuse   = DenseAReuseMode::SharedSlab;
+                }
+            }
+            const double barrier =
+                threads_ > cores_per_cl_ ? profile_.cross_cluster_barrier_sec : profile_.intra_cluster_barrier_sec;
+            best.cost += static_cast<double>(2 * macros - 1) * barrier;
+            return best;
+        }
         const int64_t m_blocks     = fixed.m_blocks;
         const int64_t n_blocks     = fixed.n_blocks;
         const int64_t per_m_blocks = detail::CeilDivide(m_blocks, cfg.m_thread);
@@ -135,6 +187,15 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
                                           PlaceDenseStorage(a_tile_bytes, b_tile_bytes, metadata, tcm_size_, core_arch_id_);
         const bool    a_in_tcm      = placement.a_offset >= 0;
         const bool    b_in_tcm      = placement.b_offset >= 0;
+        const bool    want_shared_a =
+            cfg.a_reuse == DenseAReuseMode::SharedFull || cfg.a_reuse == DenseAReuseMode::SharedSlab;
+        // Extending full-M None sharing beyond its legacy limit must not multiply a
+        // full-M DDR fallback buffer by every worker. Tiled sharing bounds that scratch
+        // by the slab; full-M sharing is admitted only when its A tile fits hardware TCM.
+        if (!tiled_slab && want_shared_a && fixed.total_a_bytes > kDensePackedACacheBudget &&
+            profile_.has_hardware_tcm && !a_in_tcm) {
+            return {};
+        }
 
         const double total_a_bytes = fixed.total_a_bytes;
         const double total_b_bytes = fixed.total_b_bytes;
@@ -143,7 +204,7 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
         const double  ddr_bw        = ddr_bw_;
         const double  tcm_bw        = tcm_bw_;
         const double  cluster_l2_bw = cluster_l2_bw_;
-        const double  pack_bw       = pack_bw_;
+        const double  pack_bw       = pack_bw_ * (options_.pack_row_aliasing ? kAliasPackBwScale : 1.0);
         const int64_t cores_per_cl  = cores_per_cl_;
         const int64_t l2_usable     = l2_usable_;
         const double  non_tcm_rate  = non_tcm_rate_;
@@ -155,11 +216,9 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
         const int64_t m_per_cl   = std::min(active_m, cores_per_cl);
         const int64_t n_per_cl   = std::max<int64_t>(1, std::min(active_n, cores_per_cl / m_per_cl));
         const int64_t clusters_m = detail::CeilDivide(active_m, m_per_cl);
-        const bool    shared_a   = options_.allow_shared_packed_a && active_n > 1;
+        const bool    shared_a   = want_shared_a && active_n > 1;
         const double  a_rep =
             shared_a ? (1.0 + kSharedAReplication * static_cast<double>(active_n - 1)) : static_cast<double>(active_n);
-        const double b_rep =
-            static_cast<double>(clusters_m) + kClusterL2BSkew * static_cast<double>(active_m - clusters_m);
 
         const bool    a_in_hw_tcm   = profile_.has_hardware_tcm && a_in_tcm;
         const bool    b_in_hw_tcm   = profile_.has_hardware_tcm && b_in_tcm;
@@ -208,7 +267,7 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
 
         Evaluation best;
         for (const bool nm : { false, true }) {
-            if (nm && !allow_nm) {
+            if ((nm && !allow_nm) || (forced_order >= 0 && nm != (forced_order == 1))) {
                 continue;
             }
             int64_t extra_a_tcm_copies = 0;
@@ -251,9 +310,49 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
             const double pack_a_time = (shared_a ? (total_a_bytes / static_cast<double>(threads_)) :
                                                    (per_a_bytes * static_cast<double>(pack_a_passes))) /
                                        pack_bw;
-            const double dram_bytes = total_a_bytes * a_rep * static_cast<double>(a_dram_passes) +
-                                      total_b_bytes * b_rep * static_cast<double>(b_dram_passes) +
-                                      outloop_im2col_bytes + cache_dram_bytes;
+            double b_repetitions =
+                EffectiveBRep(active_m, clusters_m, per_b_bytes, b_dram_passes, fixed.full_a_bytes) * b_dram_passes;
+            double a_repetitions = static_cast<double>(a_dram_passes);
+            if (tiled_slab) {
+                b_repetitions = 0.0;
+                a_repetitions = 0.0;
+                for (int64_t u = 0; u < active_m; ++u) {
+                    const int64_t blocks = std::min(per_m_blocks, m_blocks - u * per_m_blocks);
+                    const int64_t loops  = detail::CeilDivide(Multiply(blocks, mb), cfg.m_tile);
+                    const int64_t bp =
+                        (nm ? ((loops == 1 || b_fits_l2) ? 1 : loops) : ((n_loops == 1 && b_fits_l2) ? 1 : loops)) *
+                        inner_b_mult;
+                    const double weight =
+                        EffectiveBRep(u + 1, detail::CeilDivide(u + 1, cores_per_cl), per_b_bytes, bp,
+                                      fixed.full_a_bytes) -
+                        EffectiveBRep(u, detail::CeilDivide(u, cores_per_cl), per_b_bytes, bp, fixed.full_a_bytes);
+                    b_repetitions += weight * bp;
+                    const int64_t ap =
+                        (nm ? ((loops == 1 && a_fits_l2) ? 1 : n_loops) : ((n_loops == 1 || a_fits_l2) ? 1 : n_loops)) *
+                        inner_a_mult;
+                    a_repetitions += static_cast<double>(blocks) / m_blocks * ap;
+                }
+            }
+            // Full-M sharing above the legacy 4 MiB limit must pay the same raw read,
+            // packed write and pack barrier as K-chunked sharing. Preserve legacy None pricing below it.
+            const bool    price_full_shared = shared_a && !tiled_slab && total_a_bytes > kDensePackedACacheBudget;
+            const int64_t shared_l2         = tiled_slab ? l2_usable : Multiply(l2_usable, active_clusters);
+            const bool    shared_in_l2      = total_a_bytes <= static_cast<double>(shared_l2);
+            const bool    slab_read_in_l2 =
+                tiled_slab && shared_in_l2 &&
+                ((b_in_hw_tcm && n_loops == 1) ||
+                 total_a_bytes + static_cast<double>(distinct_b) * per_b_bytes <= static_cast<double>(l2_usable));
+            const double slab_read_ddr_frac =
+                !slab_read_in_l2 ? 1.0 :
+                                   static_cast<double>(active_clusters - 1) / static_cast<double>(active_clusters);
+            const double shared_write =
+                (tiled_slab || price_full_shared) ? total_a_bytes + (shared_in_l2 ? 0.0 : total_a_bytes) : 0.0;
+            const double shared_barrier = price_full_shared ?
+                                              (threads_ > cores_per_cl ? profile_.cross_cluster_barrier_sec :
+                                                                         profile_.intra_cluster_barrier_sec) :
+                                              0.0;
+            const double dram_bytes     = shared_write + total_a_bytes * a_rep * a_repetitions * slab_read_ddr_frac +
+                                      total_b_bytes * b_repetitions + outloop_im2col_bytes + cache_dram_bytes;
             const double dram_time = dram_bytes / eff_ddr_bw + outloop_im2col_l2_time;
 
             double mem_time = dram_time;
@@ -263,6 +362,10 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
                     total_a_bytes * static_cast<double>(active_n) * static_cast<double>(a_l2_passes) +
                     total_b_bytes * static_cast<double>(active_m) * static_cast<double>(b_l2_passes);
                 mem_time = std::max(dram_time, l2_bytes / agg_l2_bw);
+            } else if (slab_read_in_l2) {
+                const double agg_l2_bw    = cluster_l2_bw * static_cast<double>(active_clusters);
+                const double slab_l2_time = (total_a_bytes * (1.0 + a_rep * a_repetitions)) / std::max(1.0, agg_l2_bw);
+                mem_time                  = std::max(dram_time, slab_l2_time);
             }
 
             double tcm_time     = 0.0;
@@ -294,10 +397,14 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
 
             const double roofline = std::max(compute_time, mem_time) +
                                     kSecondaryRoofline * std::min(compute_time, mem_time) + pack_a_time +
-                                    im2col_extra_time + tcm_time;
+                                    im2col_extra_time + tcm_time + shared_barrier;
             if (roofline < best.cost) {
                 best.cost      = roofline;
                 best.prefer_nm = nm;
+                best.a_reuse   = tiled_slab          ? DenseAReuseMode::SharedSlab :
+                                 shared_a            ? DenseAReuseMode::SharedFull :
+                                 (nm && use_a_cache) ? DenseAReuseMode::WorkerTile :
+                                                       DenseAReuseMode::None;
             }
         }
 
@@ -327,8 +434,11 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
         const int64_t n_blocks = fixed.n_blocks;
         const int64_t k_blocks = fixed.k_blocks;
         const int64_t split_k  = std::max<int64_t>(1, cfg.split_k);
-        const int64_t macro_mc =
-            (split_k > 1 && cfg.m_macro > 0) ? std::min(m_blocks, detail::CeilDivide(cfg.m_macro, mb)) : m_blocks;
+        const int64_t macro_mc = (split_k > 1 && cfg.m_macro > 0) ?
+                                     std::min(m_blocks, detail::CeilDivide(cfg.m_macro, mb)) :
+                                 (split_k == 1 && cfg.shared_a_m_macro > 0) ?
+                                     std::min(m_blocks, detail::CeilDivide(cfg.shared_a_m_macro, mb)) :
+                                     m_blocks;
         const int64_t macro_nc =
             (split_k > 1 && cfg.n_macro > 0) ? std::min(n_blocks, detail::CeilDivide(cfg.n_macro, nb)) : n_blocks;
         const int64_t m_macros         = detail::CeilDivide(m_blocks, macro_mc);
@@ -358,6 +468,9 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
                                 detail::CeilDivide(Multiply(detail::CeilDivide(tail_mc, cfg.m_thread), mb), cfg.m_tile);
         const int64_t n_loops = Multiply(n_macros - 1, n_loops_mac) +
                                 detail::CeilDivide(Multiply(detail::CeilDivide(tail_nc, cfg.n_thread), nb), cfg.n_tile);
+        if (cfg.shared_a_m_macro > 0) {
+            per_a_bytes = static_cast<double>(tile_a_to_tcm_size_(per_m, per_k));
+        }
         const int64_t m_panels = detail::CeilDivide(cfg.m_tile, mb);
         const int64_t n_panels = detail::CeilDivide(cfg.n_tile, nb);
 
@@ -380,7 +493,7 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
         const double  tcm_bw        = tcm_bw_;
         const double  l2_bw         = l2_bw_;
         const double  cluster_l2_bw = cluster_l2_bw_;
-        const double  pack_bw       = pack_bw_;
+        const double  pack_bw       = pack_bw_ * (options_.pack_row_aliasing ? kAliasPackBwScale : 1.0);
         const int64_t cores_per_cl  = cores_per_cl_;
         const int64_t l2_usable     = l2_usable_;
         const double  non_tcm_rate  = non_tcm_rate_;
@@ -398,8 +511,6 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
         const int64_t k_per_cl   = std::max<int64_t>(1, std::min(active_k, cores_per_cl / (m_per_cl * n_per_cl)));
         const int64_t clusters_m = detail::CeilDivide(active_m, m_per_cl);
         const double  a_rep      = static_cast<double>(active_n);
-        const double  b_rep =
-            static_cast<double>(clusters_m) + kClusterL2BSkew * static_cast<double>(active_m - clusters_m);
 
         const bool    a_in_hw_tcm   = profile_.has_hardware_tcm && a_in_tcm;
         const bool    b_in_hw_tcm   = profile_.has_hardware_tcm && b_in_tcm;
@@ -544,22 +655,74 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
         const double  tie_cost   = static_cast<double>(m_loops * n_loops) * kLoopLaunchTieSec +
                                 static_cast<double>(unused_tcm) * kUnusedTcmTieSec;
 
-        // Compete on-the-fly K-slice packing (`use_shared_a == false`) against full-K
-        // pre-packed shared A (`use_shared_a == true`, when enabled by the dispatcher).
+        double b_dram_repetitions =
+            EffectiveBRep(active_m, clusters_m, per_b_bytes, b_dram_passes, total_a_bytes) * b_dram_passes;
+        double shared_a_dram_passes = static_cast<double>(a_dram_passes);
+        if (cfg.shared_a_m_macro > 0) {
+            b_dram_repetitions   = 0.0;
+            shared_a_dram_passes = 0.0;
+            for (const bool tail : { false, true }) {
+                const int64_t count     = tail ? 1 : m_macros - 1;
+                const int64_t mc        = tail ? tail_mc : macro_mc;
+                const int64_t per_mc    = detail::CeilDivide(mc, cfg.m_thread);
+                const int64_t workers_m = detail::CeilDivide(mc, per_mc);
+                // Match GetDenseMacroWorkerRange's ceil-sized chunks, including idle tail workers.
+                for (int64_t u = 0; u < workers_m; ++u) {
+                    const int64_t rows            = Multiply(std::min(per_mc, mc - u * per_mc), mb);
+                    const int64_t loops           = detail::CeilDivide(rows, cfg.m_tile);
+                    const double  worker_a        = static_cast<double>(tile_a_to_tcm_size_(rows, per_k));
+                    const bool    b_resident      = per_b_bytes + worker_a / loops <= b_l2_budget;
+                    const int64_t passes          = ((loops == 1 || b_resident) ? 1 : loops) * inner_b_mult;
+                    const int64_t clusters_before = detail::CeilDivide(u, cores_per_cl);
+                    const int64_t clusters_after  = detail::CeilDivide(u + 1, cores_per_cl);
+                    const double  weight = EffectiveBRep(u + 1, clusters_after, per_b_bytes, passes, total_a_bytes) -
+                                          EffectiveBRep(u, clusters_before, per_b_bytes, passes, total_a_bytes);
+                    b_dram_repetitions += static_cast<double>(count) * weight * passes;
+                    const bool a_resident = worker_a + b_stream_per_n_loop <= a_l2_budget;
+                    shared_a_dram_passes += static_cast<double>(count * rows) / (m_blocks * mb) *
+                                            ((n_loops == 1 || a_resident) ? 1 : n_loops) * inner_a_mult;
+                }
+            }
+        }
+        // Compete on-the-fly K-slice packing (`DenseAReuseMode::None`) against full-K
+        // pre-packed A reuse (`SharedFull` / `SharedSlab` / `WorkerTile`).
         // Avoid enabling shared-A K-chunking on low-FLOP RVV FP32 hardware-TCM targets
         // where full-K `None` already hides B DDR traffic behind the FMA pipeline.
-        const bool can_use_shared_a = options_.allow_k_shared_packed_a && !options_.with_im2col &&
-                                      !(profile_.has_hardware_tcm && options_.element_bytes >= 4);
-        Evaluation best;
-        for (const bool use_sh_a : { false, true }) {
-            if (use_sh_a && !can_use_shared_a) {
-                continue;
+        const bool    fp32_hw_tcm_skip    = profile_.has_hardware_tcm && options_.element_bytes >= 4;
+        const int64_t a_row               = tile_a_to_tcm_size_(mb, k_);
+        const int64_t tile_a_full_k_bytes = tile_a_to_tcm_size_(cfg.m_tile, k_);
+        // Replace already-eligible full-A sharing with a bounded private tile on single-N grids.
+        // Outside that eligibility, only add caching for full-A pressure or alias-safe packing.
+        const bool    tile_cache_benefit  = total_a_bytes > options_.shared_a_budget || options_.pack_row_aliasing;
+        const bool    can_worker_tile =
+            !options_.with_im2col && !fp32_hw_tcm_skip && cfg.shared_a_m_macro == 0 && active_n == 1 && split_k == 1 &&
+            options_.allow_a_tile_cache && tile_a_full_k_bytes <= options_.shared_a_budget / threads_ &&
+            ((options_.allow_k_shared_packed_a && total_a_bytes <= options_.shared_a_budget) || tile_cache_benefit);
+        const bool shared_budget_ok = macro_mc <= options_.shared_a_budget / std::max<int64_t>(1, a_row);
+        const bool can_shared_a     = !options_.with_im2col && !fp32_hw_tcm_skip && options_.allow_k_shared_packed_a &&
+                                  shared_budget_ok && (active_n > 1 || split_k > 1 || !options_.allow_a_tile_cache);
+        std::array<DenseAReuseMode, 2> reuse_modes{};
+        size_t                         reuse_count = 0;
+        if (cfg.shared_a_m_macro > 0) {
+            if (can_shared_a && active_n > 1 && split_k == 1) {
+                reuse_modes[reuse_count++] = DenseAReuseMode::SharedSlab;
             }
-            double pack_a_time  = 0.0;
-            double a_copy_time  = 0.0;
-            double sh_barrier   = 0.0;
-            double a_dram_bytes = 0.0;
-            if (!use_sh_a) {
+        } else {
+            reuse_modes[reuse_count++] = DenseAReuseMode::None;
+            if (can_worker_tile) {
+                reuse_modes[reuse_count++] = DenseAReuseMode::WorkerTile;
+            } else if (can_shared_a) {
+                reuse_modes[reuse_count++] = DenseAReuseMode::SharedFull;
+            }
+        }
+        Evaluation best;
+        for (size_t r = 0; r < reuse_count; ++r) {
+            const DenseAReuseMode reuse_mode   = reuse_modes[r];
+            double                pack_a_time  = 0.0;
+            double                a_copy_time  = 0.0;
+            double                sh_barrier   = 0.0;
+            double                a_dram_bytes = 0.0;
+            if (reuse_mode == DenseAReuseMode::None) {
                 const double eff_pack_bw = options_.fused_im2col_kslice ?
                                                (0.42 * pack_bw / std::sqrt(static_cast<double>(active_k))) :
                                                ((k_tile < k_) ? (0.65 * pack_bw) : pack_bw);
@@ -571,25 +734,38 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
                     a_dram_bytes += 2.0 * total_a_bytes * a_rep * static_cast<double>(n_loops);
                 }
             } else {
-                const bool needs_sync = (active_n > 1 || split_k > 1);
+                const bool needs_sync = reuse_mode != DenseAReuseMode::WorkerTile && (active_n > 1 || split_k > 1);
                 pack_a_time           = (needs_sync ? (total_a_bytes / static_cast<double>(threads_)) : per_a_bytes) /
                               std::max(1.0, pack_bw);
                 if (a_in_hw_tcm) {
                     a_copy_time = (per_a_bytes * static_cast<double>(n_loops)) / std::max(1.0, tcm_bw);
                 }
                 if (needs_sync) {
-                    sh_barrier = barrier_sec;
+                    sh_barrier = static_cast<double>(split_k > 1 ? m_macros : 2 * m_macros - 1) * barrier_sec;
                 }
-                const bool   sh_a_in_l2 = total_a_bytes <= static_cast<double>(Multiply(l2_usable, active_clusters));
+                const double  sh_working_set = needs_sync ? static_cast<double>(macro_mc) * a_row :
+                                                            static_cast<double>(tile_a_full_k_bytes) * distinct_cl;
+                const int64_t sh_l2_budget   = (needs_sync && reuse_mode == DenseAReuseMode::SharedFull) ?
+                                                   Multiply(l2_usable, active_clusters) :
+                                                   l2_usable;
+                const bool    sh_a_in_l2     = sh_working_set <= static_cast<double>(sh_l2_budget);
+                const bool    slab_read_in_l2 =
+                    reuse_mode == DenseAReuseMode::SharedSlab && sh_a_in_l2 &&
+                    ((b_in_hw_tcm && n_loops == 1 && m_loops_mac == 1) ||
+                     sh_working_set + static_cast<double>(distinct_b) * per_b_bytes <= static_cast<double>(l2_usable));
+                const double slab_read_ddr_frac =
+                    !slab_read_in_l2 ? 1.0 :
+                                       static_cast<double>(active_clusters - 1) / static_cast<double>(active_clusters);
                 const double a_sh_rep =
                     needs_sync ? (1.0 + kSharedAReplication * static_cast<double>(active_n - 1)) : 1.0;
-                // Read raw A once + write packed shared A (if > L2) + read packed A per N-loop.
+                // Read raw A once + write packed shared A (if > L2) + read packed A per N-loop
+                // (discounted from DDR when an L2-resident slab stays in cluster L2).
                 a_dram_bytes = total_a_bytes + (sh_a_in_l2 ? 0.0 : total_a_bytes) +
-                               total_a_bytes * a_sh_rep * static_cast<double>(a_dram_passes);
+                               total_a_bytes * a_sh_rep * shared_a_dram_passes * slab_read_ddr_frac;
             }
 
-            const double dram_bytes = a_dram_bytes + total_b_bytes * b_rep * static_cast<double>(b_dram_passes) +
-                                      outloop_im2col_bytes + acc_dram_bytes;
+            const double dram_bytes =
+                a_dram_bytes + total_b_bytes * b_dram_repetitions + outloop_im2col_bytes + acc_dram_bytes;
             const double dram_time = dram_bytes / eff_ddr_bw;
 
             double mem_time = dram_time;
@@ -599,15 +775,22 @@ struct MatMulTileAnalysis::MatMulTileAnalysisImpl {
                     total_a_bytes * static_cast<double>(active_n) * static_cast<double>(a_l2_passes) +
                     total_b_bytes * static_cast<double>(active_m) * static_cast<double>(b_l2_passes);
                 mem_time = std::max(dram_time, l2_bytes / agg_l2_bw);
+            } else if (reuse_mode == DenseAReuseMode::SharedSlab &&
+                       static_cast<double>(macro_mc) * a_row <= static_cast<double>(l2_usable)) {
+                const double agg_l2_bw = cluster_l2_bw * static_cast<double>(active_clusters);
+                const double a_sh_rep  = 1.0 + kSharedAReplication * static_cast<double>(active_n - 1);
+                const double slab_l2_time =
+                    (total_a_bytes * (1.0 + a_sh_rep * shared_a_dram_passes)) / std::max(1.0, agg_l2_bw);
+                mem_time = std::max(dram_time, slab_l2_time);
             }
 
             const double total_cost =
                 std::max(compute_time, mem_time) + kSecondaryRoofline * std::min(compute_time, mem_time) + pack_a_time +
                 base_tcm_time + a_copy_time + sh_barrier + acc_time + dispatch_time + splitk_phase2_cost + tie_cost;
             if (total_cost < best.cost) {
-                best.cost         = total_cost;
-                best.prefer_nm    = false;
-                best.use_shared_a = use_sh_a;
+                best.cost      = total_cost;
+                best.prefer_nm = false;
+                best.a_reuse   = reuse_mode;
             }
         }
         return best;
@@ -785,16 +968,71 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
         return cache.back().second;
     };
 
+    const double total_a_bytes = static_cast<double>(impl_->tile_a_to_tcm_size_(Multiply(m_blocks, mb), k_));
     const MatMulTileAnalysisImpl::NoneFixed none_fixed{
         m_blocks,
         n_blocks,
         impl_->tile_a_to_tcm_size_(mb, k_),
         impl_->tile_b_to_tcm_size_(nb, k_),
-        static_cast<double>(impl_->tile_a_to_tcm_size_(Multiply(m_blocks, mb), k_)),
+        total_a_bytes,
         static_cast<double>(impl_->tile_b_to_tcm_size_(Multiply(n_blocks, nb), k_)),
+        total_a_bytes,
     };
     const MatMulTileAnalysisImpl::KChunkFixed kchunk_fixed{
         k_align, m_blocks, n_blocks, k_blocks, none_fixed.total_a_bytes, none_fixed.total_b_bytes,
+    };
+
+    auto collect_m_macros = [&](int64_t mt, int64_t nt) {
+        std::vector<int64_t> macros;
+        // Preserve legacy <= 4 MiB schedules verbatim; consider slab tiling only once
+        // full A exceeds the legacy 4 MiB limit (or a smaller configured shared budget).
+        const int64_t        slab_trigger_bytes = std::min(impl_->options_.shared_a_budget, kDensePackedACacheBudget);
+        if (!impl_->options_.allow_tiled_shared_a || nt <= 1 || n_blocks <= 1 ||
+            (impl_->profile_.has_hardware_tcm && impl_->options_.element_bytes >= 4) ||
+            none_fixed.total_a_bytes <= static_cast<double>(slab_trigger_bytes)) {
+            return macros;
+        }
+        const int64_t panel_bytes      = std::max<int64_t>(1, none_fixed.a_panel_bytes);
+        // Distinguish hard workspace budget from single-cluster effective L2 residency target.
+        const int64_t workspace_cap_mc = std::min(m_blocks, impl_->options_.shared_a_budget / panel_bytes);
+        if (workspace_cap_mc <= 0) {
+            return macros;
+        }
+        auto push = [&](int64_t mc) {
+            if (mc > 0 && mc <= workspace_cap_mc && mc < m_blocks) {
+                macros.push_back(Multiply(mc, mb));
+            }
+        };
+        auto align_mt = [&](int64_t mc) {
+            return mc >= mt ? (mc / mt) * mt : mc;
+        };
+        // 1. Workspace-bounded slabs when full A exceeds the shared workspace cap.
+        if (workspace_cap_mc < m_blocks) {
+            push(align_mt(workspace_cap_mc));
+            const int64_t n_min = detail::CeilDivide(m_blocks, workspace_cap_mc);
+            for (const int64_t count : { n_min, n_min + 1 }) {
+                push(Multiply(detail::CeilDivide(detail::CeilDivide(m_blocks, count), mt), mt));
+            }
+            push(((workspace_cap_mc / 2) / mt) * mt);
+        }
+        // 2. Effective L2 residency candidates (competed via cost model; never forced
+        //    when extra B sweeps or slab barriers outweigh packed-A writeback savings).
+        const int64_t l2_target_mc = std::min(workspace_cap_mc, impl_->l2_usable_ / panel_bytes);
+        if (l2_target_mc > 0 && l2_target_mc < m_blocks) {
+            const int64_t mc_l2 = align_mt(l2_target_mc);
+            push(mc_l2);
+            push(align_mt(l2_target_mc / 2));
+            if (mc_l2 > 0) {
+                const int64_t l2_slabs  = detail::CeilDivide(m_blocks, mc_l2);
+                const int64_t mc_l2_bal = Multiply(detail::CeilDivide(detail::CeilDivide(m_blocks, l2_slabs), mt), mt);
+                if (mc_l2_bal <= l2_target_mc) {
+                    push(mc_l2_bal);
+                }
+            }
+        }
+        std::sort(macros.begin(), macros.end());
+        macros.erase(std::unique(macros.begin(), macros.end()), macros.end());
+        return macros;
     };
 
     // 1. Evaluate Baseline `None` mode (full-K, split_k = 1).
@@ -809,58 +1047,112 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
     best_none_cfg.split_k              = 1;
     best_none_cfg.k_mode               = DenseKMode::None;
 
+    double           best_tiled_none_cost = std::numeric_limits<double>::infinity();
+    MatMulTileConfig best_tiled_none_cfg  = best_none_cfg;
+
     std::vector<int64_t> a_tile_bytes_buf, b_tile_bytes_buf;
     std::vector<double>  per_a_bytes_buf, per_b_bytes_buf;
 
     for (const auto & [mt, nt] : grids) {
-        const int64_t per_m   = Multiply(detail::CeilDivide(m_blocks, mt), mb);
-        const int64_t per_n   = Multiply(detail::CeilDivide(n_blocks, nt), nb);
-        const auto &  m_cands = get_cached_tiles(a_cands_cache, mb, per_m, k_, impl_->tile_a_to_tcm_size_);
-        const auto &  n_cands = get_cached_tiles(b_cands_cache, nb, per_n, k_, impl_->tile_b_to_tcm_size_);
-        a_tile_bytes_buf.resize(m_cands.size());
-        per_a_bytes_buf.resize(m_cands.size());
-        for (size_t i = 0; i < m_cands.size(); ++i) {
-            const int64_t mi      = m_cands[i];
-            const int64_t m_loops = detail::CeilDivide(per_m, mi);
-            const int64_t tail_m  = per_m - (m_loops - 1) * mi;
-            const int64_t ab      = impl_->tile_a_to_tcm_size_(mi, k_);
-            a_tile_bytes_buf[i]   = ab;
-            per_a_bytes_buf[i]    = static_cast<double>(m_loops - 1) * static_cast<double>(ab) +
-                                 static_cast<double>(tail_m == mi ? ab : impl_->tile_a_to_tcm_size_(tail_m, k_));
-        }
-        b_tile_bytes_buf.resize(n_cands.size());
-        per_b_bytes_buf.resize(n_cands.size());
-        for (size_t j = 0; j < n_cands.size(); ++j) {
-            const int64_t ni      = n_cands[j];
-            const int64_t n_loops = detail::CeilDivide(per_n, ni);
-            const int64_t tail_n  = per_n - (n_loops - 1) * ni;
-            const int64_t bb      = impl_->tile_b_to_tcm_size_(ni, k_);
-            b_tile_bytes_buf[j]   = bb;
-            per_b_bytes_buf[j]    = static_cast<double>(n_loops - 1) * static_cast<double>(bb) +
-                                 static_cast<double>(tail_n == ni ? bb : impl_->tile_b_to_tcm_size_(tail_n, k_));
-        }
-        for (size_t i = 0; i < m_cands.size(); ++i) {
+        auto macros = impl_->options_.allow_shared_packed_a ? collect_m_macros(mt, nt) : std::vector<int64_t>{};
+        macros.insert(macros.begin(), 0);
+        for (const int64_t macro : macros) {
+            const int64_t macro_mc = macro > 0 ? detail::CeilDivide(macro, mb) : m_blocks;
+            const int64_t per_m    = Multiply(detail::CeilDivide(macro_mc, mt), mb);
+            const int64_t per_n    = Multiply(detail::CeilDivide(n_blocks, nt), nb);
+            const auto &  m_cands  = get_cached_tiles(a_cands_cache, mb, per_m, k_, impl_->tile_a_to_tcm_size_);
+            const auto &  n_cands  = get_cached_tiles(b_cands_cache, nb, per_n, k_, impl_->tile_b_to_tcm_size_);
+            a_tile_bytes_buf.resize(m_cands.size());
+            per_a_bytes_buf.resize(m_cands.size());
+            for (size_t i = 0; i < m_cands.size(); ++i) {
+                const int64_t mi      = m_cands[i];
+                const int64_t m_loops = detail::CeilDivide(per_m, mi);
+                const int64_t tail_m  = per_m - (m_loops - 1) * mi;
+                const int64_t ab      = impl_->tile_a_to_tcm_size_(mi, k_);
+                a_tile_bytes_buf[i]   = ab;
+                per_a_bytes_buf[i]    = static_cast<double>(m_loops - 1) * static_cast<double>(ab) +
+                                     static_cast<double>(tail_m == mi ? ab : impl_->tile_a_to_tcm_size_(tail_m, k_));
+            }
+            b_tile_bytes_buf.resize(n_cands.size());
+            per_b_bytes_buf.resize(n_cands.size());
             for (size_t j = 0; j < n_cands.size(); ++j) {
-                MatMulTileConfig cand{ m_cands[i], n_cands[j], k_, mt, nt, 1, DenseKMode::None, false };
-                const auto       eval = impl_->EvaluateNone(cand, mb, nb, none_fixed, a_tile_bytes_buf[i],
-                                                            b_tile_bytes_buf[j], per_a_bytes_buf[i], per_b_bytes_buf[j]);
-                if (!found_none || eval.cost < best_none_cost) {
-                    found_none              = true;
-                    best_none_cost          = eval.cost;
-                    best_none_a_bytes       = a_tile_bytes_buf[i];
-                    best_none_b_bytes       = b_tile_bytes_buf[j];
-                    best_none_per_a         = per_a_bytes_buf[i];
-                    best_none_per_b         = per_b_bytes_buf[j];
-                    best_none_cfg           = cand;
-                    best_none_cfg.prefer_nm = eval.prefer_nm;
+                const int64_t ni      = n_cands[j];
+                const int64_t n_loops = detail::CeilDivide(per_n, ni);
+                const int64_t tail_n  = per_n - (n_loops - 1) * ni;
+                const int64_t bb      = impl_->tile_b_to_tcm_size_(ni, k_);
+                b_tile_bytes_buf[j]   = bb;
+                per_b_bytes_buf[j]    = static_cast<double>(n_loops - 1) * static_cast<double>(bb) +
+                                     static_cast<double>(tail_n == ni ? bb : impl_->tile_b_to_tcm_size_(tail_n, k_));
+            }
+            for (size_t i = 0; i < m_cands.size(); ++i) {
+                for (size_t j = 0; j < n_cands.size(); ++j) {
+                    const bool can_full_shared = macro == 0 && impl_->options_.allow_shared_packed_a && nt > 1 &&
+                                                 none_fixed.total_a_bytes <= impl_->options_.shared_a_budget;
+                    std::array<DenseAReuseMode, 2> reuse_modes{};
+                    size_t                         reuse_count = 0;
+                    if (macro > 0) {
+                        reuse_modes[reuse_count++] = DenseAReuseMode::SharedSlab;
+                    } else if (can_full_shared) {
+                        // Legacy <= 4 MiB workloads keep their exact shared-A None path;
+                        // above 4 MiB, compete private None against full-M SharedFull so
+                        // valid non-shared 2D schedules stay eligible when A spills TCM.
+                        if (none_fixed.total_a_bytes > kDensePackedACacheBudget) {
+                            reuse_modes[reuse_count++] = DenseAReuseMode::None;
+                        }
+                        reuse_modes[reuse_count++] = DenseAReuseMode::SharedFull;
+                    } else {
+                        reuse_modes[reuse_count++] = DenseAReuseMode::None;
+                    }
+                    for (size_t r = 0; r < reuse_count; ++r) {
+                        MatMulTileConfig cand{ m_cands[i], n_cands[j], k_, mt, nt, 1, DenseKMode::None, false };
+                        cand.a_reuse          = reuse_modes[r];
+                        cand.shared_a_m_macro = macro;
+                        const auto eval =
+                            impl_->EvaluateNone(cand, mb, nb, none_fixed, a_tile_bytes_buf[i], b_tile_bytes_buf[j],
+                                                per_a_bytes_buf[i], per_b_bytes_buf[j]);
+                        if (macro > 0) {
+                            if (eval.cost < best_tiled_none_cost) {
+                                best_tiled_none_cost          = eval.cost;
+                                best_tiled_none_cfg           = cand;
+                                best_tiled_none_cfg.prefer_nm = eval.prefer_nm;
+                                best_tiled_none_cfg.a_reuse   = eval.a_reuse;
+                            }
+                            continue;
+                        }
+                        if (!found_none || eval.cost < best_none_cost) {
+                            found_none              = true;
+                            best_none_cost          = eval.cost;
+                            best_none_a_bytes       = a_tile_bytes_buf[i];
+                            best_none_b_bytes       = b_tile_bytes_buf[j];
+                            best_none_per_a         = per_a_bytes_buf[i];
+                            best_none_per_b         = per_b_bytes_buf[j];
+                            best_none_cfg           = cand;
+                            best_none_cfg.prefer_nm = eval.prefer_nm;
+                            best_none_cfg.a_reuse   = eval.a_reuse;
+                        }
+                    }
                 }
             }
         }
     }
 
-    bool             found_k     = false;
-    double           best_k_cost = std::numeric_limits<double>::infinity();
-    MatMulTileConfig best_k_cfg  = best_none_cfg;
+    if (best_tiled_none_cost < kTiledSharedAHysteresis * best_none_cost) {
+        best_none_cost    = best_tiled_none_cost;
+        best_none_cfg     = best_tiled_none_cfg;
+        found_none        = true;
+        best_none_a_bytes = impl_->tile_a_to_tcm_size_(best_none_cfg.m_tile, k_);
+        best_none_b_bytes = impl_->tile_b_to_tcm_size_(best_none_cfg.n_tile, k_);
+        best_none_per_a   = static_cast<double>(
+            impl_->tile_a_to_tcm_size_(Multiply(detail::CeilDivide(m_blocks, best_none_cfg.m_thread), mb), k_));
+        best_none_per_b = static_cast<double>(
+            impl_->tile_b_to_tcm_size_(Multiply(detail::CeilDivide(n_blocks, best_none_cfg.n_thread), nb), k_));
+    }
+
+    bool             found_k           = false;
+    double           best_k_cost       = std::numeric_limits<double>::infinity();
+    MatMulTileConfig best_k_cfg        = best_none_cfg;
+    double           best_tiled_k_cost = std::numeric_limits<double>::infinity();
+    MatMulTileConfig best_tiled_k_cfg  = best_none_cfg;
 
     auto collect_k_tiles = [&](int64_t k_limit, bool include_full) {
         std::vector<int64_t> ks;
@@ -886,9 +1178,11 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
     };
 
     auto eval_k_grid = [&](int64_t mt, int64_t nt, int64_t sk, DenseKMode mode, int64_t per_k,
-                           const std::vector<int64_t> & k_cands, int64_t m_macro = 0, int64_t n_macro = 0) {
-        const int64_t macro_mc =
-            (sk > 1 && m_macro > 0) ? std::min(m_blocks, detail::CeilDivide(m_macro, mb)) : m_blocks;
+                           const std::vector<int64_t> & k_cands, int64_t m_macro = 0, int64_t n_macro = 0,
+                           int64_t shared_a_m_macro = 0) {
+        const int64_t macro_mc = (sk > 1 && m_macro > 0) ?
+                                     std::min(m_blocks, detail::CeilDivide(m_macro, mb)) :
+                                     (shared_a_m_macro > 0 ? detail::CeilDivide(shared_a_m_macro, mb) : m_blocks);
         const int64_t macro_nc =
             (sk > 1 && n_macro > 0) ? std::min(n_blocks, detail::CeilDivide(n_macro, nb)) : n_blocks;
         const int64_t per_m_cap = Multiply(detail::CeilDivide(macro_mc, mt), mb);
@@ -928,14 +1222,23 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
             for (size_t i = 0; i < m_cands.size(); ++i) {
                 for (size_t j = 0; j < n_cands.size(); ++j) {
                     MatMulTileConfig cand{ m_cands[i], n_cands[j], ki, mt, nt, sk, mode, false, m_macro, n_macro };
-                    const auto       eval =
+                    cand.shared_a_m_macro = shared_a_m_macro;
+                    const auto eval =
                         impl_->EvaluateKChunked(cand, mb, nb, kchunk_fixed, a_tile_bytes_buf[i], b_tile_bytes_buf[j],
                                                 a_chunk_panel_bytes, per_a_bytes_buf[i], per_b_bytes_buf[j]);
+                    if (shared_a_m_macro > 0) {
+                        if (eval.cost < best_tiled_k_cost) {
+                            best_tiled_k_cost        = eval.cost;
+                            best_tiled_k_cfg         = cand;
+                            best_tiled_k_cfg.a_reuse = eval.a_reuse;
+                        }
+                        continue;
+                    }
                     if (!found_k || eval.cost < best_k_cost) {
-                        found_k                 = true;
-                        best_k_cost             = eval.cost;
-                        best_k_cfg              = cand;
-                        best_k_cfg.use_shared_a = eval.use_shared_a;
+                        found_k            = true;
+                        best_k_cost        = eval.cost;
+                        best_k_cfg         = cand;
+                        best_k_cfg.a_reuse = eval.a_reuse;
                     }
                 }
             }
@@ -947,6 +1250,11 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
         const auto k_cands = collect_k_tiles(k_, /*include_full=*/false);
         for (const auto & [mt, nt] : grids) {
             eval_k_grid(mt, nt, 1, DenseKMode::SeqK, k_, k_cands);
+            if (impl_->options_.allow_k_shared_packed_a) {
+                for (const int64_t macro : collect_m_macros(mt, nt)) {
+                    eval_k_grid(mt, nt, 1, DenseKMode::SeqK, k_, k_cands, 0, 0, macro);
+                }
+            }
         }
     }
 
@@ -1083,6 +1391,12 @@ void MatMulTileAnalysis::BestTileConfig(MatMulTileConfig & tile_config) {
                 }
             }
         }
+    }
+
+    if (best_tiled_k_cost < kTiledSharedAHysteresis * best_k_cost) {
+        best_k_cost = best_tiled_k_cost;
+        best_k_cfg  = best_tiled_k_cfg;
+        found_k     = true;
     }
 
     // Apply 5% hysteresis against the apples-to-apples None comparison cost so

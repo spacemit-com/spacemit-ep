@@ -24,14 +24,15 @@ struct DenseScheduleCacheKey {
     int64_t  mb, nb, kb;
     int64_t  workers, shared_mem_bytes;
     uint64_t arch;
-    int64_t  acc_tile_bytes, split_k_partials_budget;
+    int64_t  acc_tile_bytes, split_k_partials_budget, shared_a_budget;
     uint16_t flags;
 
     bool operator==(const DenseScheduleCacheKey & o) const {
         return std::tie(m, n, k, groups, element_bytes, const_meta_bytes, mb, nb, kb, workers, shared_mem_bytes, arch,
-                        acc_tile_bytes, split_k_partials_budget, flags) ==
-               std::tie(o.m, o.n, o.k, o.groups, o.element_bytes, o.const_meta_bytes, o.mb, o.nb, o.kb, o.workers,
-                        o.shared_mem_bytes, o.arch, o.acc_tile_bytes, o.split_k_partials_budget, o.flags);
+                        acc_tile_bytes, split_k_partials_budget, shared_a_budget,
+                        flags) == std::tie(o.m, o.n, o.k, o.groups, o.element_bytes, o.const_meta_bytes, o.mb, o.nb,
+                                           o.kb, o.workers, o.shared_mem_bytes, o.arch, o.acc_tile_bytes,
+                                           o.split_k_partials_budget, o.shared_a_budget, o.flags);
     }
 };
 
@@ -262,7 +263,8 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
             (allow_a_cache ? 8u : 0u) | (k_enabled ? 16u : 0u) | (k_chunk.allow_seq_k ? 32u : 0u) |
             (k_chunk.allow_split_k ? 64u : 0u) | (k_chunk.fused_im2col_kslice ? 128u : 0u) |
             (k_chunk.need_b_scratch ? 256u : 0u) | (tiled_split_k ? 512u : 0u) |
-            (k_chunk.allow_shared_packed_a ? 1024u : 0u));
+            (k_chunk.allow_shared_packed_a ? 1024u : 0u) | (k_chunk.allow_tiled_shared_a ? 2048u : 0u) |
+            (k_chunk.allow_a_tile_cache ? 4096u : 0u) | (k_chunk.pack_row_aliasing ? 8192u : 0u));
         cache_key = { m,
                       n,
                       k,
@@ -277,6 +279,7 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
                       options.arch,
                       k_chunk.acc_tile_bytes,
                       k_chunk.split_k_partials_budget,
+                      k_chunk.shared_a_budget,
                       flags };
         DenseSchedule cached;
         if (GlobalDenseScheduleCache().Lookup(cache_key, cached)) {
@@ -290,6 +293,10 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
     analysis_options.allow_shared_packed_a   = allow_shared_packed_a && groups == 1;
     analysis_options.allow_k_shared_packed_a = k_enabled && k_chunk.allow_shared_packed_a && groups == 1;
     analysis_options.allow_a_cache           = allow_a_cache;
+    analysis_options.allow_tiled_shared_a    = k_chunk.allow_tiled_shared_a && groups == 1;
+    analysis_options.allow_a_tile_cache      = k_enabled && k_chunk.allow_a_tile_cache;
+    analysis_options.pack_row_aliasing       = k_chunk.pack_row_aliasing;
+    analysis_options.shared_a_budget         = std::max<int64_t>(0, k_chunk.shared_a_budget);
     analysis_options.allow_2d_grid           = !with_im2col;
     analysis_options.with_im2col             = with_im2col;
     analysis_options.allow_seq_k             = k_enabled && k_chunk.allow_seq_k;
@@ -336,41 +343,51 @@ DenseSchedule MakeDenseSchedule(int64_t                     m,
     const int64_t max_m_tiles = CeilDivide(per_m, p.m_tile);
     const int64_t n_loops     = CeilDivide(per_n, p.n_tile);
 
-    // Under SeqK/SplitK, disable per-worker a_cache_bytes, and allocate full-K
-    // shared_a_bytes only when the cost model explicitly selected shared A pre-packing.
-    if (p.k_mode == DenseKMode::None) {
-        if (allow_shared_packed_a && groups == 1 && active_n > 1) {
-            p.shared_a_bytes =
-                Align(Multiply(CeilDivide(m, config.mb), Multiply(Multiply(config.mb, k_aligned), element_bytes)));
-            p.a_cache_bytes = 0;
-        } else {
-            p.shared_a_bytes = 0;
-            p.a_cache_bytes  = (allow_a_cache && active_n == 1 && p.order == DenseLoopOrder::NM) ?
-                                   DensePackedACacheBytes(p.a_bytes, max_m_tiles, n_loops) :
-                                   0;
-        }
-    } else {
-        if (tile.use_shared_a && analysis_options.allow_k_shared_packed_a) {
-            p.shared_a_bytes =
-                Align(Multiply(CeilDivide(m, config.mb), Multiply(Multiply(config.mb, k_aligned), element_bytes)));
-        } else {
-            p.shared_a_bytes = 0;
-        }
-        p.a_cache_bytes = 0;
-    }
-
+    p.a_reuse           = tile.a_reuse;
+    const int64_t a_row = Multiply(Multiply(config.mb, k_aligned), element_bytes);
     if (p.k_mode == DenseKMode::SplitK) {
-        const int64_t total_mc  = CeilDivide(m, config.mb);
-        const int64_t total_nc  = CeilDivide(n, config.nb);
-        p.m_macro               = tile.m_macro > 0 && tile.m_macro < m ? tile.m_macro : m;
-        p.n_macro               = tile.n_macro > 0 && tile.n_macro < n ? tile.n_macro : n;
-        const int64_t macro_mc  = std::min(total_mc, CeilDivide(p.m_macro, config.mb));
-        const int64_t macro_nc  = std::min(total_nc, CeilDivide(p.n_macro, config.nb));
-        const int64_t n_macros  = Multiply(CeilDivide(total_mc, macro_mc), CeilDivide(total_nc, macro_nc));
+        const int64_t total_mc = CeilDivide(m, config.mb);
+        const int64_t total_nc = CeilDivide(n, config.nb);
+        p.m_macro              = tile.m_macro > 0 && tile.m_macro < m ? tile.m_macro : m;
+        p.n_macro              = tile.n_macro > 0 && tile.n_macro < n ? tile.n_macro : n;
+        const int64_t macro_mc = std::min(total_mc, CeilDivide(p.m_macro, config.mb));
+        const int64_t macro_nc = std::min(total_nc, CeilDivide(p.n_macro, config.nb));
+        const int64_t n_macros = Multiply(CeilDivide(total_mc, macro_mc), CeilDivide(total_nc, macro_nc));
+        if (p.a_reuse == DenseAReuseMode::SharedFull) {
+            p.shared_a_bytes = Align(Multiply(macro_mc, a_row));
+        } else {
+            p.a_reuse = DenseAReuseMode::None;
+        }
         p.partials_split_stride = Align(Multiply(Multiply(macro_mc, macro_nc), p.acc_tile_bytes));
         p.partials_buf_stride   = Multiply(p.split_k, p.partials_split_stride);
         p.partials_bytes        = Multiply(n_macros > 1 ? int64_t{ 2 } : int64_t{ 1 }, p.partials_buf_stride);
     } else {
+        switch (p.a_reuse) {
+            case DenseAReuseMode::SharedSlab:
+                p.shared_a_m_macro = tile.shared_a_m_macro > 0 && tile.shared_a_m_macro < m ? tile.shared_a_m_macro : 0;
+                p.shared_a_bytes =
+                    Align(Multiply(CeilDivide(p.shared_a_m_macro > 0 ? p.shared_a_m_macro : m, config.mb), a_row));
+                if (p.shared_a_m_macro == 0) {
+                    p.a_reuse = DenseAReuseMode::SharedFull;
+                }
+                break;
+            case DenseAReuseMode::SharedFull:
+                p.shared_a_bytes = Align(Multiply(CeilDivide(m, config.mb), a_row));
+                break;
+            case DenseAReuseMode::WorkerTile:
+                if (p.k_mode == DenseKMode::SeqK) {
+                    // One full-K tile per worker, reused across all N/K loops without barriers.
+                    p.a_cache_bytes = Align(Multiply(CeilDivide(p.m_tile, config.mb), a_row));
+                } else if (allow_a_cache && active_n == 1 && p.order == DenseLoopOrder::NM) {
+                    p.a_cache_bytes = DensePackedACacheBytes(p.a_bytes, max_m_tiles, n_loops);
+                }
+                if (p.a_cache_bytes == 0) {
+                    p.a_reuse = DenseAReuseMode::None;
+                }
+                break;
+            case DenseAReuseMode::None:
+                break;
+        }
         p.m_macro               = 0;
         p.n_macro               = 0;
         p.partials_split_stride = 0;
