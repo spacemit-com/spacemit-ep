@@ -1632,6 +1632,504 @@ TEST(DefaultTensorLayoutPlan, DynamicAttentionAndSplitEdgeCasesCrossBranchZeroAn
     }
 }
 
+TEST(DefaultTensorLayoutPlan, GeneralizationGqaAxis0SplitAllowZeroAndShiftedUnitViews) {
+    const auto f32 = core::dtype::kFloat32;
+
+    // 1. Unequal packed GQA QKV in Form B ([B, S, 80] -> Reshape([0,0,10,8]) ->
+    //    Split(axis=2, [6,2,2])) rewrites to last-axis Split([48,16,16]), executes
+    //    100% zero-copy (0 split/reshape stages), and matches asymmetric per-branch outputs.
+    {
+        constexpr int64_t Hq = 6, Hkv = 2, D = 8;
+        const auto        make_graph = [&]() {
+            Builder b("dyn_gqa_form_b_zero_copy");
+            b.AddInput("x", { -1, -1, (Hq + 2 * Hkv) * D }, f32);
+            b.AddTensor("u", { -1, -1, (Hq + 2 * Hkv) * D }, f32);
+            b.AddNode("relu_u", "Relu", { "x" }, { "u" });
+            b.AddTensor("r1", { -1, -1, Hq + 2 * Hkv, D }, f32);
+            b.AddNode("reshape1", "Reshape", { "u" }, { "r1" }).AddAttribute("shape", Dims{ 0, 0, Hq + 2 * Hkv, D });
+            b.AddTensor("q", { -1, -1, Hq, D }, f32);
+            b.AddTensor("k", { -1, -1, Hkv, D }, f32);
+            b.AddTensor("v", { -1, -1, Hkv, D }, f32);
+            auto & sp = b.AddNode("sp", "Split", { "r1" }, { "q", "k", "v" });
+            sp.AddAttribute("axis", 2);
+            sp.AddAttribute("split", Dims{ Hq, Hkv, Hkv });
+            b.AddOutput("yq", { -1, -1, Hq, D }, f32);
+            b.AddOutput("yk", { -1, -1, Hkv, D }, f32);
+            b.AddOutput("yv", { -1, -1, Hkv, D }, f32);
+            b.AddNode("op_q", "Relu", { "q" }, { "yq" });
+            b.AddNode("op_k", "Neg", { "k" }, { "yk" });
+            b.AddNode("op_v", "Add", { "v", "v" }, { "yv" });
+            return b.Build();
+        };
+
+        Buffer       dummy_x(f32, { 2, 3, 80 });
+        auto         executor = CompileGraph(make_graph(),
+                                             {
+                                         { "x", &dummy_x }
+        },
+                                             {});
+        const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+        for (const auto & stage : owner.ExecutionStages()) {
+            for (size_t idx : stage) {
+                const auto & op_type = owner.OperatorAt(idx).OpType();
+                EXPECT_NE(op_type, "pd_op.split");
+                EXPECT_NE(op_type, "pd_op.reshape");
+            }
+        }
+        for (const auto [B, S] : std::vector<std::pair<int64_t, int64_t>>{
+                 { 2, 3 },
+                 { 1, 1 },
+                 { 0, 3 },
+                 { 3, 0 }
+        }) {
+            Buffer x(f32, { B, S, 80 });
+            Buffer yq(f32, { B, S, Hq, D }), yk(f32, { B, S, Hkv, D }), yv(f32, { B, S, Hkv, D });
+            for (int64_t i = 0; i < x.Count(); ++i) {
+                x.Set(i, static_cast<double>((i * 11 + 5) % 29) - 10.0);
+            }
+            executor->BindInputs({ &x.view });
+            ASSERT_NO_THROW(executor->PrepareForRun());
+            executor->BindOutputs({ &yq.view, &yk.view, &yv.view });
+            ASSERT_TRUE(executor->Predict().ok());
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t s = 0; s < S; ++s) {
+                    const int64_t row = (b * S + s) * 80;
+                    for (int64_t c = 0; c < Hq * D; ++c) {
+                        const double qv = std::max(0.0, x.Get(row + c));
+                        EXPECT_FLOAT_EQ(yq.Get((b * S + s) * (Hq * D) + c), static_cast<float>(qv));
+                    }
+                    for (int64_t c = 0; c < Hkv * D; ++c) {
+                        const double kv = std::max(0.0, x.Get(row + Hq * D + c));
+                        const double vv = std::max(0.0, x.Get(row + (Hq + Hkv) * D + c));
+                        EXPECT_FLOAT_EQ(yk.Get((b * S + s) * (Hkv * D) + c), static_cast<float>(-kv));
+                        EXPECT_FLOAT_EQ(yv.Get((b * S + s) * (Hkv * D) + c), static_cast<float>(2.0 * vv));
+                    }
+                }
+            }
+            yq.ExpectGuards();
+            yk.ExpectGuards();
+            yv.ExpectGuards();
+        }
+    }
+
+    // 2. Pitched parent ([4, S, 16] from last-axis Split) followed by axis-0 Split
+    //    ([1, S, 16], [3, S, 16]) + Reshape([0, 0, 2, 8]) stays 100% zero-copy.
+    {
+        const auto make_graph = [&]() {
+            Builder b("dyn_pitched_axis0_split_reshape");
+            b.AddInput("x", { 4, -1, 48 }, f32);
+            b.AddTensor("u", { 4, -1, 48 }, f32);
+            b.AddNode("relu_u", "Relu", { "x" }, { "u" });
+            for (const auto * n : { "a", "b", "c" }) {
+                b.AddTensor(n, { 4, -1, 16 }, f32);
+            }
+            auto & sp_last = b.AddNode("sp_last", "Split", { "u" }, { "a", "b", "c" });
+            sp_last.AddAttribute("axis", 2);
+            sp_last.AddAttribute("split", Dims{ 16, 16, 16 });
+            b.AddTensor("a0", { 1, -1, 16 }, f32);
+            b.AddTensor("a1", { 3, -1, 16 }, f32);
+            auto & sp_ax0 = b.AddNode("sp_ax0", "Split", { "a" }, { "a0", "a1" });
+            sp_ax0.AddAttribute("axis", 0);
+            sp_ax0.AddAttribute("split", Dims{ 1, 3 });
+            b.AddTensor("r0", { 1, -1, 2, 8 }, f32);
+            b.AddTensor("r1", { 3, -1, 2, 8 }, f32);
+            b.AddNode("reshape0", "Reshape", { "a0" }, { "r0" }).AddAttribute("shape", Dims{ 0, 0, 2, 8 });
+            b.AddNode("reshape1", "Reshape", { "a1" }, { "r1" }).AddAttribute("shape", Dims{ 0, 0, 2, 8 });
+            b.AddOutput("y0", { 1, -1, 2, 8 }, f32);
+            b.AddOutput("y1", { 3, -1, 2, 8 }, f32);
+            b.AddNode("op0", "Relu", { "r0" }, { "y0" });
+            b.AddNode("op1", "Neg", { "r1" }, { "y1" });
+            return b.Build();
+        };
+
+        Buffer       dummy_x(f32, { 4, 3, 48 });
+        auto         executor = CompileGraph(make_graph(),
+                                             {
+                                         { "x", &dummy_x }
+        },
+                                             {});
+        const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+        for (const auto & stage : owner.ExecutionStages()) {
+            for (size_t idx : stage) {
+                const auto & op_type = owner.OperatorAt(idx).OpType();
+                EXPECT_NE(op_type, "pd_op.split");
+                EXPECT_NE(op_type, "pd_op.reshape");
+            }
+        }
+        for (int64_t S : { 3, 1, 0 }) {
+            Buffer x(f32, { 4, S, 48 }), y0(f32, { 1, S, 2, 8 }), y1(f32, { 3, S, 2, 8 });
+            for (int64_t i = 0; i < x.Count(); ++i) {
+                x.Set(i, static_cast<double>((i * 5 + 1) % 19) - 5.0);
+            }
+            executor->BindInputs({ &x.view });
+            ASSERT_NO_THROW(executor->PrepareForRun());
+            executor->BindOutputs({ &y0.view, &y1.view });
+            ASSERT_TRUE(executor->Predict().ok());
+            for (int64_t s = 0; s < S; ++s) {
+                for (int64_t c = 0; c < 16; ++c) {
+                    const double v0 = std::max(0.0, x.Get(s * 48 + c));
+                    EXPECT_FLOAT_EQ(y0.Get(s * 16 + c), static_cast<float>(v0));
+                }
+                for (int64_t b_idx = 0; b_idx < 3; ++b_idx) {
+                    for (int64_t c = 0; c < 16; ++c) {
+                        const double v1 = std::max(0.0, x.Get(((b_idx + 1) * S + s) * 48 + c));
+                        EXPECT_FLOAT_EQ(y1.Get((b_idx * S + s) * 16 + c), static_cast<float>(-v1));
+                    }
+                }
+            }
+            y0.ExpectGuards();
+            y1.ExpectGuards();
+        }
+    }
+
+    // 3. `allowzero=1` without literal `0` in target shape ([-1, 7, 2, 8]) is zero-copy;
+    //    `allowzero=1` with literal `0` ([0, 7, 2, 8]) is NOT admitted as dynamic pitched view.
+    {
+        const auto make_graph = [&](bool literal_zero) {
+            Builder b(literal_zero ? "dyn_allowzero_with_zero" : "dyn_allowzero_no_zero");
+            b.AddInput("x", { -1, 7, 48 }, f32);
+            b.AddTensor("u", { -1, 7, 48 }, f32);
+            b.AddNode("relu_u", "Relu", { "x" }, { "u" });
+            for (const auto * n : { "a", "b", "c" }) {
+                b.AddTensor(n, { -1, 7, 16 }, f32);
+            }
+            auto & sp = b.AddNode("sp", "Split", { "u" }, { "a", "b", "c" });
+            sp.AddAttribute("axis", 2);
+            sp.AddAttribute("split", Dims{ 16, 16, 16 });
+            b.AddTensor("ra", { literal_zero ? 0 : -1, 7, 2, 8 }, f32);
+            auto & r = b.AddNode("reshape_a", "Reshape", { "a" }, { "ra" });
+            r.AddAttribute("shape", Dims{ literal_zero ? 0 : -1, 7, 2, 8 });
+            r.AddAttribute("allowzero", 1);
+            b.AddOutput("y", { literal_zero ? 0 : -1, 7, 2, 8 }, f32);
+            b.AddNode("neg", "Neg", { "ra" }, { "y" });
+            return b.Build();
+        };
+
+        Buffer       dummy_x(f32, { 2, 7, 48 });
+        auto         executor = CompileGraph(make_graph(false),
+                                             {
+                                         { "x", &dummy_x }
+        },
+                                             {});
+        const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+        for (const auto & stage : owner.ExecutionStages()) {
+            for (size_t idx : stage) {
+                const auto & op_type = owner.OperatorAt(idx).OpType();
+                EXPECT_NE(op_type, "pd_op.split");
+                EXPECT_NE(op_type, "pd_op.reshape");
+            }
+        }
+        for (int64_t B : { 3, 1, 0 }) {
+            Buffer x(f32, { B, 7, 48 }), y(f32, { B, 7, 2, 8 });
+            for (int64_t i = 0; i < x.Count(); ++i) {
+                x.Set(i, static_cast<double>((i * 3 + 2) % 17) - 4.0);
+            }
+            executor->BindInputs({ &x.view });
+            ASSERT_NO_THROW(executor->PrepareForRun());
+            executor->BindOutputs({ &y.view });
+            ASSERT_TRUE(executor->Predict().ok());
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t s = 0; s < 7; ++s) {
+                    for (int64_t c = 0; c < 16; ++c) {
+                        const double av = std::max(0.0, x.Get((b * 7 + s) * 48 + c));
+                        EXPECT_FLOAT_EQ(y.Get((b * 7 + s) * 16 + c), static_cast<float>(-av));
+                    }
+                }
+            }
+            y.ExpectGuards();
+        }
+
+        // Literal `0` with `allowzero=1` must NOT be admitted on pitched dynamic Split.
+        auto                            lit_graph = make_graph(true);
+        auto                            g         = cinn::tile_compiler::SpineGraphImporter::Import(*lit_graph);
+        operator_impl::TensorLayoutPlan plan;
+        plan.Analyze(g);
+        const pir::Operation * split_op = nullptr;
+        for (auto & op : *g.program->block()) {
+            if (op.name() == "pd_op.split") {
+                split_op = &op;
+            }
+        }
+        ASSERT_NE(split_op, nullptr);
+        EXPECT_FALSE(plan.AliasOnly(split_op));
+    }
+
+    // 4. Unit-axis-shifted dual-dynamic Form A ([B, S, 48] -> ... -> [1, B, S, 2, 8]
+    //    with shared branch consumers) rewrites via Split(last) -> Reshape([0,0,2,8])
+    //    -> Unsqueeze(0), stays 100% zero-copy, and matches reference across (2,3),(1,1),(0,3),(3,0).
+    {
+        const auto make_graph = [&]() {
+            Builder b("dual_dyn_unit_shift_form_a_rt");
+            b.AddInput("x", { -1, -1, 48 }, f32);
+            b.AddTensor("u", { -1, -1, 48 }, f32);
+            b.AddNode("relu_u", "Relu", { "x" }, { "u" });
+            b.AddTensor("r1", { -1, -1, 3, 2, 8 }, f32);
+            b.AddNode("reshape1", "Reshape", { "u" }, { "r1" }).AddAttribute("shape", Dims{ 0, 0, 3, 2, 8 });
+            b.AddTensor("tr", { 3, -1, -1, 2, 8 }, f32);
+            b.AddNode("tr1", "Transpose", { "r1" }, { "tr" }).AddAttribute("perm", Dims{ 2, 0, 1, 3, 4 });
+            for (const auto * n : { "q0", "k0", "v0" }) {
+                b.AddTensor(n, { 1, -1, -1, 2, 8 }, f32);
+            }
+            auto & sp = b.AddNode("sp", "Split", { "tr" }, { "q0", "k0", "v0" });
+            sp.AddAttribute("axis", 0);
+            sp.AddAttribute("split", Dims{ 1, 1, 1 });
+            b.AddOutput("yqa", { 1, -1, -1, 2, 8 }, f32);
+            b.AddOutput("yqb", { 1, -1, -1, 2, 8 }, f32);
+            b.AddOutput("yka", { 1, -1, -1, 2, 8 }, f32);
+            b.AddOutput("ykb", { 1, -1, -1, 2, 8 }, f32);
+            b.AddOutput("yva", { 1, -1, -1, 2, 8 }, f32);
+            b.AddOutput("yvb", { 1, -1, -1, 2, 8 }, f32);
+            b.AddNode("op_qa", "Relu", { "q0" }, { "yqa" });
+            b.AddNode("op_qb", "Neg", { "q0" }, { "yqb" });
+            b.AddNode("op_ka", "Neg", { "k0" }, { "yka" });
+            b.AddNode("op_kb", "Add", { "k0", "k0" }, { "ykb" });
+            b.AddNode("op_va", "Add", { "v0", "v0" }, { "yva" });
+            b.AddNode("op_vb", "Relu", { "v0" }, { "yvb" });
+            return b.Build();
+        };
+
+        Buffer       dummy_x(f32, { 2, 3, 48 });
+        auto         executor = CompileGraph(make_graph(),
+                                             {
+                                         { "x", &dummy_x }
+        },
+                                             {});
+        const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+        for (const auto & stage : owner.ExecutionStages()) {
+            for (size_t idx : stage) {
+                const auto & op_type = owner.OperatorAt(idx).OpType();
+                EXPECT_NE(op_type, "pd_op.transpose");
+                EXPECT_NE(op_type, "pd_op.permute_single_axis");
+                EXPECT_NE(op_type, "pd_op.split");
+                EXPECT_NE(op_type, "pd_op.reshape");
+                EXPECT_NE(op_type, "pd_op.unsqueeze");
+            }
+        }
+        for (const auto [B, S] : std::vector<std::pair<int64_t, int64_t>>{
+                 { 2, 3 },
+                 { 1, 1 },
+                 { 0, 3 },
+                 { 3, 0 }
+        }) {
+            Buffer x(f32, { B, S, 48 });
+            Buffer yqa(f32, { 1, B, S, 2, 8 }), yqb(f32, { 1, B, S, 2, 8 });
+            Buffer yka(f32, { 1, B, S, 2, 8 }), ykb(f32, { 1, B, S, 2, 8 });
+            Buffer yva(f32, { 1, B, S, 2, 8 }), yvb(f32, { 1, B, S, 2, 8 });
+            for (int64_t i = 0; i < x.Count(); ++i) {
+                x.Set(i, static_cast<double>((i * 7 + 3) % 23) - 8.0);
+            }
+            executor->BindInputs({ &x.view });
+            ASSERT_NO_THROW(executor->PrepareForRun());
+            executor->BindOutputs({ &yqa.view, &yqb.view, &yka.view, &ykb.view, &yva.view, &yvb.view });
+            ASSERT_TRUE(executor->Predict().ok());
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t s = 0; s < S; ++s) {
+                    const int64_t row = (b * S + s) * 48;
+                    const int64_t dst = (b * S + s) * 16;
+                    for (int64_t c = 0; c < 16; ++c) {
+                        const double qv = std::max(0.0, x.Get(row + c));
+                        const double kv = std::max(0.0, x.Get(row + 16 + c));
+                        const double vv = std::max(0.0, x.Get(row + 32 + c));
+                        EXPECT_FLOAT_EQ(yqa.Get(dst + c), static_cast<float>(qv));
+                        EXPECT_FLOAT_EQ(yqb.Get(dst + c), static_cast<float>(-qv));
+                        EXPECT_FLOAT_EQ(yka.Get(dst + c), static_cast<float>(-kv));
+                        EXPECT_FLOAT_EQ(ykb.Get(dst + c), static_cast<float>(2.0 * kv));
+                        EXPECT_FLOAT_EQ(yva.Get(dst + c), static_cast<float>(2.0 * vv));
+                        EXPECT_FLOAT_EQ(yvb.Get(dst + c), static_cast<float>(vv));
+                    }
+                }
+            }
+            yqa.ExpectGuards();
+            yqb.ExpectGuards();
+            yka.ExpectGuards();
+            ykb.ExpectGuards();
+            yva.ExpectGuards();
+            yvb.ExpectGuards();
+        }
+    }
+
+    // 5. Empty-tensor check for `Reshape([1, -1, 0, H, D])` synthesized from
+    //    `[B, 1, S, 3*H*D] -> Reshape -> Transpose([3,1,0,2,4,5]) -> Split(0) -> Squeeze(0)`
+    //    at B = 2 and S = 0, 1, 5 (verifies copied dynamic zero cancels before `-1` inference).
+    {
+        const auto make_graph = [&]() {
+            Builder b("dyn_copy_zero_with_inferred_axis_rt");
+            b.AddInput("x", { -1, 1, -1, 48 }, f32);
+            b.AddTensor("u", { -1, 1, -1, 48 }, f32);
+            b.AddNode("relu_u", "Relu", { "x" }, { "u" });
+            b.AddTensor("r1", { -1, 1, -1, 3, 2, 8 }, f32);
+            b.AddNode("reshape1", "Reshape", { "u" }, { "r1" }).AddAttribute("shape", Dims{ 0, 1, 0, 3, 2, 8 });
+            b.AddTensor("tr", { 3, 1, -1, -1, 2, 8 }, f32);
+            b.AddNode("tr1", "Transpose", { "r1" }, { "tr" }).AddAttribute("perm", Dims{ 3, 1, 0, 2, 4, 5 });
+            for (const auto * n : { "q0", "k0", "v0" }) {
+                b.AddTensor(n, { 1, 1, -1, -1, 2, 8 }, f32);
+            }
+            auto & sp = b.AddNode("sp", "Split", { "tr" }, { "q0", "k0", "v0" });
+            sp.AddAttribute("axis", 0);
+            sp.AddAttribute("split", Dims{ 1, 1, 1 });
+            for (const auto * n : { "q", "k", "v" }) {
+                b.AddTensor(n, { 1, -1, -1, 2, 8 }, f32);
+                b.AddNode(std::string("sq_") + n, "Squeeze", { std::string(n) + "0" }, { n })
+                    .AddAttribute("axes", Dims{ 0 });
+            }
+            b.AddOutput("yq", { 1, -1, -1, 2, 8 }, f32);
+            b.AddOutput("yk", { 1, -1, -1, 2, 8 }, f32);
+            b.AddOutput("yv", { 1, -1, -1, 2, 8 }, f32);
+            b.AddNode("op_q", "Relu", { "q" }, { "yq" });
+            b.AddNode("op_k", "Neg", { "k" }, { "yk" });
+            b.AddNode("op_v", "Add", { "v", "v" }, { "yv" });
+            return b.Build();
+        };
+
+        Buffer       dummy_x(f32, { 2, 1, 3, 48 });
+        auto         executor = CompileGraph(make_graph(),
+                                             {
+                                         { "x", &dummy_x }
+        },
+                                             {});
+        const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+        for (const auto & stage : owner.ExecutionStages()) {
+            for (size_t idx : stage) {
+                const auto & op_type = owner.OperatorAt(idx).OpType();
+                EXPECT_NE(op_type, "pd_op.transpose");
+                EXPECT_NE(op_type, "pd_op.permute_single_axis");
+                EXPECT_NE(op_type, "pd_op.split");
+            }
+        }
+        for (int64_t S : { 0, 1, 5 }) {
+            constexpr int64_t B = 2;
+            Buffer            x(f32, { B, 1, S, 48 });
+            Buffer            yq(f32, { 1, B, S, 2, 8 }), yk(f32, { 1, B, S, 2, 8 }), yv(f32, { 1, B, S, 2, 8 });
+            for (int64_t i = 0; i < x.Count(); ++i) {
+                x.Set(i, static_cast<double>((i * 9 + 1) % 21) - 6.0);
+            }
+            executor->BindInputs({ &x.view });
+            ASSERT_NO_THROW(executor->PrepareForRun());
+            if (S == 0) {
+                // Verify runtime inferred `[1, 2, 0, 2, 8]` rather than `[1, 0, 0, 2, 8]`:
+                // binding wrong shape `[1, 0, 0, 2, 8]` MUST throw.
+                Buffer wrong_q(f32, { 1, 0, 0, 2, 8 }), wrong_k(f32, { 1, 0, 0, 2, 8 }),
+                    wrong_v(f32, { 1, 0, 0, 2, 8 });
+                EXPECT_THROW(executor->BindOutputs({ &wrong_q.view, &wrong_k.view, &wrong_v.view }), std::exception);
+            }
+            executor->BindOutputs({ &yq.view, &yk.view, &yv.view });
+            ASSERT_TRUE(executor->Predict().ok());
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t s = 0; s < S; ++s) {
+                    const int64_t row = (b * S + s) * 48;
+                    const int64_t dst = (b * S + s) * 16;
+                    for (int64_t c = 0; c < 16; ++c) {
+                        const double qv = std::max(0.0, x.Get(row + c));
+                        const double kv = std::max(0.0, x.Get(row + 16 + c));
+                        const double vv = std::max(0.0, x.Get(row + 32 + c));
+                        EXPECT_FLOAT_EQ(yq.Get(dst + c), static_cast<float>(qv));
+                        EXPECT_FLOAT_EQ(yk.Get(dst + c), static_cast<float>(-kv));
+                        EXPECT_FLOAT_EQ(yv.Get(dst + c), static_cast<float>(2.0 * vv));
+                    }
+                }
+            }
+            yq.ExpectGuards();
+            yk.ExpectGuards();
+            yv.ExpectGuards();
+        }
+    }
+
+    // 6. Full 3-stage LogicalViewPlan fallback (`Squeeze([1]) -> Reshape([0,0,2,8]) ->
+    //    Unsqueeze([0,2])`) on `[B, 1, S, 48] -> ... -> shared [1, B, 1, S, 2, 8]`:
+    //    zero-copy across all 3 view ops and exact per-branch outputs for non-empty & empty dims.
+    {
+        const auto make_graph = [&]() {
+            Builder b("dyn_three_stage_view_fallback_rt");
+            b.AddInput("x", { -1, 1, -1, 48 }, f32);
+            b.AddTensor("u", { -1, 1, -1, 48 }, f32);
+            b.AddNode("relu_u", "Relu", { "x" }, { "u" });
+            b.AddTensor("r1", { -1, 1, -1, 3, 2, 8 }, f32);
+            b.AddNode("reshape1", "Reshape", { "u" }, { "r1" }).AddAttribute("shape", Dims{ 0, 1, 0, 3, 2, 8 });
+            b.AddTensor("tr", { 3, -1, 1, -1, 2, 8 }, f32);
+            b.AddNode("tr1", "Transpose", { "r1" }, { "tr" }).AddAttribute("perm", Dims{ 3, 0, 1, 2, 4, 5 });
+            for (const auto * n : { "q0", "k0", "v0" }) {
+                b.AddTensor(n, { 1, -1, 1, -1, 2, 8 }, f32);
+            }
+            auto & sp = b.AddNode("sp", "Split", { "tr" }, { "q0", "k0", "v0" });
+            sp.AddAttribute("axis", 0);
+            sp.AddAttribute("split", Dims{ 1, 1, 1 });
+            b.AddOutput("yqa", { 1, -1, 1, -1, 2, 8 }, f32);
+            b.AddOutput("yqb", { 1, -1, 1, -1, 2, 8 }, f32);
+            b.AddOutput("yka", { 1, -1, 1, -1, 2, 8 }, f32);
+            b.AddOutput("ykb", { 1, -1, 1, -1, 2, 8 }, f32);
+            b.AddOutput("yva", { 1, -1, 1, -1, 2, 8 }, f32);
+            b.AddOutput("yvb", { 1, -1, 1, -1, 2, 8 }, f32);
+            b.AddNode("op_qa", "Relu", { "q0" }, { "yqa" });
+            b.AddNode("op_qb", "Neg", { "q0" }, { "yqb" });
+            b.AddNode("op_ka", "Neg", { "k0" }, { "yka" });
+            b.AddNode("op_kb", "Add", { "k0", "k0" }, { "ykb" });
+            b.AddNode("op_va", "Add", { "v0", "v0" }, { "yva" });
+            b.AddNode("op_vb", "Relu", { "v0" }, { "yvb" });
+            return b.Build();
+        };
+
+        Buffer       dummy_x(f32, { 2, 1, 3, 48 });
+        auto         executor = CompileGraph(make_graph(),
+                                             {
+                                         { "x", &dummy_x }
+        },
+                                             {});
+        const auto & owner    = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+        for (const auto & stage : owner.ExecutionStages()) {
+            for (size_t idx : stage) {
+                const auto & op_type = owner.OperatorAt(idx).OpType();
+                EXPECT_NE(op_type, "pd_op.transpose");
+                EXPECT_NE(op_type, "pd_op.permute_single_axis");
+                EXPECT_NE(op_type, "pd_op.split");
+                EXPECT_NE(op_type, "pd_op.squeeze");
+                EXPECT_NE(op_type, "pd_op.reshape");
+                EXPECT_NE(op_type, "pd_op.unsqueeze");
+            }
+        }
+        for (const auto [B, S] : std::vector<std::pair<int64_t, int64_t>>{
+                 { 2, 3 },
+                 { 1, 1 },
+                 { 2, 0 },
+                 { 0, 3 }
+        }) {
+            Buffer x(f32, { B, 1, S, 48 });
+            Buffer yqa(f32, { 1, B, 1, S, 2, 8 }), yqb(f32, { 1, B, 1, S, 2, 8 });
+            Buffer yka(f32, { 1, B, 1, S, 2, 8 }), ykb(f32, { 1, B, 1, S, 2, 8 });
+            Buffer yva(f32, { 1, B, 1, S, 2, 8 }), yvb(f32, { 1, B, 1, S, 2, 8 });
+            for (int64_t i = 0; i < x.Count(); ++i) {
+                x.Set(i, static_cast<double>((i * 13 + 2) % 23) - 7.0);
+            }
+            executor->BindInputs({ &x.view });
+            ASSERT_NO_THROW(executor->PrepareForRun());
+            executor->BindOutputs({ &yqa.view, &yqb.view, &yka.view, &ykb.view, &yva.view, &yvb.view });
+            ASSERT_TRUE(executor->Predict().ok());
+            for (int64_t b = 0; b < B; ++b) {
+                for (int64_t s = 0; s < S; ++s) {
+                    const int64_t row = (b * S + s) * 48;
+                    const int64_t dst = (b * S + s) * 16;
+                    for (int64_t c = 0; c < 16; ++c) {
+                        const double qv = std::max(0.0, x.Get(row + c));
+                        const double kv = std::max(0.0, x.Get(row + 16 + c));
+                        const double vv = std::max(0.0, x.Get(row + 32 + c));
+                        EXPECT_FLOAT_EQ(yqa.Get(dst + c), static_cast<float>(qv));
+                        EXPECT_FLOAT_EQ(yqb.Get(dst + c), static_cast<float>(-qv));
+                        EXPECT_FLOAT_EQ(yka.Get(dst + c), static_cast<float>(-kv));
+                        EXPECT_FLOAT_EQ(ykb.Get(dst + c), static_cast<float>(2.0 * kv));
+                        EXPECT_FLOAT_EQ(yva.Get(dst + c), static_cast<float>(2.0 * vv));
+                        EXPECT_FLOAT_EQ(yvb.Get(dst + c), static_cast<float>(vv));
+                    }
+                }
+            }
+            yqa.ExpectGuards();
+            yqb.ExpectGuards();
+            yka.ExpectGuards();
+            ykb.ExpectGuards();
+            yva.ExpectGuards();
+            yvb.ExpectGuards();
+        }
+    }
+}
+
 TEST(DefaultTensorLayoutPlan, SplitConcatAndReshapeAliasingPreserveLogicalSemantics) {
     // 1. Dynamic Concat places producers directly into rebound caller output.
     {
