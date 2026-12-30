@@ -385,14 +385,14 @@ boundary_cost(g) = Σ over g 的 DDR 边界张量:  system_total(write_back_byte
 
 搜索、最小预算报告和 lowering 都调用 `DeclareConv2dTransposeMmt4dSchedule`，并使用配套的 `PlanConvTransposeScratch` 分配模型。
 设求解得到的输出宽度 Wm 是 `stride_w*mb` 的整数倍，令 `Mp=Wm/stride_w`、`Kp=ceil(ICg/kb)*kb`。
-四个数据缓冲区和一行 FP16/INT8 填充数据同时存活。`C` 是列数据类型（浮点输入时使用与之匹配的 F16 或 F32，INT8 输入时使用 I32）。
+通用路径中四个数据缓冲区和一行 FP16/INT8 填充数据同时存活。`C` 是列数据类型（浮点输入时使用与之匹配的 F16 或 F32，INT8 输入时使用 I32）。
 `A` 是累加器数据类型（浮点输入时使用 F32，INT8 输入时使用 I32）。
 
 | 缓冲区 | 字节数 |
 |---|---|
 | 打包特征 | `Mp*Kp*sizeof(T)` |
 | 当前采样点的列数据 | `Mp*nb*sizeof(C)` |
-| 当前计算负责的输出累加器 | `Wm*nb*sizeof(A)` |
+| 当前计算负责的输出累加器 | 通用路径为 `Wm*nb*sizeof(A)`，单贡献 INT8 直接写回时不分配 |
 | 当前采样点和 N 块的权重 | `Kp*nb*sizeof(T)` |
 | 所有目标上的填充行（FP16 填零，INT8 填输入零点） | `Kp*sizeof(T)`，按分配器要求对齐 |
 

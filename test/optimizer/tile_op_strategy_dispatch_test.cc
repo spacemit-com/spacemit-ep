@@ -17,6 +17,7 @@
 #include "optimizer_test_utils.h"
 #include "paddle/cinn/common/type.h"
 #include "paddle/cinn/hlir/framework/pir/utils.h"
+#include "paddle/cinn/hlir/spe/loop_schedule_declare.h"
 #include "paddle/cinn/hlir/spe/tile_op_strategy.h"
 #include "paddle/cinn/hlir/spe/tile_tensor_view.h"
 #include "paddle/cinn/ir/ir.h"
@@ -24,6 +25,7 @@
 #include "paddle/cinn/lang/placeholder.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
+#include "paddle/pir/include/core/builder.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/ir_context.h"
@@ -144,6 +146,93 @@ spe::TileLoweringContext MakeLoweringContext() {
 }
 
 }  // namespace
+
+TEST(TileOpStrategyDispatch, ConvTransposeSchedulesPackOutsideChannelBlocksOnlyForDisjointInt8) {
+    auto *       ctx = EnsureOperatorDialect();
+    pir::Program program(ctx);
+    pir::Builder builder(ctx, program.block());
+    const auto   i8  = pir::Int8Type::get(ctx);
+    const auto   f32 = pir::Float32Type::get(ctx);
+    auto         arg = [&](pir::Type dtype, const std::vector<int64_t> & dims) {
+        return program.block()->AddArg(MakeDenseType(ctx, dtype, dims));
+    };
+    using CT    = paddle::dialect::Conv2dTransposeMmt4dOp;
+    using Shape = std::vector<int64_t>;
+    auto build  = [&](Shape kernel, Shape pads, Shape dilation, int64_t width, bool real = false) {
+        const pir::Value none;
+        const auto       zp   = arg(i8, { 1 });
+        const auto       taps = kernel[0] * kernel[1];
+        return builder.Build<CT>(arg(i8, { 1, 3, 7, 13 }), arg(i8, { 1, taps, 2, 1, 32, 16 }), none, none, none,
+                                  Shape{ 1, 6, width, 35 }, 16, 32, 16, false, Shape{ 2, 3 }, pads, dilation, kernel, 1,
+                                  std::string("spe_mmt4d_quantize_v2"), true, arg(f32, { 35 }),
+                                  arg(pir::Int32Type::get(ctx), { taps * 2, 32 }), zp, real ? none : zp,
+                                 real ? pir::Type(f32) : pir::Type(i8));
+    };
+    auto schedule = [&](const CT & conv) {
+        return spe::DeclareConv2dTransposeMmt4dSchedule(
+                   conv, 13, { ir::Expr(1), ir::Expr(3), ir::Expr(17), ir::Expr(35) }, { 1, 3, 17, 35 }, 1)
+            .problem;
+    };
+    const Shape zero(4, 0), unit{ 1, 1 };
+    const auto  disjoint = build({ 2, 3 }, zero, unit, 21);
+    const auto  direct   = schedule(disjoint);
+    ASSERT_EQ(direct.calls.size(), 2u);
+    const auto solved = spe::SolveLoopScheduleScored(direct, 128 * 1024);
+    ASSERT_TRUE(solved.solved);
+    ASSERT_FALSE(solved.decision.axis_order.empty());
+    EXPECT_EQ(solved.decision.axis_order.back()->name, "ocb");
+    EXPECT_EQ(direct.calls[0].id, spe::kCallPack);
+    EXPECT_EQ(direct.calls[1].id, spe::kCallCompute);
+    const auto overlap = build({ 2, 4 }, zero, unit, 22);
+    const auto generic = schedule(overlap);
+    EXPECT_EQ(generic.calls.size(), 1u);
+    EXPECT_EQ(spe::EvaluateScratchFootprint(generic, {}) - spe::EvaluateScratchFootprint(direct, {}), 16 * 3 * 32 * 4);
+    EXPECT_EQ(schedule(build({ 2, 3 }, { 0, 1, 0, 0 }, unit, 20)).calls.size(), 1u);
+    EXPECT_EQ(schedule(build({ 2, 3 }, zero, { 1, 2 }, 23)).calls.size(), 1u);
+    EXPECT_EQ(schedule(build({ 2, 3 }, zero, unit, 22)).calls.size(), 1u);
+    EXPECT_EQ(schedule(build({ 2, 3 }, zero, unit, 21, true)).calls.size(), 1u);
+
+    // An output window starting mid-stride, with empty phases and a C tail.
+    auto lower = [&](const CT & conv, int64_t width) {
+        framework::OpTileAccess            access;
+        std::vector<spe::TileStorageView>  views;
+        std::vector<std::optional<size_t>> indices;
+        for (uint32_t slot = 0; slot < conv.operation()->num_operands(); ++slot) {
+            const auto value = conv.operand_source(slot);
+            if (!value) {
+                indices.emplace_back();
+                continue;
+            }
+            const auto type  = value.type().cast<pir::DenseTensorType>();
+            const auto dims  = ::common::vectorize<int64_t>(type.dims());
+            const auto dtype = type.dtype() == i8  ? cinn::common::Int(8) :
+                               type.dtype() == f32 ? cinn::common::Float(32) :
+                                                     cinn::common::Int(32);
+            indices.emplace_back(views.size());
+            views.push_back(MakeStorageView("ct_in_" + std::to_string(slot), dims, dtype));
+            auto read = MakeIdentityAccess(slot, dims.size());
+            for (auto & axis : read.input_axes) {
+                axis.kind = framework::AxisAccessKind::kFull;
+            }
+            access.tensor_reads.push_back(read);
+        }
+        auto output = MakeTileOutput("ct_out", { 1, 6, width, 35 }, cinn::common::Int(8), spe::Residency::kTcmScratch);
+        output.iteration_region.axes[2] = { ir::Expr(int64_t{ 1 }), ir::Expr(int64_t{ 1 }) };
+        output.defined_region           = output.iteration_region;
+        output.owned_region             = output.iteration_region;
+        output.storage.available_region = output.iteration_region;
+        auto inv = spe::MakeOpTileInvocation(conv.operation(), indices, views, { output }, access);
+        spe::VerifyInvocationCoverage(&inv, {}, {});
+        auto ctx            = MakeLoweringContext();
+        ctx.schedule_budget = 128 * 1024;
+        return CollectCallNames(spe::LowerOp(inv, ctx));
+    };
+    const auto calls = lower(disjoint, 21);
+    EXPECT_TRUE(calls.count("spe_conv2d_transpose_finalize_quantize"));
+    EXPECT_FALSE(calls.count("spe_col2im_2d_nc"));
+    EXPECT_FALSE(calls.count("spe_col2im_2d_nc_common"));
+    EXPECT_TRUE(lower(overlap, 22).count("spe_col2im_2d_nc_common"));
+}
 
 TEST(TileOpStrategyDispatch, FloatingGeluRequestsStandardPrecision) {
     auto *       ctx  = EnsureOperatorDialect();

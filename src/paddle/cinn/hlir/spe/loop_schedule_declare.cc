@@ -145,6 +145,28 @@ LoopScheduleProblem DeclareDenseSchedule(std::vector<SpeCallDecl> calls, std::ve
     return DeclareLoopSchedule(std::move(calls), std::move(axes), std::move(footprints));
 }
 
+// Decide from logical tensor shapes, never from a possibly clipped tile.
+// An exact expansion excludes output padding and uncovered output positions.
+bool CanDirectQuantize(const ::paddle::dialect::Conv2dTransposeMmt4dOp & conv) {
+    using CT = ::paddle::dialect::Conv2dTransposeMmt4dOp;
+    const auto stride = conv.strides();
+    if (!conv.quantized() || !conv.operand_source(CT::kOutputZp) || conv.group() != 1 ||
+        conv.data_format() != "NHWC" || conv.kernel_size() != stride ||
+        conv.dilations() != std::vector<int64_t>{1, 1} || conv.paddings() != std::vector<int64_t>(4, 0)) {
+        return false;
+    }
+    const auto input = conv.operand_source(0).type().cast<::pir::DenseTensorType>();
+    const auto output = conv.operation()->result(0).type().cast<::pir::DenseTensorType>();
+    if (!output.dtype().isa<::pir::Int8Type>() || input.dims().size() != 4 || output.dims().size() != 4) {
+        return false;
+    }
+    for (int axis = 0; axis < 2; ++axis) {
+        const int64_t in = input.dims()[axis + 1], out = output.dims()[axis + 1];
+        if (in <= 0 || out % stride[axis] || out / stride[axis] != in) { return false; }
+    }
+    return true;
+}
+
 }  // namespace
 
 int64_t ConvTransposeScratchBytes::Total() const {
@@ -206,7 +228,8 @@ Conv2dTransposeMmt4dDecl DeclareConv2dTransposeMmt4dSchedule(
         axes.insert(axes.begin(), {g, owned_groups, 0, 1, false, {}, -1});
     }
     const int64_t lhs_bytes = scratch.lhs, col_bytes = scratch.col;
-    const int64_t acc_bytes = scratch.acc, rhs_bytes = scratch.rhs;
+    decl.direct_quantize = CanDirectQuantize(conv);
+    const int64_t acc_bytes = decl.direct_quantize ? 0 : scratch.acc, rhs_bytes = scratch.rhs;
     const int64_t scaled_scratch = CheckedProduct({CheckedSum({lhs_bytes, col_bytes, acc_bytes},
         "streamed scratch bytes"), max_scale}, "macro scratch bytes");
     CheckedSum({scaled_scratch, rhs_bytes, scratch.pad}, "total macro scratch bytes");
@@ -217,51 +240,82 @@ Conv2dTransposeMmt4dDecl DeclareConv2dTransposeMmt4dSchedule(
     // A source row is needed only for kernel rows in this stride/dilation
     // phase. This is a boundary-independent upper bound; invalid/empty windows
     // are skipped before every real pack/GEMM, including the K8S8 case.
-    const int64_t taps = CheckedProduct({::common::conv_transpose::CeilDiv(
+    const int64_t phases = decl.direct_quantize ? kernel[1] : 1;
+    const int64_t taps = decl.direct_quantize ? 1 : CheckedProduct({::common::conv_transpose::CeilDiv(
         kernel[0], stride[0] / std::gcd(stride[0], dilation[0])), kernel[1]}, "active tap bound");
-    SpeCallDecl compute;
+    const int64_t contribution_bytes = decl.direct_quantize ? 0 :
+        CheckedProduct({mb, nb, sizeof(float), taps}, "scatter bytes");
+    const int64_t packed_bytes = CheckedProduct({lhs_bytes, taps}, "feature pack traffic");
+    const int64_t column_bytes = CheckedProduct({col_bytes, taps}, "column traffic");
+    const int64_t accumulation_bytes = CheckedSum({acc_bytes, contribution_bytes}, "accumulation traffic");
+    const int64_t weight_bytes = CheckedProduct({rhs_bytes, taps}, "tap weight traffic");
+    SpeCallDecl pack, compute;
     compute.id = kCallCompute;
     compute.loop_deps = {n, h, w, c};
     if (conv.group() > 1) { compute.loop_deps.insert(compute.loop_deps.begin(), g); }
     compute.writes_disjoint_output = true;
     compute.access_elem_bytes = 1;  // mixed T/f32 buffers: access volumes are bytes
-    compute.writes = { "ct_lhs", "ct_col", "ct_acc", "ct_rhs" };
-    compute.reads = { "ct_lhs", "ct_col", "ct_acc", "ct_rhs" };
-    const int64_t contribution_bytes = CheckedProduct({mb, nb, sizeof(float), taps}, "scatter bytes");
-    const int64_t packed_bytes = CheckedProduct({lhs_bytes, taps}, "feature pack traffic");
-    const int64_t column_bytes = CheckedProduct({col_bytes, taps}, "column traffic");
-    const int64_t accumulation_bytes = CheckedSum({acc_bytes, contribution_bytes}, "accumulation traffic");
-    const int64_t weight_bytes = CheckedProduct({rhs_bytes, taps}, "tap weight traffic");
-    compute.write_numel = {packed_bytes, column_bytes, accumulation_bytes, weight_bytes};
-    // Explicit volumes count every recurrence write. The channel axis has a
-    // fixed scale of one; it opts the RHS slot into volume accounting while
-    // preserving one copy per tap/macro invocation.
-    compute.write_scale = {w, w, w, c};
-    compute.write_tail_clipped_axes = {{w}, {w}, {w}, {c}};
     // The portable scalar/RVV family may reuse matrix operands in registers.
     // Price a per-output-element read upper bound, without coupling this shared
     // declaration to a particular VLEN or private RVV register grouping.
     const int64_t matrix_read_bytes = CheckedProduct({mb, nb, input_channels, elem_bytes, taps}, "matrix read traffic");
-    compute.read_numel = {matrix_read_bytes, column_bytes, accumulation_bytes, matrix_read_bytes};
-    compute.read_scale = {w, w, w, w};
     const int64_t feature_bytes = CheckedProduct({mb, input_channels, elem_bytes, taps}, "feature read traffic");
-    compute.ddr_reads = {{feature_bytes, {w}}, {weight_bytes, {}}};
+    // Disjoint phases partition W. Expose the pack separately so the schedule
+    // can reuse it across channel blocks without assuming an aligned W origin.
+    if (decl.direct_quantize) {
+        const ir::Var phase("kw");
+        axes.insert(axes.end() - 1, {phase, ir::Expr(phases), 0, 1, false, {}, -1});
+        pack.id = kCallPack;
+        pack.loop_deps = {n, h, w, phase};
+        pack.access_elem_bytes = 1;
+        pack.write_cost = kPackWriteCost;
+        pack.writes = {"ct_lhs"};
+        pack.write_numel = {packed_bytes};
+        pack.write_scale = {w};
+        pack.write_tail_clipped_axes = {{w}};
+        pack.ddr_reads = {{feature_bytes, {w}}};
+        pack.operation_bytes = packed_bytes;
+        pack.operation_scale_axes = {w};
+
+        compute.loop_deps = {n, h, w, phase, c};
+        compute.writes = {"ct_col", "ct_rhs"};
+        compute.write_numel = {column_bytes, weight_bytes};
+        compute.write_scale = {w, c};
+        compute.write_tail_clipped_axes = {{w}, {c}};
+        compute.reads = {"ct_lhs", "ct_col", "ct_rhs"};
+        compute.read_numel = {matrix_read_bytes, column_bytes, matrix_read_bytes};
+        compute.read_scale = {w, w, w};
+        compute.ddr_reads = {{weight_bytes, {}}};
+        compute.operation_bytes = column_bytes;
+    } else {
+        // Count every recurrence write. The fixed C scale gives one RHS copy
+        // per tap/macro invocation, independent of the width scale.
+        compute.writes = {"ct_lhs", "ct_col", "ct_acc", "ct_rhs"};
+        compute.write_numel = {packed_bytes, column_bytes, accumulation_bytes, weight_bytes};
+        compute.write_scale = {w, w, w, c};
+        compute.write_tail_clipped_axes = {{w}, {w}, {w}, {c}};
+        compute.reads = compute.writes;
+        compute.read_numel = {matrix_read_bytes, column_bytes, accumulation_bytes, matrix_read_bytes};
+        compute.read_scale = {w, w, w, w};
+        compute.ddr_reads = {{feature_bytes, {w}}, {weight_bytes, {}}};
+        compute.operation_bytes = CheckedSum({packed_bytes, column_bytes, contribution_bytes, acc_bytes}, "transform work");
+    }
+    const int64_t finalize_bytes = decl.direct_quantize ? col_bytes : acc_bytes;
     // Finalize reads the channel vector for each output pixel. Bounds are
     // scalar arguments evaluated once per finalization call.
-    if (conv.operand_source(2)) { compute.ddr_reads.push_back({acc_bytes, {w}}); }
+    if (conv.operand_source(2)) { compute.ddr_reads.push_back({finalize_bytes, {w}}); }
     for (uint32_t slot : {3U, 4U}) {
         if (conv.operand_source(slot)) { compute.ddr_reads.push_back({int64_t(sizeof(float)), {}}); }
     }
     if (conv.quantized()) {
-        compute.ddr_reads.push_back({acc_bytes, {w}});  // output-channel scale
+        compute.ddr_reads.push_back({finalize_bytes, {w}});  // output-channel scale
         compute.ddr_reads.push_back({CheckedProduct({nb, 4, taps}, "correction read bytes"), {}});
         compute.ddr_reads.push_back({2, {}});  // scalar input/output zero points
     }
     compute.compute_ops = CheckedSum({CheckedProduct({2, mb, nb, input_channels, taps}, "matrix compute ops"),
-        CheckedProduct({mb, nb, taps}, "scatter compute ops"), CheckedProduct({width, nb}, "finalize compute ops")},
-        "total compute ops");
+        decl.direct_quantize ? 0 : CheckedProduct({mb, nb, taps}, "scatter compute ops"),
+        CheckedProduct({decl.direct_quantize ? mb : width, nb}, "finalize compute ops")}, "total compute ops");
     compute.compute_scale_axes = {w};
-    compute.operation_bytes = CheckedSum({packed_bytes, column_bytes, contribution_bytes, acc_bytes}, "transform work");
     compute.operation_scale_axes = {w};
     // The common schedule evaluator uses int64 counters. Bound its largest
     // whole-tile sum before handing it this declaration; for any macro scale,
@@ -270,32 +324,40 @@ Conv2dTransposeMmt4dDecl DeclareConv2dTransposeMmt4dSchedule(
         ::common::conv_transpose::CeilDiv(nominal_extent[3], problem_channels) : 1;
     const int64_t channel_blocks = ::common::conv_transpose::CeilDiv(problem_channels, nb);
     const int64_t volume_factor = CheckedProduct({2, nominal_extent[0], nominal_extent[1],
-        owned_groups, channel_blocks, max_scale}, "scheduled traffic multiplicity");
+        owned_groups, channel_blocks, max_scale, phases}, "scheduled traffic multiplicity");
     int64_t traffic_bound = CheckedSum({matrix_read_bytes, matrix_read_bytes, column_bytes, accumulation_bytes,
-        packed_bytes, column_bytes, accumulation_bytes, weight_bytes, compute.operation_bytes, compute.compute_ops},
+        packed_bytes, column_bytes, accumulation_bytes, weight_bytes, compute.operation_bytes, compute.compute_ops,
+        pack.operation_bytes},
         "scheduled access/work bound");
-    for (const auto & read : compute.ddr_reads) {
-        traffic_bound = CheckedSum({traffic_bound, read.numel}, "scheduled external access bound");
+    for (const auto * call : {&pack, &compute}) {
+        for (const auto & read : call->ddr_reads) {
+            traffic_bound = CheckedSum({traffic_bound, read.numel}, "scheduled external access bound");
+        }
     }
     CheckedProduct({traffic_bound, volume_factor}, "whole-tile access/work bound");
     std::vector<ScratchFootprint> footprints{
         {"ct_lhs", lhs_bytes, {lhs_bytes}, {w}}, {"ct_col", col_bytes, {col_bytes}, {w}},
-        {"ct_acc", acc_bytes, {acc_bytes}, {w}}, {"ct_rhs", rhs_bytes, {}, {}}
+        {"ct_rhs", rhs_bytes, {}, {}}
     };
+    if (!decl.direct_quantize) { footprints.push_back({"ct_acc", acc_bytes, {acc_bytes}, {w}}); }
     if (scratch.pad) {
         const int64_t pad_reads = CheckedProduct({mb, kp, elem_bytes, taps}, "pad read traffic");
         CheckedProduct({CheckedSum({traffic_bound, scratch.pad, pad_reads}, "padded traffic bound"),
                         volume_factor}, "whole-tile padded access bound");
         footprints.push_back({"ct_pad", scratch.pad, {}, {}});
-        compute.writes.push_back("ct_pad");
-        compute.reads.push_back("ct_pad");
-        compute.write_numel.push_back(scratch.pad);
-        compute.write_scale.push_back(c);  // one clear per macro, independent of width scale
-        compute.write_tail_clipped_axes.push_back({c});
-        compute.read_numel.push_back(pad_reads);
-        compute.read_scale.push_back(w);
+        auto & packing = decl.direct_quantize ? pack : compute;
+        packing.writes.push_back("ct_pad");
+        packing.reads.push_back("ct_pad");
+        packing.write_numel.push_back(scratch.pad);
+        packing.write_scale.emplace_back();  // one fixed-size pad row per pack invocation
+        packing.write_tail_clipped_axes.emplace_back();
+        packing.read_numel.push_back(pad_reads);
+        packing.read_scale.push_back(w);
     }
-    decl.problem = DeclareLoopSchedule({compute}, std::move(axes), std::move(footprints));
+    std::vector<SpeCallDecl> calls;
+    if (decl.direct_quantize) { calls.push_back(std::move(pack)); }
+    calls.push_back(std::move(compute));
+    decl.problem = DeclareLoopSchedule(std::move(calls), std::move(axes), std::move(footprints));
     return decl;
 }
 
