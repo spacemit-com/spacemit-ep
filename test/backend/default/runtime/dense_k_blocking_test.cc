@@ -4,13 +4,18 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
+#include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_dense_analysis.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
 #include "backend/default/impl/spine_compute_packed_kernels.h"
@@ -19,13 +24,16 @@
 #include "backend/spine_executor_factory.h"
 #include "core/core.h"
 #include "operator_test_utils.h"
+#include "pir_item_fixture.h"
 #include "spert.hpp"
 #include "spert_arch_info.h"
 
 namespace spacemit::test {
 namespace {
 
+using operator_impl::ConvKernelConfig;
 using operator_impl::detail::DenseAnalysisOptions;
+using operator_impl::detail::DenseAReuseMode;
 using operator_impl::detail::DenseKMode;
 using operator_impl::detail::IsPackRowStrideAliasing;
 using operator_impl::detail::MatMulTileAnalysis;
@@ -400,6 +408,858 @@ std::vector<double> DeterministicValues(size_t count, double scale, int mod, int
     return out;
 }
 
+// Use explicit target geometry so schedule tests are independent of the host backend.
+operator_impl::detail::DenseSchedule FcSchedule(int64_t         m,
+                                                int64_t         n,
+                                                int64_t         k,
+                                                int64_t         bytes      = 2,
+                                                int64_t         workers    = 8,
+                                                bool            track1     = true,
+                                                SpineCoreArchID target     = SpineCoreArchID::CoreArchA100,
+                                                int64_t         budget     = operator_impl::detail::kDenseSharedABudget,
+                                                bool            allow_k    = true,
+                                                bool            tile_cache = true) {
+    namespace detail = operator_impl::detail;
+    ConvKernelConfig config;
+    config.mb =
+        target == SpineCoreArchID::CoreArchA60 || target == SpineCoreArchID::CoreArchX100 ? 8 : (bytes == 4 ? 8 : 16);
+    config.nb         = target == SpineCoreArchID::CoreArchA60 || target == SpineCoreArchID::CoreArchX100 ? 16 : 32;
+    config.kb         = bytes == 1 && target == SpineCoreArchID::CoreArchA100 ? 16 : 8;
+    config.groups     = 1;
+    config.perm_inner = false;
+    operator_impl::NativeKernelOptions options;
+    SpineArchInfoDef                   arch{};
+    arch.fields.core_arch_id          = target;
+    options.arch                      = arch.value;
+    options.workers                   = workers;
+    options.vector_bits               = target == SpineCoreArchID::CoreArchA60 ? 256 : 1024;
+    options.shared_mem_bytes          = target == SpineCoreArchID::CoreArchA60 ? 128 * 1024 : 384 * 1024;
+    const int64_t             total_a = detail::CeilDivide(m, config.mb) * config.mb * k * bytes;
+    const bool                coop    = workers > 1 && total_a >= 16 * 1024;
+    detail::DenseKChunkConfig chunk;
+    chunk.allow_seq_k           = allow_k;
+    chunk.allow_split_k         = allow_k && workers > 1;
+    chunk.allow_tiled_split_k   = chunk.allow_split_k;
+    chunk.allow_shared_packed_a = coop && (track1 || total_a <= detail::kDenseKChunkSharedABudget);
+    chunk.allow_tiled_shared_a  = track1 && coop;
+    chunk.allow_a_tile_cache    = track1 && tile_cache;
+    chunk.pack_row_aliasing     = track1 && IsPackRowStrideAliasing(k * bytes, bytes, m, config.mb, bytes, target);
+    chunk.shared_a_budget       = budget;
+    chunk.acc_tile_bytes        = config.mb * config.nb * 4;
+    return detail::MakeDenseSchedule(
+        m, n, k, 1, bytes, [=](int64_t, int64_t) { return n * 4; }, false, config, options,
+        coop && ((track1 && bytes < 4) || total_a <= detail::kDensePackedACacheBudget), true, chunk);
+}
+
+auto FcScheduleIdentity(const operator_impl::detail::DenseSchedule & p) {
+    return std::make_tuple(p.k_mode, p.m_tile, p.n_tile, p.k_tile, p.m_threads, p.n_threads, p.split_k, p.order,
+                           p.m_macro, p.n_macro, p.shared_a_m_macro, p.shared_a_bytes, p.a_cache_bytes,
+                           p.partials_bytes, p.workspace_bytes, p.tcm.a_offset, p.tcm.b_offset, p.tcm.acc_offset);
+}
+
+TEST(DenseKBlocking, Track1TargetSchedulesAndRegressions) {
+    struct Case {
+        const char * name;
+        int64_t      m, n, k, bytes;
+    };
+
+    const Case cases[] = {
+        { "0.8b_768 fc2+", 2304, 768,  3072, 2 },
+        { "2b_768 fc2+",   2304, 1024, 4096, 2 },
+        { "2b_768 fc1",    2304, 4096, 1024, 2 },
+        { "30b_768 fc2+",  2304, 1152, 4304, 1 },
+        { "0.8b_384 fc1",  576,  3072, 768,  2 },
+        { "0.8b_384 fc2+", 576,  768,  3072, 2 },
+        { "vitb16 fc1",    197,  3072, 768,  2 },
+        { "vitb16 fc2",    197,  768,  3072, 2 },
+    };
+    for (const auto & c : cases) {
+        SCOPED_TRACE(c.name);
+        const auto p = FcSchedule(c.m, c.n, c.k, c.bytes);
+        if (c.m == 2304) {
+            EXPECT_GT(p.shared_a_bytes, 0);
+            EXPECT_EQ(p.shared_a_m_macro > 0, c.k != 1024);
+            EXPECT_EQ(p.k_mode, c.bytes == 1 || c.k == 1024 ? DenseKMode::None : DenseKMode::SeqK);
+        }
+        EXPECT_LE(p.shared_a_bytes, operator_impl::detail::kDenseSharedABudget);
+        EXPECT_LE(p.a_cache_bytes * p.workers, operator_impl::detail::kDenseSharedABudget);
+        EXPECT_LE(p.tcm.required_bytes, 384 * 1024);
+        if (p.shared_a_m_macro > 0) {
+            EXPECT_EQ(p.shared_a_m_macro % p.mb, 0);
+            EXPECT_LT(p.shared_a_m_macro, c.m);
+            EXPECT_EQ(p.shared_a_bytes, p.shared_a_m_macro * c.k * c.bytes);
+            EXPECT_GT(p.n_threads, 1);
+            EXPECT_EQ(p.a_cache_bytes, 0);
+        }
+        if (c.m < 1000) {
+            for (const int64_t workers : { 1, 4, 8 }) {
+                EXPECT_EQ(FcScheduleIdentity(FcSchedule(c.m, c.n, c.k, c.bytes, workers)),
+                          FcScheduleIdentity(FcSchedule(c.m, c.n, c.k, c.bytes, workers, false)));
+            }
+        }
+    }
+    for (const auto target :
+         { SpineCoreArchID::CoreArchA100, SpineCoreArchID::CoreArchA60, SpineCoreArchID::CoreArchX100 }) {
+        for (const int64_t workers : { 1, 4, 8 }) {
+            const auto small = FcSchedule(197, 768, 64, 2, workers, true, target);
+            EXPECT_EQ(FcScheduleIdentity(small),
+                      FcScheduleIdentity(FcSchedule(197, 768, 64, 2, workers, false, target)));
+            const auto fp32 = FcSchedule(197, 768, 3072, 4, workers, true, target);
+            if (target == SpineCoreArchID::CoreArchA100) {
+                EXPECT_EQ(fp32.k_mode, DenseKMode::None);
+            }
+            EXPECT_EQ(fp32.shared_a_m_macro, 0);
+            EXPECT_EQ(FcScheduleIdentity(fp32),
+                      FcScheduleIdentity(FcSchedule(197, 768, 3072, 4, workers, false, target)));
+        }
+    }
+}
+
+TEST(DenseKBlocking, Track1TiledNoneCapsWorkerScratchToSlab) {
+    namespace detail = operator_impl::detail;
+    for (const auto target : { SpineCoreArchID::CoreArchA100, SpineCoreArchID::CoreArchA60 }) {
+        for (const auto shape : {
+                 std::array<int64_t, 3>{ 1639, 512, 2560 },
+                  std::array<int64_t, 3>{ 2049, 512, 4096 }
+        }) {
+            const auto [m, n, k] = shape;
+            SCOPED_TRACE(::testing::Message() << int(target) << " " << m << '/' << n << '/' << k);
+            // Full-K-only callers exercise the tiled None search independently of the K-mode gate.
+            const auto p = FcSchedule(m, n, k, 2, 8, true, target, detail::kDenseSharedABudget, false);
+            ASSERT_EQ(p.k_mode, DenseKMode::None);
+            ASSERT_GT(p.shared_a_m_macro, 0);
+            const auto per_m_slab = detail::CeilDivide(p.shared_a_m_macro / p.mb, p.m_threads) * p.mb;
+            EXPECT_LE(p.m_tile, per_m_slab);
+            EXPECT_LE(p.a_bytes, per_m_slab * k * 2);
+            EXPECT_LE(p.workspace_bytes, p.shared_a_bytes + p.workers * (per_m_slab * k * 2 + p.bias_bytes));
+        }
+    }
+}
+
+TEST(DenseKBlocking, Track1FullSharedALargeKRetainsTcmSeqK) {
+    for (const auto target : { SpineCoreArchID::CoreArchA100, SpineCoreArchID::CoreArchA60 }) {
+        const bool k3 = target == SpineCoreArchID::CoreArchA100;
+        for (const int64_t m : (k3 ? std::array<int64_t, 2>{ 1024, 1280 } : std::array<int64_t, 2>{ 576, 1024 })) {
+            for (const int64_t n : { 768, 1024 }) {
+                if (!k3 && n != 1024) {
+                    continue;
+                }
+                const auto p = FcSchedule(m, n, k3 ? 2560 : 4096, 2, 8, true, target);
+                SCOPED_TRACE(::testing::Message() << int(target) << " M/N=" << m << '/' << n);
+                EXPECT_EQ(p.k_mode, DenseKMode::SeqK);
+                EXPECT_GE(p.tcm.b_offset, 0);
+                EXPECT_GE(p.tcm.acc_offset, 0);
+                if (k3) {
+                    EXPECT_GE(p.tcm.a_offset, 0);
+                } else {
+                    // K1's pre-Track1 SeqK already spills A; bound its K-slice scratch, not full-M A.
+                    EXPECT_LT(p.k_tile, 4096);
+                    EXPECT_LE(p.a_bytes * p.workers, operator_impl::detail::kDenseSharedABudget);
+                }
+                EXPECT_LE(p.workspace_bytes, 8 * 1024 * 1024 + p.workers * 384 * 1024);
+            }
+        }
+    }
+    // The expanded full-M sharing range still benefits short-K fc1.
+    const auto fc1 = FcSchedule(2304, 4096, 1024);
+    EXPECT_EQ(fc1.k_mode, DenseKMode::None);
+    EXPECT_EQ(fc1.order, operator_impl::detail::DenseLoopOrder::NM);
+    EXPECT_EQ(fc1.m_threads, 1);
+    EXPECT_EQ(fc1.n_threads, 8);
+    EXPECT_GT(fc1.shared_a_bytes, 0);
+    EXPECT_GE(fc1.tcm.a_offset, 0);
+    EXPECT_GE(fc1.tcm.b_offset, 0);
+}
+
+TEST(DenseKBlocking, Track1NonTiledSharingUsesAggregateClusterL2) {
+    for (const auto shape : {
+             std::array<int64_t, 2>{ 256, 2048 },
+              std::array<int64_t, 2>{ 320, 2048 },
+             std::array<int64_t, 2>{ 256, 3072 }
+    }) {
+        for (const bool track1 : { false, true }) {
+            const auto [m, k] = shape;
+            SCOPED_TRACE(::testing::Message() << m << '/' << k << " track1=" << track1);
+            const auto p = FcSchedule(m, 768, k, 2, 8, track1);
+            EXPECT_EQ(p.k_mode, DenseKMode::SeqK);
+            EXPECT_EQ(p.shared_a_m_macro, 0);
+            EXPECT_GT(p.shared_a_bytes, 0);
+            EXPECT_GE(p.tcm.a_offset, 0);
+            EXPECT_GE(p.tcm.b_offset, 0);
+            EXPECT_GE(p.tcm.acc_offset, 0);
+        }
+    }
+}
+
+TEST(DenseKBlocking, Track1SingleNCacheHonorsFlagAndBudget) {
+    namespace detail = operator_impl::detail;
+    for (const int64_t n : { 384, 512, 1024 }) {
+        SCOPED_TRACE(n);
+        const auto baseline = FcSchedule(576, n, 3072, 2, 4, false);
+        const auto cached   = FcSchedule(576, n, 3072, 2, 4);
+        EXPECT_EQ(baseline.k_mode, DenseKMode::SeqK);
+        EXPECT_EQ(baseline.m_threads, 4);
+        EXPECT_EQ(baseline.n_threads, 1);
+        EXPECT_EQ(baseline.a_cache_bytes, 0);
+        EXPECT_EQ(baseline.shared_a_bytes, 576 * 3072 * 2);
+        EXPECT_EQ(cached.k_mode, baseline.k_mode);
+        EXPECT_EQ(cached.m_threads, baseline.m_threads);
+        EXPECT_EQ(cached.n_threads, baseline.n_threads);
+        EXPECT_EQ(cached.m_tile, baseline.m_tile);
+        EXPECT_EQ(cached.n_tile, baseline.n_tile);
+        EXPECT_EQ(cached.k_tile, baseline.k_tile);
+        EXPECT_GT(cached.a_cache_bytes, 0);
+        EXPECT_EQ(cached.shared_a_bytes, 0);
+        EXPECT_LE(cached.workers * cached.a_cache_bytes, detail::kDenseSharedABudget);
+        const auto disabled = FcSchedule(576, n, 3072, 2, 4, true, SpineCoreArchID::CoreArchA100,
+                                         detail::kDenseSharedABudget, true, false);
+        EXPECT_EQ(FcScheduleIdentity(disabled), FcScheduleIdentity(baseline));
+    }
+    for (const bool cache : { false, true }) {
+        for (const int64_t budget : { 0, 1, 128 * 1024, 4 * 1024 * 1024 }) {
+            const auto p = FcSchedule(576, 512, 3072, 2, 4, true, SpineCoreArchID::CoreArchA100, budget, true, cache);
+            EXPECT_LE(p.shared_a_bytes, budget);
+            EXPECT_LE(p.workers * p.a_cache_bytes, budget);
+            if (!cache) {
+                EXPECT_EQ(p.a_cache_bytes, 0);
+            }
+        }
+    }
+}
+
+TEST(DenseKBlocking, Track1Fp32PreservesOriginalSharingThreshold) {
+    for (const int64_t workers : { 1, 4, 8 }) {
+        const auto before = FcSchedule(576, 768, 3072, 4, workers, false);
+        const auto after  = FcSchedule(576, 768, 3072, 4, workers);
+        EXPECT_EQ(FcScheduleIdentity(after), FcScheduleIdentity(before));
+        EXPECT_EQ(after.k_mode, DenseKMode::None);
+        EXPECT_EQ(after.shared_a_bytes, 0);
+    }
+}
+
+TEST(DenseKBlocking, Track1TileCacheAndBudgetIsolation) {
+    namespace detail = operator_impl::detail;
+    const auto p     = FcSchedule(2304, 1024, 4096, 2, 1);
+    EXPECT_EQ(p.k_mode, DenseKMode::SeqK);
+    EXPECT_GT(p.a_cache_bytes, 0);
+    EXPECT_EQ(p.shared_a_bytes, 0);
+    EXPECT_EQ(p.a_cache_bytes, detail::Align(detail::CeilDivide(p.m_tile, p.mb) * p.mb * 4096 * 2));
+    for (const int64_t budget : { 0, 1, 128 * 1024, 4 * 1024 * 1024, 8 * 1024 * 1024 }) {
+        const auto a = FcSchedule(2304, 1024, 4096, 2, 8, true, SpineCoreArchID::CoreArchA100, budget);
+        EXPECT_LE(a.shared_a_bytes, budget);
+        EXPECT_LE(a.a_cache_bytes * a.workers, budget);
+        // Interleave budget and opt-in keys, then look up the original exact schedule.
+        FcSchedule(2304, 1024, 4096, 2, 8, false);
+        EXPECT_EQ(FcScheduleIdentity(a),
+                  FcScheduleIdentity(FcSchedule(2304, 1024, 4096, 2, 8, true, SpineCoreArchID::CoreArchA100, budget)));
+    }
+}
+
+TEST(DenseKBlocking, Track1CacheKeyFlagsMatchUncachedAnalysis) {
+    namespace detail = operator_impl::detail;
+    ConvKernelConfig config;
+    config.mb         = 16;
+    config.nb         = 32;
+    config.kb         = 8;
+    config.groups     = 1;
+    config.perm_inner = false;
+    operator_impl::NativeKernelOptions native;
+    SpineArchInfoDef                   arch{};
+    arch.fields.core_arch_id = SpineCoreArchID::CoreArchA100;
+    native.arch              = arch.value;
+    native.vector_bits       = 1024;
+    native.shared_mem_bytes  = 384 * 1024;
+    for (const int64_t workers : { 1, 8 }) {
+        native.workers = workers;
+        // Reverse order on the second pass to exercise cache hits after changing each individual bit.
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int index = 0; index < 8; ++index) {
+                const int flags = pass ? 7 - index : index;
+                SCOPED_TRACE(::testing::Message() << "workers=" << workers << " flags=" << flags);
+                detail::DenseKChunkConfig chunk;
+                chunk.allow_seq_k           = true;
+                chunk.allow_split_k         = workers > 1;
+                chunk.allow_tiled_split_k   = chunk.allow_split_k;
+                chunk.allow_shared_packed_a = workers > 1;
+                chunk.allow_tiled_shared_a  = (flags & 1) != 0;
+                chunk.allow_a_tile_cache    = (flags & 2) != 0;
+                chunk.pack_row_aliasing     = (flags & 4) != 0;
+                chunk.acc_tile_bytes        = 2048;
+                auto meta                   = [](int64_t, int64_t) {
+                    return int64_t{ 4096 };
+                };
+                const auto actual = detail::MakeDenseSchedule(2304, 1024, 4096, 1, 2, meta, false, config, native,
+                                                              workers > 1, true, chunk);
+                DenseAnalysisOptions opts;
+                opts.element_bytes           = 2;
+                opts.allow_2d_grid           = true;
+                opts.allow_a_cache           = true;
+                opts.allow_shared_packed_a   = workers > 1;
+                opts.allow_k_shared_packed_a = chunk.allow_shared_packed_a;
+                opts.allow_tiled_shared_a    = chunk.allow_tiled_shared_a;
+                opts.allow_a_tile_cache      = chunk.allow_a_tile_cache;
+                opts.pack_row_aliasing       = chunk.pack_row_aliasing;
+                opts.allow_seq_k             = true;
+                opts.allow_split_k           = chunk.allow_split_k;
+                opts.allow_tiled_split_k     = chunk.allow_tiled_split_k;
+                opts.acc_tile_bytes          = 2048;
+                opts.k_align                 = 8;
+                auto a_size                  = [](int64_t m, int64_t k) {
+                    return detail::Align(m * detail::CeilDivide(k, 8) * 8 * 2);
+                };
+                auto b_size = [](int64_t n, int64_t k) {
+                    return detail::Align(detail::CeilDivide(n, 32) * 32 * detail::CeilDivide(k, 8) * 8 * 2);
+                };
+                MatMulTileAnalysis analysis(2304, 1024, 4096, workers, a_size, b_size, 384 * 1024,
+                                            SpineCoreArchID::CoreArchA100, meta, {}, opts);
+                MatMulTileConfig   expected{ 16, 32, 8 };
+                analysis.BestTileConfig(expected);
+                EXPECT_EQ(actual.k_mode, expected.k_mode);
+                EXPECT_EQ(actual.m_tile, expected.m_tile);
+                EXPECT_EQ(actual.n_tile, expected.n_tile);
+                EXPECT_EQ(actual.k_tile, expected.k_tile);
+                EXPECT_EQ(actual.m_threads, expected.m_thread);
+                EXPECT_EQ(actual.n_threads, expected.n_thread);
+                EXPECT_EQ(actual.shared_a_m_macro, expected.shared_a_m_macro);
+                EXPECT_EQ(actual.a_reuse, expected.a_reuse);
+                EXPECT_EQ(actual.shared_a_bytes > 0, actual.a_reuse == DenseAReuseMode::SharedFull ||
+                                                         actual.a_reuse == DenseAReuseMode::SharedSlab);
+                EXPECT_EQ(actual.shared_a_m_macro > 0, actual.a_reuse == DenseAReuseMode::SharedSlab);
+                EXPECT_EQ(actual.a_cache_bytes > 0, actual.a_reuse == DenseAReuseMode::WorkerTile);
+            }
+        }
+    }
+}
+
+// Exercise the real constant dispatcher with scalar artifacts and an explicit A100 cost profile.
+// This proves the host execution path; it is not a K3 hardware/TCM measurement.
+void RunTrack1FcPath(int64_t    m,
+                     int64_t    n,
+                     int64_t    k,
+                     int64_t    bytes,
+                     int64_t    workers,
+                     DenseKMode mode,
+                     bool       tiled,
+                     bool       residual  = false,
+                     bool       dequant   = false,
+                     int64_t    batch     = 1,
+                     bool       trans_a   = false,
+                     bool       pitched   = false,
+                     bool       idle_tail = false) {
+    namespace detail = operator_impl::detail;
+    using namespace core::dtype;
+    constexpr int64_t        mb = 16, nb = 32;
+    const int64_t            kb        = bytes == 1 ? 16 : 8;
+    const auto               in_dtype  = bytes == 1 ? kInt8 : kFloat16;
+    const auto               out_dtype = dequant ? kFloat32 : in_dtype;
+    const int64_t            kc = detail::CeilDivide(k, kb), nc = detail::CeilDivide(n, nb);
+    const Dims               x_shape = batch > 1 ? (trans_a ? Dims{ batch, k, m } : Dims{ batch, m, k }) : Dims{ m, k };
+    const Dims               y_shape = batch > 1 ? Dims{ batch, m, n } : Dims{ m, n };
+    std::array<Tensor, 14>   tensors;
+    std::array<DLTensor, 14> views{};
+    std::vector<DLTensor *>  inputs(residual ? 14 : 9, nullptr);
+    auto bind = [&](size_t slot, DType dtype, const Dims & shape, const std::vector<double> & values) {
+        tensors[slot] = MakeTensor(dtype, shape, values);
+        auto & t      = tensors[slot];
+        views[slot]   = core::MakeTensor(t.bytes.data(), dtype, t.shape.size(), t.shape.data());
+        inputs[slot]  = &views[slot];
+    };
+    bind(0, in_dtype, x_shape, std::vector<double>(batch * m * k));
+    std::vector<double> packed_b(nc * kc * nb * kb, 0);
+    for (int64_t col = 0; col < n; ++col) {
+        for (const int64_t ki : { int64_t{ 0 }, k - 1 }) {
+            const int64_t at = ((col / nb * kc + ki / kb) * nb + col % nb) * kb + ki % kb;
+            packed_b[at]     = ki == 0 ? 1 + col % 7 : -1;
+        }
+    }
+    bind(1, in_dtype, { nc, kc, nb, kb }, packed_b);
+    std::vector<double> bias_values(n, 0.0);
+    if (bytes == 2) {
+        for (int64_t col = 0; col < n; ++col) {
+            bias_values[col] = double(col % 11 - 5) * 0.03125;
+        }
+    }
+    bind(2, kFloat32, { n }, bias_values);
+    bind(5, in_dtype, { kc * kb }, std::vector<double>(kc * kb));
+    if (bytes == 1) {
+        bind(6, kFloat32, { n }, std::vector<double>(n, 0.25));
+        bind(7, kInt32, { n }, std::vector<double>(n));
+        bind(8, kInt8, {}, { 0 });
+    }
+    if (residual) {
+        bind(9, out_dtype, y_shape, std::vector<double>(batch * m * n, 0.0625));
+    }
+    Tensor output   = MakeTensor(out_dtype, y_shape, std::vector<double>(batch * m * n));
+    auto   out_view = core::MakeTensor(output.bytes.data(), out_dtype, output.shape.size(), output.shape.data());
+    std::vector<DLTensor *> outputs{ &out_view };
+    Dims                    pitch_strides{ k + 8, 1 };
+    std::vector<uint8_t>    pitched_data;
+    if (pitched) {
+        ASSERT_EQ(batch, 1);
+        ASSERT_FALSE(trans_a);
+        pitched_data.assign(m * (k + 8) * bytes, 0xa5);
+        views[0].data    = pitched_data.data();
+        views[0].strides = pitch_strides.data();
+    }
+    PirItems      fixture;
+    const int64_t ep =
+        bytes == 1 ? (dequant ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) :
+                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+    const pir::AttributeMap attrs{
+        { "mb",          fixture.builder.int64_attr(mb)     },
+        { "nb",          fixture.builder.int64_attr(nb)     },
+        { "kb",          fixture.builder.int64_attr(kb)     },
+        { "group",       fixture.builder.int64_attr(1)      },
+        { "epilogue",    fixture.builder.int64_attr(ep)     },
+        { "transA",      fixture.builder.bool_attr(trans_a) },
+        { "perm_inner",  fixture.builder.bool_attr(false)   },
+        { "binary_type", fixture.builder.str_attr("add")    },
+    };
+    auto item = fixture.Wire(residual ? "pd_op.matmul_mmt4d_constant_with_binary" : "pd_op.matmul_mmt4d_constant",
+                             inputs, outputs, { 1, 2, 5, 6, 7, 8 }, attrs);
+    std::vector<operator_impl::SpineTensorInfo> specs;
+    for (const auto * view : inputs) {
+        if (!view) {
+            specs.emplace_back();
+            continue;
+        }
+        operator_impl::SpineTensorInfo spec(view->dtype, Dims(view->shape, view->shape + view->ndim));
+        if (view->strides) {
+            spec.element_strides.assign(view->strides, view->strides + view->ndim);
+        }
+        specs.push_back(spec);
+    }
+    operator_impl::SpineTensorInfo     out_spec(out_dtype, y_shape);
+    operator_impl::NativeKernelOptions options;
+    SpineArchInfoDef                   arch{};
+    arch.fields.core_arch_id = SpineCoreArchID::CoreArchA100;
+    options.arch             = arch.value;  // Portable scalar kernels unless the idle-tail stress case runs on K3.
+    if (idle_tail) {
+        // Preserve the exact multi-slab/idle-worker geometry, but avoid billions of scalar
+        // FP16 multiplies on RV64. The sparse reference below remains O(M*N), independent of K.
+        const auto native = spert::backend_info(spert::default_backend());
+        if (native.core_arch_id == static_cast<int>(SpineCoreArchID::CoreArchA100)) {
+            SpineCoreInfo::GetSpineCoreArchInfo(arch, SpineCoreArchID::CoreArchA100);
+            options.arch = arch.value;
+        }
+    }
+    options.workers          = workers;
+    options.vector_bits      = 1024;
+    options.shared_mem_bytes = 384 * 1024;
+    auto dispatch            = operator_impl::CreateMatmulMmt4dConstantDispatch(*item, specs, out_spec, options);
+    dispatch->ReDispatch(*item, specs, out_spec, options);
+    ConvKernelConfig config;
+    config.mb         = mb;
+    config.nb         = nb;
+    config.kb         = kb;
+    config.groups     = 1;
+    config.perm_inner = false;
+    detail::DenseKChunkConfig chunk;
+    chunk.allow_seq_k           = true;
+    chunk.allow_split_k         = workers > 1 && (!trans_a || batch == 1 || m % mb == 0);
+    chunk.allow_tiled_split_k   = chunk.allow_split_k;
+    const bool coop             = workers > 1 && !pitched && !trans_a && batch * m * kc * kb * bytes >= 16 * 1024;
+    chunk.allow_shared_packed_a = coop;
+    chunk.allow_tiled_shared_a  = coop;
+    chunk.allow_a_tile_cache    = !pitched;
+    chunk.pack_row_aliasing   = !trans_a && IsPackRowStrideAliasing((pitched ? k + 8 : k) * bytes, bytes, batch * m, mb,
+                                                                    bytes, SpineCoreArchID::CoreArchA100);
+    chunk.acc_tile_bytes      = mb * nb * 4;
+    const auto metadata_bytes = detail::Align(nc * nb * 4) * (bytes == 1 ? 3 : 1);
+    const auto schedule       = detail::MakeDenseSchedule(
+        batch * m, n, k, 1, bytes, [=](int64_t, int64_t) { return metadata_bytes; }, false, config, options, coop,
+        !pitched && !(trans_a && batch > 1), chunk);
+    ASSERT_EQ(schedule.k_mode, mode);
+    ASSERT_EQ(schedule.shared_a_m_macro > 0, tiled);
+    if (tiled) {
+        ASSERT_GT(schedule.shared_a_bytes, 0);
+        ASSERT_GT(schedule.n_threads, 1);
+        ASSERT_EQ(schedule.a_cache_bytes, 0);
+    } else if (!pitched && (workers == 1 || trans_a)) {
+        ASSERT_GT(schedule.a_cache_bytes, 0);
+        ASSERT_EQ(schedule.shared_a_bytes, 0);
+    }
+    if (idle_tail) {
+        ASSERT_GT(schedule.shared_a_m_macro, 0);
+        const int64_t tail_m = batch * m % schedule.shared_a_m_macro;
+        ASSERT_GT(tail_m, 0);
+        ASSERT_LT(detail::CeilDivide(tail_m, mb), schedule.m_threads);
+        ASSERT_GE(detail::CeilDivide(batch * m, schedule.shared_a_m_macro), 3);
+        int64_t       idle_workers = 0;
+        const int64_t tail_start   = batch * m - tail_m;
+        for (int64_t worker = 0; worker < workers; ++worker) {
+            const auto range = detail::GetDenseMacroWorkerRange(schedule, worker, tail_start, batch * m, 0, n);
+            idle_workers += range.m_begin >= range.m_end;
+        }
+        ASSERT_GT(idle_workers, 0);
+        ASSERT_LT(idle_workers, workers);
+    }
+    const int64_t stage_k      = mode == DenseKMode::None ? k : schedule.k_tile;
+    const int64_t stage        = pitched ? detail::Align(schedule.m_tile * stage_k * bytes) : 0;
+    const bool    alias_staged = pitched && IsPackRowStrideAliasing(stage_k * bytes, bytes, schedule.m_tile, mb, bytes,
+                                                                    SpineCoreArchID::CoreArchA100);
+    const int64_t alias_bytes  = PackAliasStageBytes(mb, chunk.pack_row_aliasing || alias_staged);
+    ASSERT_EQ(dispatch->WorkspaceBytes(), schedule.workspace_bytes + workers * (stage + alias_bytes));
+    constexpr size_t                              guard = 64;
+    const size_t                                  ws    = dispatch->WorkspaceBytes();
+    std::unique_ptr<void, decltype(&spert::Free)> storage(spert::Alloc(ws + 2 * guard), &spert::Free);
+    ASSERT_NE(storage.get(), nullptr);
+    auto * root = static_cast<uint8_t *>(storage.get());
+    std::memset(root, 0xa5, ws + 2 * guard);
+    // More logical programs than physical workers exercises sync/yield and scratch reacquisition.
+    spert::Stream stream(spert::default_backend(), static_cast<uint32_t>(std::min<int64_t>(2, workers)));
+    ASSERT_TRUE(stream.valid());
+    double previous_reference = std::numeric_limits<double>::infinity();
+    for (int iteration = 0; iteration < (idle_tail ? 2 : 4); ++iteration) {
+        std::vector<double> reference(batch * m * n);
+        for (int64_t bi = 0; bi < batch; ++bi) {
+            for (int64_t row = 0; row < m; ++row) {
+                auto val = [&](int64_t ki) {
+                    return double((row * 5 + bi * 7 + iteration * 3 + (ki * 7) % 19) % 31 - 15) *
+                           (bytes == 1 ? 1.0 : 0.0625);
+                };
+                for (int64_t ki = 0; ki < k; ++ki) {
+                    const int64_t index = trans_a ? (bi * k + ki) * m + row : (bi * m + row) * k + ki;
+                    auto * dst = static_cast<uint8_t *>(views[0].data) + (pitched ? row * (k + 8) + ki : index) * bytes;
+                    if (bytes == 1) {
+                        *reinterpret_cast<int8_t *>(dst) = static_cast<int8_t>(val(ki));
+                    } else {
+                        const _spe_fp16_ v = static_cast<_spe_fp16_>(val(ki));
+                        std::memcpy(dst, &v, sizeof(v));
+                    }
+                }
+                for (int64_t col = 0; col < n; ++col) {
+                    double expected =
+                        (val(0) * (1 + col % 7) - val(k - 1)) * (bytes == 1 ? 0.25 : 1.0) + bias_values[col];
+                    if (bytes == 1 && !dequant) {
+                        expected = std::nearbyint(expected);
+                    }
+                    if (residual) {
+                        const double     rhs   = double(((bi * m + row) * 3 + col * 5 + iteration) % 13 - 6) * 0.015625;
+                        const _spe_fp16_ value = static_cast<_spe_fp16_>(rhs);
+                        std::memcpy(tensors[9].bytes.data() + ((bi * m + row) * n + col) * sizeof(value), &value,
+                                    sizeof(value));
+                        expected += rhs;
+                    }
+                    reference[(bi * m + row) * n + col] = expected;
+                }
+            }
+        }
+        // Guard the oracle itself: stale A, wrong slabs/batches and wrong N offsets must be distinguishable.
+        ASSERT_NE(reference[0], reference[1]);
+        ASSERT_NE(reference[6], reference[n + 6]);
+        ASSERT_NE(reference[6], previous_reference);
+        previous_reference = reference[6];
+        if (tiled) {
+            ASSERT_NE(reference[6], reference[schedule.shared_a_m_macro * n + 6]);
+        }
+        if (batch > 1) {
+            ASSERT_NE(reference[6], reference[m * n + 6]);
+        }
+        std::fill(output.bytes.begin(), output.bytes.end(), uint8_t{ 0xa5 });
+        if (iteration == 3) {
+            // Replay the same tiled plan without a Context, using only private DDR scratch.
+            for (int64_t worker = 0; worker < workers; ++worker) {
+                dispatch->Run(inputs, outputs, root + guard, worker, workers, nullptr);
+            }
+        } else {
+            auto future = stream.launch(spert::Grid(static_cast<uint32_t>(workers)), [&](spert::Context * context) {
+                dispatch->Run(inputs, outputs, root + guard, context->program_id(0), workers, context);
+            });
+            ASSERT_TRUE(future.valid());
+            ASSERT_EQ(future.sync(), spert::Status::Ok);
+        }
+        ExpectTensorNear(output, out_dtype, y_shape, reference, bytes == 1 && !dequant ? 1.0 : 1e-3);
+        EXPECT_TRUE(std::all_of(root, root + guard, [](uint8_t v) { return v == 0xa5; }));
+        EXPECT_TRUE(std::all_of(root + guard + ws, root + ws + 2 * guard, [](uint8_t v) { return v == 0xa5; }));
+    }
+}
+
+TEST(DenseKBlocking, Track1TiledSeqKResidualAndNullContext) {
+    RunTrack1FcPath(1025, 384, 4096, 2, 4, DenseKMode::SeqK, true, true);
+    RunTrack1FcPath(1025, 512, 4096, 2, 8, DenseKMode::SeqK, true, true);
+}
+
+TEST(DenseKBlocking, Track1TiledIdleTailParticipatesInEveryBarrier) {
+    RunTrack1FcPath(3857, 1024, 3072, 2, 8, DenseKMode::SeqK, true, false, false, 1, false, false, true);
+}
+
+TEST(DenseKBlocking, Track1TiledNoneFp16AndNullContext) {
+    RunTrack1FcPath(2049, 256, 2048, 2, 4, DenseKMode::None, true);
+}
+
+TEST(DenseKBlocking, Track1TiledNoneInt8RequantAndDequant) {
+    RunTrack1FcPath(2049, 256, 4096, 1, 4, DenseKMode::None, true);
+    RunTrack1FcPath(2049, 256, 4096, 1, 4, DenseKMode::None, true, false, true);
+}
+
+TEST(DenseKBlocking, Track1SeqKTileCacheAndPitchedFallback) {
+    RunTrack1FcPath(129, 1024, 4096, 2, 1, DenseKMode::SeqK, false);
+    RunTrack1FcPath(353, 512, 4096, 2, 4, DenseKMode::SeqK, false, false, false, 3, true);
+    RunTrack1FcPath(1025, 256, 4096, 2, 4, DenseKMode::SeqK, false, false, false, 1, false, true);
+}
+
+TEST(DenseKBlocking, Track1None4To8MiBRetainsPrivateCandidate) {
+    namespace detail    = operator_impl::detail;
+    // 4-8 MiB FP16 activation where even a single 16-row full-K A tile (1.5 MiB)
+    // exceeds K3 A100 384 KiB TCM and m_blocks (4) < threads (8): SharedFull is
+    // rejected for !a_in_tcm, so private 2D (nt > 1) None schedules must remain
+    // eligible in the search space and match allow_shared_packed_a=false.
+    constexpr int64_t m = 64, n = 2048, k = 49152, mb = 16, nb = 32, kb = 8;
+    auto              a_sz = [](int64_t mt, int64_t kt) {
+        return detail::Align(mt * detail::CeilDivide(kt, 8) * 8 * 2);
+    };
+    auto b_sz = [](int64_t nt, int64_t kt) {
+        return detail::Align(detail::CeilDivide(nt, 32) * 32 * detail::CeilDivide(kt, 8) * 8 * 2);
+    };
+    DenseAnalysisOptions opts;
+    opts.element_bytes         = 2;
+    opts.allow_2d_grid         = true;
+    opts.allow_a_cache         = true;
+    opts.allow_shared_packed_a = true;
+    opts.allow_tiled_shared_a  = false;
+    opts.allow_seq_k           = false;
+    opts.allow_split_k         = false;
+    opts.shared_a_budget       = detail::kDenseSharedABudget;
+    MatMulTileAnalysis analysis(
+        m, n, k, 8, a_sz, b_sz, 384 * 1024, SpineCoreArchID::CoreArchA100,
+        [](int64_t, int64_t) { return int64_t{ 2048 }; }, {}, opts);
+    MatMulTileConfig cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
+    analysis.BestTileConfig(cfg);
+    EXPECT_EQ(cfg.k_mode, DenseKMode::None);
+    EXPECT_EQ(cfg.a_reuse, DenseAReuseMode::None);
+    EXPECT_GT(cfg.n_thread, 1);
+
+    // Compare against allow_shared_packed_a=false: both must select the same private 2D plan.
+    opts.allow_shared_packed_a = false;
+    MatMulTileAnalysis priv_only(
+        m, n, k, 8, a_sz, b_sz, 384 * 1024, SpineCoreArchID::CoreArchA100,
+        [](int64_t, int64_t) { return int64_t{ 2048 }; }, {}, opts);
+    MatMulTileConfig priv_cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
+    priv_only.BestTileConfig(priv_cfg);
+    EXPECT_EQ(cfg.m_thread, priv_cfg.m_thread);
+    EXPECT_EQ(cfg.n_thread, priv_cfg.n_thread);
+    EXPECT_EQ(cfg.m_tile, priv_cfg.m_tile);
+    EXPECT_EQ(cfg.n_tile, priv_cfg.n_tile);
+
+    // Conversely, when full-K A tile fits TCM (2b_768 fc1: 4.5 MiB), SharedFull still wins.
+    const auto fc1 = FcSchedule(2304, 4096, 1024, 2, 8);
+    EXPECT_EQ(fc1.k_mode, DenseKMode::None);
+    EXPECT_EQ(fc1.a_reuse, DenseAReuseMode::SharedFull);
+    EXPECT_EQ(fc1.shared_a_m_macro, 0);
+    EXPECT_GT(fc1.shared_a_bytes, detail::kDensePackedACacheBudget);
+}
+
+TEST(DenseKBlocking, Track1MacroMCandidatesIncludeL2ResidencyTarget) {
+    namespace detail        = operator_impl::detail;
+    const auto    a100      = core::GetTargetHardwareProfile(SpineCoreArchID::CoreArchA100);
+    const int64_t l2_usable = (a100.cluster_l2_bytes * 3) / 4;
+
+    // A-heavy / moderate-B shapes on a single K3 cluster (FP16 3072x256x2048: A=12 MiB, B=1 MiB;
+    // INT8 6144x256x4096: A=24 MiB, B=1 MiB): an L2-resident slab (<= 768 KiB) keeps packed A
+    // in cluster L2 and beats larger 4-8 MiB DDR-spilling workspace slabs.
+    const auto l2_pref_fp16 = FcSchedule(3072, 256, 2048, 2, 4);
+    EXPECT_EQ(l2_pref_fp16.a_reuse, DenseAReuseMode::SharedSlab);
+    EXPECT_GT(l2_pref_fp16.shared_a_m_macro, 0);
+    EXPECT_LE(l2_pref_fp16.shared_a_bytes, l2_usable);
+
+    const auto l2_pref_int8 = FcSchedule(6144, 256, 4096, 1, 4);
+    EXPECT_EQ(l2_pref_int8.a_reuse, DenseAReuseMode::SharedSlab);
+    EXPECT_GT(l2_pref_int8.shared_a_m_macro, 0);
+    EXPECT_LE(l2_pref_int8.shared_a_bytes, l2_usable);
+
+    // B-heavy shape (2b_768 fc2: M=2304, N=1024, K=4096, FP16: A=18 MiB, B=8 MiB):
+    // Cost model must NOT blindly force an L2-sized slab because extra B sweeps & barriers cost more.
+    const auto b_heavy = FcSchedule(2304, 1024, 4096, 2, 8);
+    EXPECT_EQ(b_heavy.k_mode, DenseKMode::SeqK);
+    EXPECT_EQ(b_heavy.a_reuse, DenseAReuseMode::SharedSlab);
+    EXPECT_GT(b_heavy.shared_a_bytes, l2_usable);
+    EXPECT_LE(b_heavy.shared_a_bytes, detail::kDenseSharedABudget);
+}
+
+TEST(DenseKBlocking, Track1ExplicitAReuseModeMatchesAllocation) {
+    namespace detail      = operator_impl::detail;
+    auto check_invariants = [](const detail::DenseSchedule & s) {
+        switch (s.a_reuse) {
+            case DenseAReuseMode::None:
+                EXPECT_EQ(s.shared_a_bytes, 0);
+                EXPECT_EQ(s.shared_a_m_macro, 0);
+                EXPECT_EQ(s.a_cache_bytes, 0);
+                break;
+            case DenseAReuseMode::SharedFull:
+                EXPECT_GT(s.shared_a_bytes, 0);
+                EXPECT_EQ(s.shared_a_m_macro, 0);
+                EXPECT_EQ(s.a_cache_bytes, 0);
+                break;
+            case DenseAReuseMode::SharedSlab:
+                EXPECT_GT(s.shared_a_bytes, 0);
+                EXPECT_GT(s.shared_a_m_macro, 0);
+                EXPECT_LT(s.shared_a_m_macro, s.m);
+                EXPECT_EQ(s.a_cache_bytes, 0);
+                break;
+            case DenseAReuseMode::WorkerTile:
+                EXPECT_EQ(s.shared_a_bytes, 0);
+                EXPECT_EQ(s.shared_a_m_macro, 0);
+                EXPECT_GT(s.a_cache_bytes, 0);
+                break;
+        }
+    };
+    // SharedFull (4.5 MiB None FC1)
+    const auto s_full = FcSchedule(2304, 4096, 1024, 2, 8);
+    EXPECT_EQ(s_full.a_reuse, DenseAReuseMode::SharedFull);
+    check_invariants(s_full);
+
+    // SharedSlab (18 MiB SeqK FC2)
+    const auto s_slab = FcSchedule(2304, 1024, 4096, 2, 8);
+    EXPECT_EQ(s_slab.a_reuse, DenseAReuseMode::SharedSlab);
+    check_invariants(s_slab);
+
+    // WorkerTile (SeqK single-N tile cache)
+    const auto s_tile = FcSchedule(576, 512, 3072, 2, 4);
+    EXPECT_EQ(s_tile.a_reuse, DenseAReuseMode::WorkerTile);
+    check_invariants(s_tile);
+
+    // None (FP32 above 4 MiB legacy threshold, no cooperative sharing)
+    const auto s_none = FcSchedule(576, 768, 3072, 4, 8);
+    EXPECT_EQ(s_none.a_reuse, DenseAReuseMode::None);
+    check_invariants(s_none);
+}
+
+TEST(DenseKBlocking, Track1CooperativeValidateFailsBeforeBarrier) {
+    namespace detail = operator_impl::detail;
+    using namespace core::dtype;
+    constexpr int64_t mb = 16, nb = 32;
+
+    auto verify_all_workers_throw_before_sync =
+        [&](int64_t m, int64_t n, int64_t k, int64_t bytes, int64_t workers, bool residual,
+            const std::function<void(std::array<Tensor, 14> &, std::array<DLTensor, 14> &)> & mutate) {
+            const int64_t            kb       = bytes == 1 ? 16 : 8;
+            const auto               in_dtype = bytes == 1 ? kInt8 : kFloat16;
+            const int64_t            kc = detail::CeilDivide(k, kb), nc = detail::CeilDivide(n, nb);
+            std::array<Tensor, 14>   tensors;
+            std::array<DLTensor, 14> views{};
+            std::vector<DLTensor *>  inputs(residual ? 14 : 9, nullptr);
+            auto bind = [&](size_t slot, DType dtype, const Dims & shape, const std::vector<double> & values) {
+                tensors[slot] = MakeTensor(dtype, shape, values);
+                auto & t      = tensors[slot];
+                views[slot]   = core::MakeTensor(t.bytes.data(), dtype, t.shape.size(), t.shape.data());
+                inputs[slot]  = &views[slot];
+            };
+            bind(0, in_dtype, { m, k }, std::vector<double>(m * k, 0.0));
+            bind(1, in_dtype, { nc, kc, nb, kb }, std::vector<double>(nc * kc * nb * kb, 0.0));
+            bind(2, kFloat32, { n }, std::vector<double>(n, 0.0));
+            bind(3, kFloat32, {}, { -10.0 });
+            bind(4, kFloat32, {}, { 10.0 });
+            bind(5, in_dtype, { kc * kb }, std::vector<double>(kc * kb, 0.0));
+            if (bytes == 1) {
+                bind(6, kFloat32, { n }, std::vector<double>(n, 0.25));
+                bind(7, kInt32, { n }, std::vector<double>(n, 0.0));
+                bind(8, kInt8, {}, { 0.0 });
+            }
+            if (residual) {
+                bind(9, in_dtype, { m, n }, std::vector<double>(m * n, 0.0));
+                if (bytes == 1) {
+                    bind(10, kFloat32, {}, { 1.0 });
+                    bind(11, kInt8, {}, { 0.0 });
+                    bind(12, kFloat32, {}, { 1.0 });
+                    bind(13, kInt8, {}, { 0.0 });
+                }
+            }
+            Tensor output   = MakeTensor(in_dtype, { m, n }, std::vector<double>(m * n, 0.0));
+            auto   out_view = core::MakeTensor(output.bytes.data(), in_dtype, output.shape.size(), output.shape.data());
+            std::vector<DLTensor *> outputs{ &out_view };
+
+            PirItems      fixture;
+            const int64_t ep =
+                bytes == 1 ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+            const pir::AttributeMap attrs{
+                { "mb",          fixture.builder.int64_attr(mb)   },
+                { "nb",          fixture.builder.int64_attr(nb)   },
+                { "kb",          fixture.builder.int64_attr(kb)   },
+                { "group",       fixture.builder.int64_attr(1)    },
+                { "epilogue",    fixture.builder.int64_attr(ep)   },
+                { "transA",      fixture.builder.bool_attr(false) },
+                { "perm_inner",  fixture.builder.bool_attr(false) },
+                { "binary_type", fixture.builder.str_attr("add")  },
+            };
+            auto item = fixture.Wire(
+                residual ? "pd_op.matmul_mmt4d_constant_with_binary" : "pd_op.matmul_mmt4d_constant", inputs, outputs,
+                residual ? std::initializer_list<size_t>{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13 } :
+                           std::initializer_list<size_t>{ 1, 2, 3, 4, 5, 6, 7, 8 },
+                attrs);
+            std::vector<operator_impl::SpineTensorInfo> specs;
+            for (const auto * view : inputs) {
+                if (!view) {
+                    specs.emplace_back();
+                } else {
+                    specs.emplace_back(view->dtype, Dims(view->shape, view->shape + view->ndim));
+                }
+            }
+            operator_impl::SpineTensorInfo     out_spec(in_dtype, { m, n });
+            operator_impl::NativeKernelOptions options;
+            SpineArchInfoDef                   arch{};
+            arch.fields.core_arch_id = SpineCoreArchID::CoreArchA100;
+            options.arch             = arch.value;
+            options.workers          = workers;
+            options.vector_bits      = 1024;
+            options.shared_mem_bytes = 384 * 1024;
+            auto dispatch = operator_impl::CreateMatmulMmt4dConstantDispatch(*item, specs, out_spec, options);
+            dispatch->ReDispatch(*item, specs, out_spec, options);
+            const size_t         ws = std::max<size_t>(64, dispatch->WorkspaceBytes());
+            std::vector<uint8_t> workspace(ws, 0);
+
+            // Mutate runtime operand after dispatch so cooperative Run() must reject before any sync().
+            mutate(tensors, views);
+            spert::Stream stream(spert::default_backend(), static_cast<uint32_t>(std::min<int64_t>(2, workers)));
+            ASSERT_TRUE(stream.valid());
+            std::atomic<int> thrown{ 0 };
+            auto future = stream.launch(spert::Grid(static_cast<uint32_t>(workers)), [&](spert::Context * context) {
+                try {
+                    dispatch->Run(inputs, outputs, workspace.data(), context->program_id(0), workers, context);
+                } catch (const std::exception &) {
+                    thrown.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+            ASSERT_TRUE(future.valid());
+            ASSERT_EQ(future.sync(), spert::Status::Ok);
+            EXPECT_EQ(thrown.load(), workers);
+        };
+
+    // 1. SharedSlab FP16 (2049x256x2048, t=4): invalid clip bounds (min > max, NaN) and missing bias.
+    ASSERT_EQ(FcSchedule(2049, 256, 2048, 2, 4).a_reuse, DenseAReuseMode::SharedSlab);
+    verify_all_workers_throw_before_sync(2049, 256, 2048, 2, 4, false, [](auto & t, auto &) {
+        const float hi = 5.0f, lo = 1.0f;
+        std::memcpy(t[3].bytes.data(), &hi, sizeof(hi));
+        std::memcpy(t[4].bytes.data(), &lo, sizeof(lo));
+    });
+    verify_all_workers_throw_before_sync(2049, 256, 2048, 2, 4, false, [](auto & t, auto &) {
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(t[3].bytes.data(), &nan_v, sizeof(nan_v));
+    });
+    verify_all_workers_throw_before_sync(2049, 256, 2048, 2, 4, false, [](auto &, auto & v) { v[2].data = nullptr; });
+
+    // 2. SharedSlab INT8 + residual (2049x256x4096, t=4): missing scale/cols_sum and invalid out_scale <= 0 / NaN.
+    ASSERT_EQ(FcSchedule(2049, 256, 4096, 1, 4).a_reuse, DenseAReuseMode::SharedSlab);
+    verify_all_workers_throw_before_sync(2049, 256, 4096, 1, 4, true, [](auto &, auto & v) { v[6].data = nullptr; });
+    verify_all_workers_throw_before_sync(2049, 256, 4096, 1, 4, true, [](auto &, auto & v) { v[7].data = nullptr; });
+    verify_all_workers_throw_before_sync(2049, 256, 4096, 1, 4, true, [](auto & t, auto &) {
+        const float zero = 0.0f;
+        std::memcpy(t[12].bytes.data(), &zero, sizeof(zero));
+    });
+    verify_all_workers_throw_before_sync(2049, 256, 4096, 1, 4, true, [](auto & t, auto &) {
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(t[12].bytes.data(), &nan_v, sizeof(nan_v));
+    });
+
+    // 3. SharedFull FP16 (256x1024x1024, t=4): verify full-A cooperative path also fails before sync().
+    ASSERT_EQ(FcSchedule(256, 1024, 1024, 2, 4).a_reuse, DenseAReuseMode::SharedFull);
+    verify_all_workers_throw_before_sync(256, 1024, 1024, 2, 4, false, [](auto & t, auto &) {
+        const float hi = 2.0f, lo = -2.0f;
+        std::memcpy(t[3].bytes.data(), &hi, sizeof(hi));
+        std::memcpy(t[4].bytes.data(), &lo, sizeof(lo));
+    });
+}
+
 TEST(DenseKBlocking, RooflineSelectsNoneSeqKAndSplitKAcrossTargets) {
     namespace detail = operator_impl::detail;
 
@@ -751,7 +1611,7 @@ TEST(DenseKBlocking, RooflineSelectsNoneSeqKAndSplitKAcrossTargets) {
             MatMulTileConfig qwen_cfg{ mb, nb, kb, 1, 1, 1, DenseKMode::None, false };
             qwen_an.BestTileConfig(qwen_cfg);
             EXPECT_EQ(qwen_cfg.k_mode, DenseKMode::SeqK);
-            EXPECT_TRUE(qwen_cfg.use_shared_a);
+            EXPECT_EQ(qwen_cfg.a_reuse, DenseAReuseMode::SharedFull);
             const int64_t acc_b =
                 detail::Align(detail::CeilDivide(qwen_cfg.m_tile, mb) * detail::CeilDivide(qwen_cfg.n_tile, nb) * 2048);
             const auto plc = PlaceDenseStorageWithAcc(a_f16(qwen_cfg.m_tile, qwen_cfg.k_tile),

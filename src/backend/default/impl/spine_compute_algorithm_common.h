@@ -348,6 +348,21 @@ class AlgorithmEpilogue {
         copy(cols_sum_);
     }
 
+    // Validate epilogue parameter pointers and scalar bounds in O(1) without
+    // copying channel metadata, so cooperative dispatches fail before any sync.
+    void Validate(const std::vector<DLTensor *> & inputs) const {
+        auto check = [&](const MetadataField & field) {
+            if (field.offset >= 0) {
+                SPINE_EXPECT(detail::BufferData(inputs[field.slot]), "missing prepared algorithm parameter {}",
+                             field.slot);
+            }
+        };
+        check(bias_);
+        check(scale_);
+        check(cols_sum_);
+        (void) Bind(inputs, 0, 1, nullptr);
+    }
+
     sk::spe_epilogue_params_t<float> Bind(const std::vector<DLTensor *> & inputs,
                                           int64_t                         channel,
                                           int64_t                         nb,
@@ -355,7 +370,7 @@ class AlgorithmEpilogue {
         sk::spe_epilogue_params_t<float> ep{};
         auto *                           meta    = static_cast<uint8_t *>(metadata);
         auto                             address = [&](const MetadataField & field) -> uint8_t * {
-            return field.offset < 0 ? nullptr : meta + field.offset + channel * field.bytes;
+            return (field.offset < 0 || !meta) ? nullptr : meta + field.offset + channel * field.bytes;
         };
         ep.parameters.AddBias.bias                     = reinterpret_cast<float *>(address(bias_));
         ep.parameters.AddBias.bias_stride_0            = bias_.offset < 0 ? 0 : nb * bias_.bytes;

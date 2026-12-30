@@ -122,6 +122,7 @@ build/x86_64/Release/test/backend/default/spacemit_ep_test_backend_default \
 
 ### 2. Default 后端（`backend/default/`）
 - `runtime/` 覆盖单 Arena 离线内存规划与高水位扩容（`runtime_memory_plan_test.cc`）、多副本常量共享/形状缓存 LRU/执行分层与工作区（`executor_lifecycle_test.cc`）以及覆盖各算子族的物理行距与尾部保护契约（`pitched_layout_contract_test.cc`）。
+- `runtime/dense_k_blocking_test.cc` 的 `DenseKBlocking.Track1*` 检查显式 `DenseAReuseMode`（`None`/`SharedFull`/`SharedSlab`/`WorkerTile`）与工作区分配不变式、4–8 MiB `None` 私有 2D 候选保留、workspace 上限与有效 L2 驻留双目标 slab 候选、slab 内 M tile 上限、full-M 共享计价、跨 cluster L2、cache 开关/预算与 schedule cache 隔离，并包含多线程协作路径下 `AlgorithmEpilogue::Validate` 非法 clip bounds / 缺失元数据 / 非法残差缩放的 barrier 前确定性抛错负向用例。数值用例以 A100 成本参数选择计划、以 scalar artifact 执行真实常量 MatMul dispatch（idle-tail 压力用例在原生 K3 上启用匹配的硬件 kernel，保留相同多 slab 和空闲尾部 worker；解析参考复杂度为 O(M×N)），覆盖重复执行、FP16 残差、INT8 requant/dequant、转置批次、pitch 及无 context 回退。host 执行证明路径与数值，不代表 K3 TCM 或性能验证。
 - `operator/` 按 10 个算子族组织为 13 个测试文件，全部采用**纯 C++ 独立手写数值参考**（不依赖 ONNX Runtime 执行会话），并按 Fast / Extended 分层：
   - **Convolution**（`conv_test.cc`、`conv_transpose_test.cc`）：覆盖 1D/2D/3D 标准卷积（`G=1`）、分组卷积、Depthwise/Grouped-Depthwise 卷积，覆盖 FP32、FP16、静态 INT8、动态 INT8 实数输出（F32/F16）、ConvAdd、DirectConv 尾部与膨胀回归、ConvExpand、DeformConv 以及 ConvTranspose1D/2D/3D。
   - **MatMul**（`matmul_test.cc`）：覆盖常量与运行时 MatMul/Gemm（含向量权重、偏置融合、反量化）、`DynamicQuantizeMatMul`、`MatMulInteger`、`Einsum` 收缩、对齐与尾部维度、广播与跨 K 块非对称零点行补偿。

@@ -17,6 +17,13 @@ enum class DenseKMode : uint8_t {
     SplitK = 2,
 };
 
+enum class DenseAReuseMode : uint8_t {
+    None       = 0,  // On-the-fly packing without cross-loop A buffer reuse
+    SharedFull = 1,  // Cooperative full-M (or Split-K m_macro strip) shared packed A
+    SharedSlab = 2,  // Cooperative Macro-M slab shared packed A (`shared_a_m_macro`)
+    WorkerTile = 3,  // Barrier-free per-worker private packed-A cache
+};
+
 struct DenseTcmLayout {
     int64_t a_offset{ -1 }, b_offset{ -1 }, acc_offset{ -1 }, bias_offset{ -1 };
     int64_t required_bytes{ 0 };
