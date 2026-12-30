@@ -15,7 +15,9 @@
 #include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace spacemit::test {
@@ -378,13 +380,36 @@ TEST(OperatorPatchEmbed, QwenU8TemporalRepeatWithFusedResidual) {
     };
     const auto result = RunGraph(b.Build(), frame, init, /*workers=*/4, "patch_embed_mmt4d_with_binary");
 
+    // Compute reference directly from the UNFOLDED repeated-input MatMul
+    // (sum_t x * w_t in FP16 input / FP32 accum) to prove true fusion equivalence.
     std::vector<double> norm(u8.size());
     for (size_t i = 0; i < u8.size(); ++i) {
-        norm[i] = static_cast<double>(
-            static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>((u8[i] - 127.5) / 127.5))));
+        const float uf = static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(u8[i])));
+        const float s  = static_cast<float>(static_cast<_spe_fp16_>(uf - 127.5f));
+        norm[i]        = static_cast<double>(static_cast<float>(static_cast<_spe_fp16_>(s / 127.5f)));
     }
-    const auto ref = ReferencePatchEmbed(norm, 1, kH, kW, 3, /*nhwc=*/true, w_folded, kOc, 16, 16,
-                                         Values(init.at("bias")), { 2, 2 }, Values(frame.at("pos")));
+    const auto          w_q   = Values(init.at("w2d"));
+    const auto          b_q   = Values(init.at("bias"));
+    const auto          pos_q = Values(frame.at("pos"));
+    std::vector<double> ref(static_cast<size_t>(kL * kOc), 0.0);
+    for (int64_t t_idx = 0; t_idx < kL; ++t_idx) {
+        const auto [gy, gx] = DecodeTokenGrid(t_idx, kH / 16, kW / 16, { 2, 2 });
+        for (int64_t o = 0; o < kOc; ++o) {
+            double acc = b_q[static_cast<size_t>(o)];
+            for (int64_t c = 0; c < 3; ++c) {
+                for (int64_t trep = 0; trep < 2; ++trep) {
+                    for (int64_t kh = 0; kh < 16; ++kh) {
+                        for (int64_t kw = 0; kw < 16; ++kw) {
+                            const size_t x_idx = static_cast<size_t>(((gy * 16 + kh) * kW + (gx * 16 + kw)) * 3 + c);
+                            const size_t w_idx = static_cast<size_t>(o * 1536 + ((c * 2 + trep) * 16 + kh) * 16 + kw);
+                            acc += norm[x_idx] * w_q[w_idx];
+                        }
+                    }
+                }
+            }
+            ref[static_cast<size_t>(t_idx * kOc + o)] = acc + pos_q[static_cast<size_t>(t_idx * kOc + o)];
+        }
+    }
     ExpectTensorNear(result.at("y"), kFloat16, { kL, kOc }, ref, /*atol=*/5e-2, /*rtol=*/1e-2);
 }
 
@@ -430,8 +455,14 @@ TEST(OperatorPatchEmbed, PerChannelRgbLutFp16AndFp32) {
         std::vector<double> norm(u8.size());
         for (size_t i = 0; i < u8.size(); ++i) {
             const size_t c = i % 3;
-            const double v = (u8[i] - means[c]) * invs[c];
-            norm[i]        = dtype == kFloat16 ? static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(v))) : v;
+            if (dtype == kFloat16) {
+                const float uf = static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(u8[i])));
+                const float s  = static_cast<float>(static_cast<_spe_fp16_>(uf - static_cast<float>(means[c])));
+                norm[i] =
+                    static_cast<double>(static_cast<float>(static_cast<_spe_fp16_>(s * static_cast<float>(invs[c]))));
+            } else {
+                norm[i] = (u8[i] - means[c]) * invs[c];
+            }
         }
         const auto ref = ReferencePatchEmbed(norm, 1, kH, kW, 3, /*nhwc=*/true, Values(init.at("w")), kOc, 8, 8,
                                              Values(init.at("bias")));
@@ -631,10 +662,17 @@ TEST(OperatorPatchEmbed, PitchedNonCompactViewsAndGuardsIntact) {
     mlir::speir::speoperator::workspace_detail::Prepared<pe::Context> prep{};
     ASSERT_EQ(pe::BindPlan(sel, in_descs.data(), in_descs.size(), out_buf.view, /*workers=*/2, &prep), nullptr);
 
+    // Test real concurrent execution with simulated hardware TCM buffer.
     std::vector<uint8_t>            ws(prep.worker_bytes * 2, 0);
     const std::array<DLTensor *, 6> in_ptrs{ &x_buf.view, &w_t, &b_t, &pad_t, &lut_t, &res_buf.view };
+    std::vector<std::thread>        threads;
     for (int64_t wid = 0; wid < 2; ++wid) {
-        pe::Forward(prep.context, in_ptrs.data(), out_buf.view, wid, 2, spert::SharedBufferView{}, ws.data());
+        threads.emplace_back([&, wid]() {
+            pe::Forward(prep.context, in_ptrs.data(), out_buf.view, wid, 2, spert::SharedBufferView{}, ws.data());
+        });
+    }
+    for (auto & th : threads) {
+        th.join();
     }
 
     x_buf.ExpectGuardsIntact();
@@ -651,6 +689,254 @@ TEST(OperatorPatchEmbed, PitchedNonCompactViewsAndGuardsIntact) {
     ASSERT_EQ(actual.size(), ref.size());
     for (size_t i = 0; i < ref.size(); ++i) {
         EXPECT_NEAR(actual[i], ref[i], 1e-4) << "at index " << i;
+    }
+}
+
+TEST(OperatorPatchEmbed, DynamicConvNonDivisibleFallbackPreservesBehavior) {
+    using namespace core::dtype;
+    GraphBuilder b("dyn_conv_trunc");
+    TensorMap    init;
+    b.AddInput("x", { 1, core::kSpineDynamicDim, core::kSpineDynamicDim, 3 }, kFloat32);
+    AddInitializer(b, init, "w", kFloat32, { 16, 3, 2, 2 }, DeterministicFloat(16 * 3 * 4, 0.05, 1));
+    AddInitializer(b, init, "rshape", kInt64, { 3 }, { 0, -1, 16 });
+    b.AddTensor("c", { 1, -1, -1, 16 }, kFloat32);
+    b.AddOutput("y", { 1, -1, 16 }, kFloat32);
+    auto & conv     = b.AddNode("conv", "Conv", { "x", "w" }, { "c" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("kernel_shape", Dims{ 2, 2 });
+    conv.AddAttribute("strides", Dims{ 2, 2 });
+    b.AddNode("rs", "Reshape", { "c", "rshape" }, { "y" });
+
+    // Execute 4x4 -> 5x4 -> 4x4: 5x4 must legally truncate to 2x2=4 tokens via unfused Conv!
+    std::vector<TensorMap> batches{
+        { { "x", MakeTensor(kFloat32, { 1, 4, 4, 3 }, DeterministicFloat(4 * 4 * 3, 0.1, 1)) } },
+        { { "x", MakeTensor(kFloat32, { 1, 5, 4, 3 }, DeterministicFloat(5 * 4 * 3, 0.1, 2)) } },
+        { { "x", MakeTensor(kFloat32, { 1, 4, 4, 3 }, DeterministicFloat(4 * 4 * 3, 0.1, 3)) } },
+    };
+    const auto results = RunGraphSequence(b.Build(), batches, init, /*workers=*/2);
+    ASSERT_EQ(results.size(), 3U);
+    EXPECT_EQ(results[0].at("y").shape, (Dims{ 1, 4, 16 }));
+    EXPECT_EQ(results[1].at("y").shape, (Dims{ 1, 4, 16 }));
+    EXPECT_EQ(results[2].at("y").shape, (Dims{ 1, 4, 16 }));
+}
+
+TEST(OperatorPatchEmbed, ResidualAliasSingletonStrideTcmAndOverflowContracts) {
+    using namespace core::dtype;
+    namespace pe = mlir::speir::speoperator::patch_embed_detail;
+
+    const auto       backend = spert::backend_info(spert::default_backend());
+    SpineArchInfoDef arch_info{};
+    SpineCoreInfo::GetSpineCoreArchInfo(arch_info, static_cast<SpineCoreArchID>(backend.core_arch_id));
+    const uint64_t arch = arch_info.value;
+    const int64_t  mb = 8, nb = 16, kb = 8;
+
+    // 1. BindPlan overflow protection on extreme K descriptor (without allocating memory).
+    {
+        pe::Attributes attrs{};
+        attrs.ph          = 1;
+        attrs.pw          = 1;
+        attrs.ic          = (int64_t{ 1 } << 58);
+        attrs.oc          = 16;
+        attrs.mb          = mb;
+        attrs.nb          = nb;
+        attrs.kb          = kb;
+        attrs.perm_inner  = true;
+        attrs.nhwc        = true;
+        attrs.output_kind = 1;
+        pe::Selection sel{};
+        ASSERT_EQ(pe::Select(attrs, kFloat32, kFloat32, arch, &sel), nullptr);
+
+        std::array<int64_t, 4>  xs{ 1, 1, 1, attrs.ic };
+        const int64_t           kc = (attrs.ic - 1) / kb + 1;
+        std::array<int64_t, 5>  ws{ 1, 1, kc, kb, nb };
+        std::array<int64_t, 1>  bs{ attrs.oc };
+        std::array<int64_t, 1>  ps{ 8 };
+        std::array<int64_t, 2>  ys{ 1, attrs.oc };
+        std::array<DLTensor, 4> ins{
+            core::MakeTensor(nullptr, kFloat32, 4, xs.data()),
+            core::MakeTensor(nullptr, kFloat32, 5, ws.data()),
+            core::MakeTensor(nullptr, kFloat32, 1, bs.data()),
+            core::MakeTensor(nullptr, kFloat32, 1, ps.data()),
+        };
+        DLTensor out = core::MakeTensor(nullptr, kFloat32, 2, ys.data());
+        mlir::speir::speoperator::workspace_detail::Prepared<pe::Context> prep{};
+        EXPECT_NE(pe::BindPlan(sel, ins.data(), 4, out, 1, &prep), nullptr);
+    }
+
+    // 2. Singleton axis compact stride ([2, 1, Oc] with arbitrary stride S on axis 1) +
+    //    Concurrent multi-worker execution with TCM shared_buffer (NM + a_cache path!).
+    {
+        constexpr int64_t  kN = 2, kH = 4, kW = 4, kIc = 3, kOc = 16, kP = 4;
+        const auto         w_vals = DeterministicFloat(static_cast<size_t>(kOc * kIc * kP * kP), 0.05, 4);
+        const auto         b_vals = DeterministicFloat(static_cast<size_t>(kOc), 0.1, 2);
+        const auto         x_vals = DeterministicFloat(static_cast<size_t>(kN * kH * kW * kIc), 0.2, 1);
+        std::vector<float> x_f32(x_vals.begin(), x_vals.end());
+        std::vector<float> b_f32(b_vals.begin(), b_vals.end());
+        const int64_t      k  = kIc * kP * kP;
+        const int64_t      nc = 1;
+        const int64_t      kc = (k + kb - 1) / kb;
+        std::vector<float> w_packed(static_cast<size_t>(nc * kc * kb * nb), 0.0f);
+        std::vector<float> pad_f32(static_cast<size_t>(kc * kb), 0.0f);
+        for (int64_t o = 0; o < kOc; ++o) {
+            for (int64_t kh = 0; kh < kP; ++kh) {
+                for (int64_t kw = 0; kw < kP; ++kw) {
+                    for (int64_t c = 0; c < kIc; ++c) {
+                        const int64_t kk = (kh * kP + kw) * kIc + c;
+                        w_packed[static_cast<size_t>(((kk / kb) * kb + (kk % kb)) * nb + o)] =
+                            static_cast<float>(w_vals[static_cast<size_t>((((o * kIc + c) * kP + kh) * kP) + kw)]);
+                    }
+                }
+            }
+        }
+
+        // Compact [2, 1, 16] with singleton axis-1 stride = 999 (must advance by 16, NOT 999!).
+        std::vector<float>     out_data(static_cast<size_t>(kN * kOc), -99.0f);
+        std::array<int64_t, 4> xs{ kN, kH, kW, kIc };
+        std::array<int64_t, 5> ws{ 1, nc, kc, kb, nb };
+        std::array<int64_t, 1> bs{ kOc };
+        std::array<int64_t, 1> ps{ kc * kb };
+        std::array<int64_t, 3> ys{ kN, 1, kOc };
+        std::array<int64_t, 3> y_strides{ kOc, 999, 1 };
+
+        DLTensor x_t   = core::MakeTensor(x_f32.data(), kFloat32, 4, xs.data());
+        DLTensor w_t   = core::MakeTensor(w_packed.data(), kFloat32, 5, ws.data());
+        DLTensor b_t   = core::MakeTensor(b_f32.data(), kFloat32, 1, bs.data());
+        DLTensor pad_t = core::MakeTensor(pad_f32.data(), kFloat32, 1, ps.data());
+        DLTensor y_t   = core::MakeTensor(out_data.data(), kFloat32, 3, ys.data(), y_strides.data());
+
+        pe::Attributes attrs{};
+        attrs.ph          = kP;
+        attrs.pw          = kP;
+        attrs.ic          = kIc;
+        attrs.oc          = kOc;
+        attrs.mb          = mb;
+        attrs.nb          = nb;
+        attrs.kb          = kb;
+        attrs.perm_inner  = true;
+        attrs.nhwc        = true;
+        attrs.output_kind = 0;  // NLC [2, 1, 16]
+        attrs.epilogue    = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+        pe::Selection sel{};
+        ASSERT_EQ(pe::Select(attrs, kFloat32, kFloat32, arch, &sel), nullptr);
+        std::array<DLTensor, 4>                                           ins{ x_t, w_t, b_t, pad_t };
+        mlir::speir::speoperator::workspace_detail::Prepared<pe::Context> prep{};
+        ASSERT_EQ(pe::BindPlan(sel, ins.data(), 4, y_t, 1, &prep, /*shared_mem_bytes=*/384U * 1024U), nullptr);
+        EXPECT_TRUE(prep.context.out_view.compact);
+        EXPECT_EQ(prep.context.out_view.row_stride, kOc * static_cast<int64_t>(sizeof(float)));
+
+        std::vector<uint8_t>            ws_buf(prep.worker_bytes, 0);
+        std::vector<uint8_t>            tcm_buf(384U * 1024U + 64U, 0);
+        const std::array<DLTensor *, 4> ptrs{ &x_t, &w_t, &b_t, &pad_t };
+        pe::Forward(prep.context, ptrs.data(), y_t, 0, 1, spert::SharedBufferView{ tcm_buf.data() + 16U, 384U * 1024U },
+                    ws_buf.data());
+
+        const auto ref = ReferencePatchEmbed(x_vals, kN, kH, kW, kIc, /*nhwc=*/true, w_vals, kOc, kP, kP, b_vals);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            EXPECT_NEAR(out_data[i], ref[i], 1e-4) << "singleton stride mismatch at " << i;
+        }
+    }
+
+    // 3. Default SpinePatchEmbedDispatch residual partial-overlap MUST throw, exact in-place MUST pass.
+    {
+        constexpr int64_t kH = 16, kW = 16, kIc = 3, kOc = 16, kP = 4;  // 16 tokens ([16, 16])
+        const int64_t     k  = kIc * kP * kP;
+        const int64_t     kc = (k + kb - 1) / kb;
+
+        const auto         x_vals = DeterministicFloat(static_cast<size_t>(kH * kW * kIc), 0.1, 1);
+        const auto         w_vals = DeterministicFloat(static_cast<size_t>(kOc * kIc * kP * kP), 0.05, 2);
+        const auto         b_vals = DeterministicFloat(static_cast<size_t>(kOc), 0.1, 3);
+        const auto         r_vals = DeterministicFloat(static_cast<size_t>(16 * kOc), 0.2, 4);
+        std::vector<float> x_f32(x_vals.begin(), x_vals.end());
+        std::vector<float> b_f32(b_vals.begin(), b_vals.end());
+        std::vector<float> pad_f32(static_cast<size_t>(kc * kb), 0.0f);
+        std::vector<float> w_packed(static_cast<size_t>(kc * kb * nb), 0.0f);
+        for (int64_t o = 0; o < kOc; ++o) {
+            for (int64_t kh = 0; kh < kP; ++kh) {
+                for (int64_t kw = 0; kw < kP; ++kw) {
+                    for (int64_t c = 0; c < kIc; ++c) {
+                        const int64_t kk = (kh * kP + kw) * kIc + c;
+                        w_packed[static_cast<size_t>(((kk / kb) * kb + (kk % kb)) * nb + o)] =
+                            static_cast<float>(w_vals[static_cast<size_t>((((o * kIc + c) * kP + kh) * kP) + kw)]);
+                    }
+                }
+            }
+        }
+        std::array<int64_t, 4> xs{ 1, kH, kW, kIc };
+        std::array<int64_t, 5> ws{ 1, 1, kc, kb, nb };
+        std::array<int64_t, 1> bs{ kOc };
+        std::array<int64_t, 1> ps{ kc * kb };
+        std::array<int64_t, 2> ys{ 16, kOc };
+        DLTensor               x_t   = core::MakeTensor(x_f32.data(), kFloat32, 4, xs.data());
+        DLTensor               w_t   = core::MakeTensor(w_packed.data(), kFloat32, 5, ws.data());
+        DLTensor               b_t   = core::MakeTensor(b_f32.data(), kFloat32, 1, bs.data());
+        DLTensor               pad_t = core::MakeTensor(pad_f32.data(), kFloat32, 1, ps.data());
+        std::vector<float>     dummy_r(static_cast<size_t>(16 * kOc), 0.0f);
+        std::vector<float>     dummy_y(static_cast<size_t>(16 * kOc), 0.0f);
+        DLTensor               r_dummy = core::MakeTensor(dummy_r.data(), kFloat32, 2, ys.data());
+        DLTensor               y_dummy = core::MakeTensor(dummy_y.data(), kFloat32, 2, ys.data());
+
+        PirItems fx;
+        auto *   ctx    = pir::IrContext::Instance();
+        auto     mk_arr = [&](const std::vector<int64_t> & vals) {
+            std::vector<pir::Attribute> elems;
+            for (int64_t v : vals) {
+                elems.push_back(pir::Int64Attribute::get(ctx, v));
+            }
+            return pir::ArrayAttribute::get(ctx, elems);
+        };
+        pir::AttributeMap op_attrs{
+            { "logical_weight_shape", mk_arr({ kOc, kIc, kP, kP }) },
+            { "merge_factors", mk_arr({}) },
+            { "data_format", pir::StrAttribute::get(ctx, "NHWC") },
+            { "output_format", pir::StrAttribute::get(ctx, "LC") },
+            { "mb", pir::Int64Attribute::get(ctx, mb) },
+            { "nb", pir::Int64Attribute::get(ctx, nb) },
+            { "kb", pir::Int64Attribute::get(ctx, kb) },
+            { "perm_inner", pir::BoolAttribute::get(ctx, true) },
+            { "epilogue", pir::Int64Attribute::get(ctx, int64_t(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)) },
+            { "precision", pir::StrAttribute::get(ctx, "float") },
+            { "has_lut", pir::BoolAttribute::get(ctx, false) },
+            { "has_residual", pir::BoolAttribute::get(ctx, true) },
+        };
+        auto item = fx.Wire("pd_op.patch_embed_mmt4d", { &x_t, &w_t, &b_t, &pad_t, nullptr, &r_dummy }, { &y_dummy },
+                            { 1, 2, 3 }, op_attrs);
+
+        std::vector<framework::SpineTensorInfo> infos(6);
+        infos[0] = framework::SpineTensorInfo(kFloat32, { 1, kH, kW, kIc });
+        infos[1] = framework::SpineTensorInfo(kFloat32, { 1, 1, kc, kb, nb });
+        infos[2] = framework::SpineTensorInfo(kFloat32, { kOc });
+        infos[3] = framework::SpineTensorInfo(kFloat32, { kc * kb });
+        infos[5] = framework::SpineTensorInfo(kFloat32, { 16, kOc });
+        const framework::SpineTensorInfo out_info(kFloat32, { 16, kOc });
+
+        operator_impl::NativeKernelOptions opts{};
+        opts.arch             = arch;
+        opts.workers          = 1;
+        opts.shared_mem_bytes = 384U * 1024U;
+        auto dispatch         = operator_impl::CreatePatchEmbedDispatch(*item, infos, out_info, opts);
+        dispatch->ReDispatch(*item, infos, out_info, opts);
+        std::vector<uint8_t> ws_buf(dispatch->WorkspaceBytes(), 0);
+
+        // 3a. Partial overlap (output shifted by 8 rows inside residual buffer) MUST throw.
+        std::vector<float>      overlap_buf(static_cast<size_t>(24 * kOc), 0.0f);
+        DLTensor                r_part = core::MakeTensor(overlap_buf.data(), kFloat32, 2, ys.data());
+        DLTensor                y_part = core::MakeTensor(overlap_buf.data() + 8 * kOc, kFloat32, 2, ys.data());
+        std::vector<DLTensor *> ins_part{ &x_t, &w_t, &b_t, &pad_t, nullptr, &r_part };
+        std::vector<DLTensor *> outs_part{ &y_part };
+        EXPECT_THROW(dispatch->Run(ins_part, outs_part, ws_buf.data(), 0, 1, nullptr), std::exception);
+
+        // 3b. Exact same-base/shape/stride in-place alias MUST succeed and match reference.
+        std::vector<float>      inplace_buf(r_vals.begin(), r_vals.end());
+        DLTensor                r_same = core::MakeTensor(inplace_buf.data(), kFloat32, 2, ys.data());
+        DLTensor                y_same = core::MakeTensor(inplace_buf.data(), kFloat32, 2, ys.data());
+        std::vector<DLTensor *> ins_same{ &x_t, &w_t, &b_t, &pad_t, nullptr, &r_same };
+        std::vector<DLTensor *> outs_same{ &y_same };
+        ASSERT_NO_THROW(dispatch->Run(ins_same, outs_same, ws_buf.data(), 0, 1, nullptr));
+        const auto ref =
+            ReferencePatchEmbed(x_vals, 1, kH, kW, kIc, /*nhwc=*/true, w_vals, kOc, kP, kP, b_vals, {}, r_vals);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            EXPECT_NEAR(inplace_buf[i], ref[i], 1e-4) << "in-place residual mismatch at " << i;
+        }
     }
 }
 

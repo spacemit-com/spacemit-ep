@@ -1642,8 +1642,16 @@ class OpSpecializationPass : public ::pir::Pass {
         const ::pir::Value bias     = op->num_operands() > 2 ? op->operand_source(2) : ::pir::Value{};
         const ::pir::Value norm_lut = op->num_operands() > 9 ? op->operand_source(9) : ::pir::Value{};
 
+        const auto merge_factors = ReadIntVecOrDefault(op, "merge_factors", {});
+        PADDLE_ENFORCE_LE(merge_factors.size() / 2, static_cast<size_t>(8),
+                          ::common::errors::Unimplemented("patch_embed merge_factors depth exceeds target limit (8)"));
+
         // Fold static temporal_repeat > 1 float weight [Cout, C, T, Ph, Pw] -> [Cout, C, Ph, Pw]
         // by summing along T in FP32 accumulation and checking target dtype finiteness.
+        const int64_t area = ::paddle::dialect::patch_embed_detail::CheckedMul(
+            schema.ph, schema.pw, "patch_embed: ", "patch area overflows");
+        const int64_t k = ::paddle::dialect::patch_embed_detail::CheckedMul(
+            schema.ic, area, "patch_embed: ", "patch reduction K overflows");
         if (schema.temporal_repeat > 1) {
             auto * constants = ::pir::GraphTensors(*this);
             PADDLE_ENFORCE_EQ(constants != nullptr && constants->IsInitializer(weight), true,
@@ -1656,9 +1664,14 @@ class OpSpecializationPass : public ::pir::Pass {
             const int64_t oc         = schema.oc;
             const int64_t ic         = schema.ic;
             const int64_t t_rep      = schema.temporal_repeat;
-            const int64_t area       = schema.ph * schema.pw;
-            const size_t  out_elems  = static_cast<size_t>(oc) * static_cast<size_t>(ic) * static_cast<size_t>(area);
-            PADDLE_ENFORCE_EQ(raw->size(), out_elems * static_cast<size_t>(t_rep) * elem_bytes,
+            const int64_t out_elems_i64 = ::paddle::dialect::patch_embed_detail::CheckedMul(
+                oc, k, "patch_embed: ", "folded weight element count overflows");
+            const int64_t in_elems_i64 = ::paddle::dialect::patch_embed_detail::CheckedMul(
+                out_elems_i64, t_rep, "patch_embed: ", "OITHW weight element count overflows");
+            const int64_t in_bytes_i64 = ::paddle::dialect::patch_embed_detail::CheckedMul(
+                in_elems_i64, static_cast<int64_t>(elem_bytes), "patch_embed: ", "OITHW weight byte size overflows");
+            const size_t  out_elems = static_cast<size_t>(out_elems_i64);
+            PADDLE_ENFORCE_EQ(raw->size(), static_cast<size_t>(in_bytes_i64),
                               ::common::errors::InvalidArgument("patch_embed OITHW payload size mismatch"));
             std::vector<uint8_t> folded(out_elems * elem_bytes);
             for (int64_t o = 0; o < oc; ++o) {
@@ -1704,7 +1717,6 @@ class OpSpecializationPass : public ::pir::Pass {
             caps_, op, hlir::framework::Mmt4dAlgorithm::kStandard, /*int8_hp_scale_safe=*/false,
             /*disable_float16_epilogue=*/true);
 
-        const int64_t k  = schema.ic * schema.ph * schema.pw;
         const int64_t kc = (k - 1) / tile.kb + 1;
         ::pir::Value  packed_weight;
         if (schema.data_format == "NHWC") {
@@ -1726,41 +1738,21 @@ class OpSpecializationPass : public ::pir::Pass {
         ::pir::Value pad = ::paddle::dialect::BuildAssignValue(
             builder, 0.0, { kc * tile.kb }, schema.compute_dtype);
 
-        std::vector<::pir::Value> operands{ x, packed_weight, prepared_bias, pad };
-        const bool                has_lut = static_cast<bool>(norm_lut);
-        if (has_lut) {
-            operands.push_back(norm_lut);
-        }
-
-        const auto make_int_array = [&](const std::vector<int64_t> & vals) {
-            std::vector<::pir::Attribute> elems;
-            elems.reserve(vals.size());
-            for (int64_t v : vals) {
-                elems.push_back(::pir::Int64Attribute::get(ctx, v));
-            }
-            return ::pir::ArrayAttribute::get(ctx, elems);
-        };
-        ::pir::AttributeMap attrs;
-        attrs["patch_size"]           = make_int_array({ schema.ph, schema.pw });
-        attrs["merge_factors"]        = make_int_array(ReadIntVecOrDefault(op, "merge_factors", {}));
-        attrs["data_format"]          = ::pir::StrAttribute::get(ctx, schema.data_format);
-        attrs["output_format"]        = ::pir::StrAttribute::get(ctx, schema.output_format);
-        attrs["logical_weight_shape"] = make_int_array({ schema.oc, schema.ic, schema.ph, schema.pw });
-        attrs["mb"]                   = ::pir::Int64Attribute::get(ctx, tile.mb);
-        attrs["nb"]                   = ::pir::Int64Attribute::get(ctx, tile.nb);
-        attrs["kb"]                   = ::pir::Int64Attribute::get(ctx, tile.kb);
-        attrs["perm_inner"]           = ::pir::BoolAttribute::get(ctx, tile.perm_inner);
-        attrs["epilogue"]             = ::pir::Int64Attribute::get(ctx, DenseEpilogue(/*hp_bias=*/false, "float"));
-        attrs["precision"]            = ::pir::StrAttribute::get(ctx, "float");
-        attrs["has_lut"]              = ::pir::BoolAttribute::get(ctx, has_lut);
-        attrs["has_residual"]         = ::pir::BoolAttribute::get(ctx, false);
+        const bool has_lut = static_cast<bool>(norm_lut);
+        ::phi::DataType out_phi_dtype = ::phi::DataType::UNDEFINED;
         if (const auto od = op->attribute("out_dtype")) {
-            attrs["out_dtype"] = od;
+            if (const auto dta = od.dyn_cast<::paddle::dialect::DataTypeAttribute>()) {
+                out_phi_dtype = dta.data();
+            }
         }
-        auto * algorithm = builder.Build(operands, attrs, { op->result(0).type() },
-                                         ctx->GetRegisteredOpInfo("pd_op.patch_embed_mmt4d"));
-        ::pir::CopySourceProvenance(op->result(0), algorithm->result(0));
-        ::pir::ReplaceValueAndOutputs(op->result(0), algorithm->result(0), outputs);
+        auto algorithm = builder.Build<::paddle::dialect::PatchEmbedMmt4dOp>(
+            x, packed_weight, prepared_bias, pad, norm_lut, ::pir::Value{},
+            std::vector<int64_t>{ schema.oc, schema.ic, schema.ph, schema.pw }, merge_factors,
+            schema.data_format, schema.output_format, tile.mb, tile.nb, tile.kb, tile.perm_inner,
+            DenseEpilogue(/*hp_bias=*/false, "float"), std::string("float"), has_lut, /*has_residual=*/false,
+            out_phi_dtype);
+        ::pir::CopySourceProvenance(op->result(0), algorithm.result(0));
+        ::pir::ReplaceValueAndOutputs(op->result(0), algorithm.result(0), outputs);
         op->Erase();
     }
 

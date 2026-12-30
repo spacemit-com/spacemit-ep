@@ -160,8 +160,9 @@ inline void ParseMergeFactors(const std::vector<int64_t> & merge_factors,
     for (size_t i = 0; i < merge_factors.size(); i += 2) {
         const int64_t fh = merge_factors[i];
         const int64_t fw = merge_factors[i + 1];
-        if (fh < 2 || fw < 2) {
-            throw std::invalid_argument(std::string(prefix) + "merge_factors entries must be >= 2");
+        if (fh < 1 || fw < 1 || (fh == 1 && fw == 1)) {
+            throw std::invalid_argument(std::string(prefix) +
+                                        "merge_factors pairs must have positive entries with at least one > 1");
         }
         mh = CheckedMul(mh, fh, prefix, "merge_factors height product overflows");
         mw = CheckedMul(mw, fw, prefix, "merge_factors width product overflows");
@@ -304,11 +305,40 @@ inline PatchEmbedSchemaResult ValidatePatchEmbed(const std::vector<::pir::Type> 
             require(!inputs[slot], "float patch_embed must have null QDQ slots");
         }
     } else {
+        require(inputs.size() == 10, "int8 patch_embed requires full 10-slot QDQ schema");
         require(compute_dtype.isa<::pir::Int8Type>(), "int8 patch_embed requires INT8 weight");
         require(x_dtype.isa<::pir::Int8Type>() || x_dtype.isa<::pir::Float32Type>() || x_dtype.isa<::pir::UInt8Type>(),
                 "int8 patch_embed requires INT8, FLOAT32 or UINT8 input x");
         require(out_dtype.isa<::pir::Int8Type>() || patch_embed_detail::IsFloatOrHalf(out_dtype),
                 "int8 patch_embed requires INT8, FP16 or FP32 output");
+
+        const auto check_qparam = [&](size_t s_slot, size_t z_slot, bool allow_per_channel, int64_t ch_len,
+                                      const char * label) {
+            const auto st = inputs[s_slot].dyn_cast<::pir::DenseTensorType>();
+            const auto zt = inputs[z_slot].dyn_cast<::pir::DenseTensorType>();
+            require(static_cast<bool>(st) && static_cast<bool>(zt), label);
+            require(st.dtype().isa<::pir::Float32Type>() && zt.dtype().isa<::pir::Int8Type>(), label);
+            const auto sd = ::common::vectorize(st.dims());
+            const auto zd = ::common::vectorize(zt.dims());
+            const auto valid_qdim = [&](const std::vector<int64_t> & d) {
+                if (d.empty() || (d.size() == 1 && d[0] == 1)) {
+                    return true;
+                }
+                return allow_per_channel && d.size() == 1 && d[0] == ch_len;
+            };
+            require(valid_qdim(sd) && valid_qdim(zd) && sd == zd, label);
+        };
+        check_qparam(3, 4, /*allow_per_channel=*/false, 1,
+                     "int8 patch_embed requires scalar FP32/INT8 x_scale and x_zp");
+        check_qparam(5, 6, /*allow_per_channel=*/true, oc,
+                     "int8 patch_embed requires scalar or per-Cout FP32/INT8 weight_scale and weight_zp");
+        if (out_dtype.isa<::pir::Int8Type>()) {
+            check_qparam(7, 8, /*allow_per_channel=*/false, 1,
+                         "int8-output patch_embed requires scalar FP32/INT8 out_scale and out_zp");
+        } else {
+            require(!inputs[7] && !inputs[8], "real-output int8 patch_embed must have null out_scale/out_zp");
+        }
+        require(!inputs[9], "int8 patch_embed does not accept float norm_lut");
     }
 
     if (inputs.size() >= 3 && inputs[2]) {
@@ -332,9 +362,13 @@ inline PatchEmbedSchemaResult ValidatePatchEmbed(const std::vector<::pir::Type> 
              data_format, output_format };
 }
 
-// Specialized pd_op.patch_embed_mmt4d validation. Uses compact non-null
-// operands: (x, packed_weight, bias, pad[, norm_lut][, residual]) so both
-// Default and TileCompiler kWholeOperator consume the exact same contract.
+// Specialized pd_op.patch_embed_mmt4d validation. Uses 6 fixed positional
+// operands matching ops.yaml / PatchEmbedMmt4dOp:
+//   [0]=x, [1]=packed_weight, [2]=bias (FP32), [3]=pad,
+//   [4]=norm_lut (nullable, present iff has_lut),
+//   [5]=residual (nullable, present iff has_residual).
+// logical_weight_shape = [Cout, C, Ph, Pw] is the single source of truth for
+// channel counts and patch geometry (no redundant patch_size attribute).
 inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::Type> & inputs,
                                                       const ::pir::AttributeMap &      attrs,
                                                       bool                             require_static = true) {
@@ -352,19 +386,19 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
 
     const bool has_lut      = patch_embed_detail::ReadBool(attrs, "has_lut", false, kPrefix);
     const bool has_residual = patch_embed_detail::ReadBool(attrs, "has_residual", false, kPrefix);
-    const size_t expected_arity = 4U + (has_lut ? 1U : 0U) + (has_residual ? 1U : 0U);
-    require(inputs.size() == expected_arity, "operand count disagrees with has_lut/has_residual");
-    for (size_t i = 0; i < inputs.size(); ++i) {
+    require(inputs.size() == 6U, "requires 6 fixed positional operands (x, packed_weight, bias, pad, norm_lut?, residual?)");
+    for (size_t i = 0; i < 4U; ++i) {
         require(static_cast<bool>(inputs[i].dyn_cast<::pir::DenseTensorType>()),
-                "all patch_embed_mmt4d operands must be non-null dense tensors");
+                "operands 0..3 (x, packed_weight, bias, pad) must be non-null dense tensors");
     }
+    require(static_cast<bool>(inputs[4]) == has_lut, "slot 4 (norm_lut) presence disagrees with has_lut");
+    require(static_cast<bool>(inputs[5]) == has_residual, "slot 5 (residual) presence disagrees with has_residual");
 
     const auto x_type = inputs[0].cast<::pir::DenseTensorType>();
     const auto w_type = inputs[1].cast<::pir::DenseTensorType>();
     const auto b_type = inputs[2].cast<::pir::DenseTensorType>();
     const auto p_type = inputs[3].cast<::pir::DenseTensorType>();
 
-    const auto patch_size = patch_embed_detail::ReadIntArray(attrs, "patch_size", /*required=*/true, kPrefix);
     const auto merge_factors =
         patch_embed_detail::ReadIntArray(attrs, "merge_factors", /*required=*/false, kPrefix);
     const auto logical_w =
@@ -374,11 +408,8 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
     const int64_t kb = patch_embed_detail::ReadInt(attrs, "kb", 0, /*required=*/true, kPrefix);
     const bool    perm_inner = patch_embed_detail::ReadBool(attrs, "perm_inner", false, kPrefix);
     require(mb > 0 && nb > 0 && kb > 0, "mb, nb and kb must be positive");
-    require(patch_size.size() == 2 && patch_size[0] >= 1 && patch_size[1] >= 1,
-            "patch_size must be a 2-element positive array");
-    require(logical_w.size() == 4 && logical_w[0] > 0 && logical_w[1] > 0 && logical_w[2] == patch_size[0] &&
-                logical_w[3] == patch_size[1],
-            "logical_weight_shape must be [Cout, C, Ph, Pw] matching patch_size");
+    require(logical_w.size() == 4 && logical_w[0] > 0 && logical_w[1] > 0 && logical_w[2] >= 1 && logical_w[3] >= 1,
+            "logical_weight_shape must be positive [Cout, C, Ph, Pw]");
 
     int64_t mh = 1;
     int64_t mw = 1;
@@ -386,8 +417,10 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
 
     const int64_t oc = logical_w[0];
     const int64_t ic = logical_w[1];
+    const int64_t ph = logical_w[2];
+    const int64_t pw = logical_w[3];
     const int64_t k  = patch_embed_detail::CheckedMul(
-        ic, patch_embed_detail::CheckedMul(patch_size[0], patch_size[1], kPrefix, "patch area overflows"), kPrefix,
+        ic, patch_embed_detail::CheckedMul(ph, pw, kPrefix, "patch area overflows"), kPrefix,
         "patch reduction K overflows");
     const int64_t nc = (oc - 1) / nb + 1;
     const int64_t kc = (k - 1) / kb + 1;
@@ -400,8 +433,8 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
     require(x_dtype == compute_dtype || x_dtype.isa<::pir::UInt8Type>() ||
                 (x_dtype.isa<::pir::Float32Type>() && compute_dtype.isa<::pir::Float16Type>()),
             "unsupported input x dtype for patch_embed_mmt4d");
-    require(patch_embed_detail::IsFloatOrHalf(b_type.dtype()) && b_type.dims().size() == 1 && b_type.dims()[0] == oc,
-            "prepared bias must be 1D FP32/FP16 vector of length Cout");
+    require(b_type.dtype().isa<::pir::Float32Type>() && b_type.dims().size() == 1 && b_type.dims()[0] == oc,
+            "prepared bias must be 1D FP32 vector of length Cout");
     require(p_type.dtype() == compute_dtype && p_type.dims().size() == 1 && p_type.dims()[0] >= 1,
             "pad must be a non-empty 1D tensor of compute_dtype");
 
@@ -413,19 +446,19 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
     require(::common::vectorize(w_type.dims()) == expected_w, "packed_weight shape disagrees with data_format/nb/kb");
 
     const auto out_dims = patch_embed_detail::DeriveOutputDims(
-        ::common::vectorize(x_type.dims()), data_format, output_format, patch_size[0], patch_size[1], mh, mw, ic, oc,
+        ::common::vectorize(x_type.dims()), data_format, output_format, ph, pw, mh, mw, ic, oc,
         require_static, kPrefix);
 
-    size_t slot = 4;
     if (has_lut) {
         require(x_dtype.isa<::pir::UInt8Type>(), "has_lut requires UINT8 input x");
-        const auto l_type = inputs[slot++].cast<::pir::DenseTensorType>();
-        require(l_type.dtype() == compute_dtype && l_type.dims().size() == 2 &&
+        const auto l_type = inputs[4].dyn_cast<::pir::DenseTensorType>();
+        require(static_cast<bool>(l_type) && l_type.dtype() == compute_dtype && l_type.dims().size() == 2 &&
                     (l_type.dims()[0] == 1 || l_type.dims()[0] == ic) && l_type.dims()[1] == 256,
                 "norm_lut must be [1, 256] or [C, 256] with compute_dtype");
     }
     if (has_residual) {
-        const auto r_type = inputs[slot++].cast<::pir::DenseTensorType>();
+        const auto r_type = inputs[5].dyn_cast<::pir::DenseTensorType>();
+        require(static_cast<bool>(r_type), "residual must be a dense tensor");
         const auto r_dims = ::common::vectorize(r_type.dims());
         require(r_type.dtype() == out_dtype && r_dims.size() == out_dims.size(),
                 "residual must match output dtype and rank");
@@ -434,7 +467,7 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
                     "residual shape disagrees with output shape");
         }
     }
-    return { out_dims, out_dtype, compute_dtype, patch_size[0], patch_size[1], mh, mw, ic, oc, 1,
+    return { out_dims, out_dtype, compute_dtype, ph, pw, mh, mw, ic, oc, 1,
              data_format, output_format };
 }
 

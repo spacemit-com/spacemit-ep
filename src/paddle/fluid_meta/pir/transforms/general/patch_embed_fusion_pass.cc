@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -27,6 +28,7 @@
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/ir_context.h"
 #include "paddle/pir/include/core/operation.h"
+#include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 #include "paddle/pir/include/pass/pass_registry.h"
 
 namespace pir {
@@ -68,6 +70,132 @@ bool ReadBoolAttr(::pir::Operation * op, const char * key, bool fallback) {
     }
     const auto attr = op->attribute(key).dyn_cast<::pir::BoolAttribute>();
     return attr ? attr.data() : fallback;
+}
+
+std::optional<double> ReadFloatAttr(::pir::Operation * op, const char * key) {
+    if (!op->HasAttribute(key)) {
+        return std::nullopt;
+    }
+    const auto attr = op->attribute(key);
+    if (const auto f = attr.dyn_cast<::pir::FloatAttribute>()) {
+        return static_cast<double>(f.data());
+    }
+    if (const auto d = attr.dyn_cast<::pir::DoubleAttribute>()) {
+        return d.data();
+    }
+    if (const auto i = ReadIntegerAttr(attr)) {
+        return static_cast<double>(*i);
+    }
+    return std::nullopt;
+}
+
+bool HasActiveActivation(::pir::Operation * op) {
+    if (op->HasAttribute("activation")) {
+        const std::string act = ReadStrAttr(op, "activation", "");
+        if (!act.empty() && act != "None" && act != "none") {
+            return true;
+        }
+    }
+    if (op->HasAttribute("fused_activation")) {
+        const std::string act = ReadStrAttr(op, "fused_activation", "");
+        if (!act.empty() && act != "None" && act != "none") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsDimExprDivisibleBy(const symbol::DimExpr & expr, int64_t divisor) {
+    if (divisor <= 1) {
+        return true;
+    }
+    if (expr.isa<int64_t>()) {
+        const int64_t v = expr.Get<int64_t>();
+        return v > 0 && (v % divisor) == 0;
+    }
+    if (expr.isa<symbol::Mul<symbol::DimExpr>>()) {
+        int64_t    rem = divisor;
+        const auto ops = expr.Get<symbol::Mul<symbol::DimExpr>>().operands;
+        for (const auto & term : *ops) {
+            if (term.isa<int64_t>()) {
+                const int64_t v = term.Get<int64_t>();
+                if (v <= 0) {
+                    return false;
+                }
+                rem /= std::gcd(rem, v);
+                if (rem == 1) {
+                    return true;
+                }
+            } else if (IsDimExprDivisibleBy(term, rem)) {
+                return true;
+            }
+        }
+        return rem == 1;
+    }
+    if (expr.isa<symbol::Add<symbol::DimExpr>>()) {
+        const auto ops = expr.Get<symbol::Add<symbol::DimExpr>>().operands;
+        if (ops->empty()) {
+            return false;
+        }
+        for (const auto & term : *ops) {
+            if (!IsDimExprDivisibleBy(term, divisor)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool HasProvenDivisibleSpatialDim(::pir::Value                             value,
+                                  size_t                                   axis,
+                                  int64_t                                  divisor,
+                                  const ::pir::ShapeConstraintIRAnalysis * shape_analysis) {
+    const auto dims = ValueDims(value);
+    if (axis >= dims.size() || divisor <= 0) {
+        return false;
+    }
+    if (dims[axis] > 0) {
+        return (dims[axis] % divisor) == 0;
+    }
+    if (dims[axis] == 0) {
+        return false;
+    }
+    if (divisor == 1) {
+        return true;
+    }
+    if (shape_analysis == nullptr) {
+        return false;
+    }
+    const auto * sym = shape_analysis->TryGetShapeOrDataForValue(value);
+    if (!sym || sym->shape().size() != dims.size()) {
+        return false;
+    }
+    return IsDimExprDivisibleBy(sym->shape()[axis], divisor);
+}
+
+bool SameStaticOrSymbolicDim(::pir::Value                             a,
+                             size_t                                   ai,
+                             ::pir::Value                             b,
+                             size_t                                   bi,
+                             const ::pir::ShapeConstraintIRAnalysis * shape_analysis) {
+    const auto da = ValueDims(a);
+    const auto db = ValueDims(b);
+    if (ai >= da.size() || bi >= db.size()) {
+        return false;
+    }
+    if (da[ai] > 0 && db[bi] > 0) {
+        return da[ai] == db[bi];
+    }
+    if (shape_analysis == nullptr) {
+        return false;
+    }
+    const auto * sa = shape_analysis->TryGetShapeOrDataForValue(a);
+    const auto * sb = shape_analysis->TryGetShapeOrDataForValue(b);
+    if (!sa || !sb || ai >= sa->shape().size() || bi >= sb->shape().size()) {
+        return false;
+    }
+    return shape_analysis->IsEqual(sa->shape()[ai], sb->shape()[bi]);
 }
 
 ::pir::ArrayAttribute MakeInt64ArrayAttr(::pir::IrContext * ctx, const std::vector<int64_t> & values) {
@@ -116,7 +244,8 @@ bool PlainFloatElementwise(::pir::Operation * op) {
 }
 
 // Read constant tensor values as either scalar (size 1) or per-channel vector
-// (size C) aligned with `data_format` ("NHWC" or "NCHW").
+// (size C) aligned with `data_format` ("NHWC" or "NCHW") under standard
+// right-aligned NumPy/ONNX broadcasting onto a 4D activation tensor.
 bool ReadScalarOrChannelConstant(::pir::Value              value,
                                  const TensorDataContext & constants,
                                  const std::string &       data_format,
@@ -128,7 +257,7 @@ bool ReadScalarOrChannelConstant(::pir::Value              value,
     }
     const auto dims = ValueDims(value);
     const auto data = constants.Read(value);
-    if (data.empty()) {
+    if (data.empty() || dims.size() > 4) {
         return false;
     }
     if (data.size() == 1) {
@@ -143,17 +272,22 @@ bool ReadScalarOrChannelConstant(::pir::Value              value,
     if (static_cast<int64_t>(data.size()) != channels) {
         return false;
     }
-    bool valid_channel_shape = false;
-    if (dims.size() == 1 && dims[0] == channels) {
-        valid_channel_shape = (data_format == "NHWC");
-    } else if (dims.size() == 4) {
-        if (data_format == "NHWC") {
-            valid_channel_shape = (dims[0] == 1 && dims[1] == 1 && dims[2] == 1 && dims[3] == channels);
-        } else {
-            valid_channel_shape = (dims[0] == 1 && dims[1] == channels && dims[2] == 1 && dims[3] == 1);
+    // Right-align `dims` against 4D activation: channel axis is 3 (NHWC) or 1 (NCHW).
+    const int64_t channel_axis_4d = (data_format == "NHWC") ? 3 : 1;
+    const int64_t pad_left        = 4 - static_cast<int64_t>(dims.size());
+    bool          matched_channel = false;
+    for (size_t i = 0; i < dims.size(); ++i) {
+        const int64_t axis_4d = pad_left + static_cast<int64_t>(i);
+        if (axis_4d == channel_axis_4d) {
+            if (dims[i] != channels) {
+                return false;
+            }
+            matched_channel = true;
+        } else if (dims[i] != 1) {
+            return false;
         }
     }
-    if (!valid_channel_shape) {
+    if (!matched_channel) {
         return false;
     }
     *out            = data;
@@ -161,44 +295,72 @@ bool ReadScalarOrChannelConstant(::pir::Value              value,
     return true;
 }
 
+bool ReadConstantScalar(::pir::Value value, const TensorDataContext & constants, double * out) {
+    if (!value) {
+        return false;
+    }
+    if (constants.IsInitializer(value)) {
+        const auto data = constants.Read(value);
+        if (data.size() == 1) {
+            *out = data[0];
+            return true;
+        }
+        return false;
+    }
+    auto * def = value.defining_op();
+    if (IsNamed(def, "pd_op.full")) {
+        if (const auto v = ReadFloatAttr(def, "value")) {
+            *out = *v;
+            return true;
+        }
+    }
+    return false;
+}
+
 struct AffineStep {
-    enum class Kind { kAdd, kSubRhs, kSubLhs, kMul, kDivRhs };
+    enum class Kind { kAdd, kSubRhs, kSubLhs, kMul, kDivRhs, kScale, kCast };
     Kind                kind;
     std::vector<double> rhs;
+    double              bias{ 0.0 };
+    bool                bias_after_scale{ true };
     bool                per_channel{ false };
+    bool                is_fp16{ false };
 };
 
 float RoundCompute(float v, bool is_fp16) {
     return is_fp16 ? static_cast<float>(::phi::dtype::float16(v)) : v;
 }
 
-// Attempt to trace backwards from a floating 4D tensor through an optional
-// UINT8 -> Cast -> affine normalization chain and materialize an exact
-// 256-entry [1, 256] or [C, 256] LUT in `constants`.
-struct UpstreamPreprocess {
-    ::pir::Value                  x;
-    ::pir::Value                  norm_lut;
-    std::string                   data_format;
-    bool                          absorbed_any{ false };
+// Pure read-only match result for optional upstream preprocessing (NCHW
+// Transpose, FP32->FP16 Cast, and UINT8 affine normalization LUT). Constant
+// materialization is deferred until after the entire PatchEmbed match passes.
+struct UpstreamPlan {
+    ::pir::Value                    x;
+    std::string                     data_format;
+    bool                            has_lut{ false };
+    int64_t                         lut_rows{ 0 };
+    std::vector<uint8_t>            lut_bytes;
+    bool                            absorbed_any{ false };
     std::vector<::pir::Operation *> ops_to_cleanup;
 };
 
-bool TryMatchUint8NormChain(::pir::Value                      cur,
-                            ::pir::Block &                    block,
-                            const std::string &               data_format,
-                            int64_t                           channels,
-                            ::pir::Type                       compute_dtype,
-                            const std::vector<::pir::Value> * outputs,
-                            TensorDataContext &               constants,
-                            ::pir::Value *                    u8_input,
-                            ::pir::Value *                    lut_value,
-                            std::vector<::pir::Operation *> * consumed) {
+bool MatchUint8NormChain(::pir::Value                      cur,
+                         ::pir::Block &                    block,
+                         const std::string &               data_format,
+                         int64_t                           channels,
+                         ::pir::Type                       out_compute_dtype,
+                         const std::vector<::pir::Value> * outputs,
+                         const TensorDataContext &         constants,
+                         ::pir::Value *                    u8_input,
+                         int64_t *                         lut_rows_out,
+                         std::vector<uint8_t> *            lut_bytes_out,
+                         std::vector<::pir::Operation *> * consumed) {
     std::vector<AffineStep>         rev_steps;
     std::vector<::pir::Operation *> chain_ops;
-    ::pir::Value                    probe = cur;
+    ::pir::Value                    probe           = cur;
     bool                            any_per_channel = false;
 
-    for (int depth = 0; depth < 8; ++depth) {
+    for (int depth = 0; depth < 12; ++depth) {
         if (!IsSingleInternalUse(probe, outputs)) {
             return false;
         }
@@ -206,15 +368,67 @@ bool TryMatchUint8NormChain(::pir::Value                      cur,
         if (!op || op->GetParent() != &block) {
             return false;
         }
+        const ::pir::Type cur_dtype = ValueDtype(probe);
+        if (!IsFloatOrHalf(cur_dtype)) {
+            return false;
+        }
+        const bool cur_fp16 = cur_dtype.isa<::pir::Float16Type>();
+
         if (IsNamed(op, "pd_op.cast") && op->num_operands() == 1 && op->num_results() == 1) {
             const ::pir::Value src = op->operand_source(0);
-            if (!src || !ValueDtype(src).isa<::pir::UInt8Type>() || ValueDims(src) != ValueDims(cur)) {
+            if (!src || ValueDims(src) != ValueDims(cur)) {
                 return false;
             }
-            chain_ops.push_back(op);
-            *u8_input = src;
-            break;
+            const ::pir::Type src_dtype = ValueDtype(src);
+            if (src_dtype.isa<::pir::UInt8Type>()) {
+                AffineStep step;
+                step.kind    = AffineStep::Kind::kCast;
+                step.is_fp16 = cur_fp16;
+                rev_steps.push_back(std::move(step));
+                chain_ops.push_back(op);
+                *u8_input = src;
+                break;
+            }
+            // Support mixed-precision chains such as UINT8 -> FP32 norm -> FP16.
+            if (IsFloatOrHalf(src_dtype)) {
+                AffineStep step;
+                step.kind    = AffineStep::Kind::kCast;
+                step.is_fp16 = cur_fp16;
+                rev_steps.push_back(std::move(step));
+                chain_ops.push_back(op);
+                probe = src;
+                continue;
+            }
+            return false;
         }
+
+        if (IsNamed(op, "pd_op.scale") && op->num_operands() >= 1 && op->num_results() == 1 &&
+            !HasActiveActivation(op)) {
+            const ::pir::Value src = op->operand_source(0);
+            if (!src || ValueDtype(src) != cur_dtype || ValueDims(src) != ValueDims(cur)) {
+                return false;
+            }
+            double scale_val = 1.0;
+            if (op->num_operands() >= 2 && op->operand_source(1)) {
+                if (!ReadConstantScalar(op->operand_source(1), constants, &scale_val)) {
+                    return false;
+                }
+            } else if (const auto attr_scale = ReadFloatAttr(op, "scale")) {
+                scale_val = *attr_scale;
+            }
+            const double bias_val = ReadFloatAttr(op, "bias").value_or(0.0);
+            AffineStep   step;
+            step.kind             = AffineStep::Kind::kScale;
+            step.rhs              = { scale_val };
+            step.bias             = bias_val;
+            step.bias_after_scale = ReadBoolAttr(op, "bias_after_scale", true);
+            step.is_fp16          = cur_fp16;
+            rev_steps.push_back(std::move(step));
+            chain_ops.push_back(op);
+            probe = src;
+            continue;
+        }
+
         if (!PlainFloatElementwise(op) || op->num_operands() < 2) {
             return false;
         }
@@ -224,12 +438,13 @@ bool TryMatchUint8NormChain(::pir::Value                      cur,
         }
         const ::pir::Value lhs = op->operand_source(0);
         const ::pir::Value rhs = op->operand_source(1);
-        if (!lhs || !rhs || ValueDtype(lhs) != compute_dtype || ValueDtype(rhs) != compute_dtype) {
+        if (!lhs || !rhs || ValueDtype(lhs) != cur_dtype || ValueDtype(rhs) != cur_dtype) {
             return false;
         }
         std::vector<double> cvals;
         bool                per_ch = false;
         AffineStep          step;
+        step.is_fp16 = cur_fp16;
         if (ReadScalarOrChannelConstant(rhs, constants, data_format, channels, &cvals, &per_ch) &&
             ValueDims(lhs) == ValueDims(cur)) {
             if (name == "pd_op.add") {
@@ -266,40 +481,61 @@ bool TryMatchUint8NormChain(::pir::Value                      cur,
         return false;
     }
 
-    const bool    is_fp16 = compute_dtype.isa<::pir::Float16Type>();
-    const int64_t rows    = any_per_channel ? channels : 1;
-    std::vector<uint8_t> lut_bytes(static_cast<size_t>(rows) * 256U * (is_fp16 ? sizeof(::phi::dtype::float16) : sizeof(float)));
+    const bool    out_fp16 = out_compute_dtype.isa<::pir::Float16Type>();
+    const int64_t rows     = any_per_channel ? channels : 1;
+    std::vector<uint8_t> lut_bytes(static_cast<size_t>(rows) * 256U *
+                                   (out_fp16 ? sizeof(::phi::dtype::float16) : sizeof(float)));
     for (int64_t r = 0; r < rows; ++r) {
         for (int u = 0; u < 256; ++u) {
-            float val = RoundCompute(static_cast<float>(u), is_fp16);
+            float val = static_cast<float>(u);
             for (auto it = rev_steps.rbegin(); it != rev_steps.rend(); ++it) {
-                const float c = RoundCompute(static_cast<float>(it->rhs[it->per_channel ? static_cast<size_t>(r) : 0]), is_fp16);
+                const bool s_fp16 = it->is_fp16;
+                if (it->kind == AffineStep::Kind::kCast) {
+                    val = RoundCompute(val, s_fp16);
+                    continue;
+                }
+                if (it->kind == AffineStep::Kind::kScale) {
+                    const float sc = RoundCompute(static_cast<float>(it->rhs[0]), s_fp16);
+                    const float bi = RoundCompute(static_cast<float>(it->bias), s_fp16);
+                    if (it->bias_after_scale) {
+                        val = RoundCompute(RoundCompute(val * sc, s_fp16) + bi, s_fp16);
+                    } else {
+                        val = RoundCompute(RoundCompute(val + bi, s_fp16) * sc, s_fp16);
+                    }
+                    continue;
+                }
+                const float c =
+                    RoundCompute(static_cast<float>(it->rhs[it->per_channel ? static_cast<size_t>(r) : 0]), s_fp16);
                 switch (it->kind) {
                     case AffineStep::Kind::kAdd:
-                        val = RoundCompute(val + c, is_fp16);
+                        val = RoundCompute(val + c, s_fp16);
                         break;
                     case AffineStep::Kind::kSubRhs:
-                        val = RoundCompute(val - c, is_fp16);
+                        val = RoundCompute(val - c, s_fp16);
                         break;
                     case AffineStep::Kind::kSubLhs:
-                        val = RoundCompute(c - val, is_fp16);
+                        val = RoundCompute(c - val, s_fp16);
                         break;
                     case AffineStep::Kind::kMul:
-                        val = RoundCompute(val * c, is_fp16);
+                        val = RoundCompute(val * c, s_fp16);
                         break;
                     case AffineStep::Kind::kDivRhs:
                         if (c == 0.0f) {
                             return false;
                         }
-                        val = RoundCompute(val / c, is_fp16);
+                        val = RoundCompute(val / c, s_fp16);
+                        break;
+                    case AffineStep::Kind::kScale:
+                    case AffineStep::Kind::kCast:
                         break;
                 }
             }
+            val = RoundCompute(val, out_fp16);
             if (!std::isfinite(val)) {
                 return false;
             }
             const size_t idx = static_cast<size_t>(r) * 256U + static_cast<size_t>(u);
-            if (is_fp16) {
+            if (out_fp16) {
                 const ::phi::dtype::float16 h(val);
                 std::memcpy(lut_bytes.data() + idx * sizeof(h), &h, sizeof(h));
             } else {
@@ -308,21 +544,20 @@ bool TryMatchUint8NormChain(::pir::Value                      cur,
         }
     }
 
-    auto * ctx  = ::pir::IrContext::Instance();
-    auto   type = DenseTensorType::get(ctx, compute_dtype, ::common::make_ddim({ rows, 256 }));
-    *lut_value  = constants.RegisterConstant(block, type, std::move(lut_bytes), "patch_embed_norm_lut");
+    *lut_rows_out  = rows;
+    *lut_bytes_out = std::move(lut_bytes);
     consumed->insert(consumed->end(), chain_ops.begin(), chain_ops.end());
     return true;
 }
 
-UpstreamPreprocess AbsorbUpstream(::pir::Value                      input,
-                                  const std::string &               init_format,
-                                  int64_t                           channels,
-                                  ::pir::Type                       compute_dtype,
-                                  ::pir::Block &                    block,
-                                  const std::vector<::pir::Value> * outputs,
-                                  TensorDataContext &               constants) {
-    UpstreamPreprocess res;
+UpstreamPlan PlanUpstream(::pir::Value                      input,
+                          const std::string &               init_format,
+                          int64_t                           channels,
+                          ::pir::Type                       compute_dtype,
+                          ::pir::Block &                    block,
+                          const std::vector<::pir::Value> * outputs,
+                          const TensorDataContext &         constants) {
+    UpstreamPlan res;
     res.x           = input;
     res.data_format = init_format;
 
@@ -340,14 +575,17 @@ UpstreamPreprocess AbsorbUpstream(::pir::Value                      input,
         }
     }
 
-    // Step 2: Absorb UINT8 affine norm chain -> 256-entry LUT.
-    ::pir::Value u8_in;
-    ::pir::Value lut;
+    // Step 2: Absorb UINT8 affine norm chain (including Scale and u8->f32->f16) -> 256-entry LUT.
+    ::pir::Value                    u8_in;
+    int64_t                         lut_rows = 0;
+    std::vector<uint8_t>            lut_bytes;
     std::vector<::pir::Operation *> lut_ops;
-    if (TryMatchUint8NormChain(res.x, block, res.data_format, channels, compute_dtype, outputs, constants, &u8_in, &lut,
-                               &lut_ops)) {
+    if (MatchUint8NormChain(res.x, block, res.data_format, channels, compute_dtype, outputs, constants, &u8_in,
+                            &lut_rows, &lut_bytes, &lut_ops)) {
         res.x            = u8_in;
-        res.norm_lut     = lut;
+        res.has_lut      = true;
+        res.lut_rows     = lut_rows;
+        res.lut_bytes    = std::move(lut_bytes);
         res.absorbed_any = true;
         res.ops_to_cleanup.insert(res.ops_to_cleanup.end(), lut_ops.begin(), lut_ops.end());
         return res;
@@ -379,6 +617,15 @@ UpstreamPreprocess AbsorbUpstream(::pir::Value                      input,
         }
     }
     return res;
+}
+
+::pir::Value MaterializeLut(UpstreamPlan & plan, ::pir::Type compute_dtype, ::pir::Block & block, TensorDataContext & constants) {
+    if (!plan.has_lut) {
+        return {};
+    }
+    auto * ctx  = ::pir::IrContext::Instance();
+    auto   type = DenseTensorType::get(ctx, compute_dtype, ::common::make_ddim({ plan.lut_rows, 256 }));
+    return constants.RegisterConstant(block, type, std::move(plan.lut_bytes), "patch_embed_norm_lut");
 }
 
 ::pir::Operation * BuildPatchEmbedOp(::pir::Operation *            anchor,
@@ -438,18 +685,15 @@ void EraseIfDead(::pir::Operation * op, const std::vector<::pir::Value> * output
 // ============================================================================
 // Pattern 1: Non-overlapping Conv2d patchify (ViT-B/16, Swin, DINOv2, etc.)
 // ============================================================================
-bool TryFuseConv2dPatchEmbed(::pir::Operation *          conv,
-                             ::pir::Block &              block,
-                             std::vector<::pir::Value> * outputs,
-                             TensorDataContext &         constants) {
+bool TryFuseConv2dPatchEmbed(::pir::Operation *                       conv,
+                             ::pir::Block &                           block,
+                             std::vector<::pir::Value> *              outputs,
+                             TensorDataContext &                      constants,
+                             const ::pir::ShapeConstraintIRAnalysis * shape_analysis) {
     if (!IsNamed(conv, "pd_op.conv2d") || conv->num_operands() < 2 || conv->num_results() != 1) {
         return false;
     }
-    if (ReadStrAttr(conv, "precision", "float") != "float") {
-        return false;
-    }
-    const std::string activation = ReadStrAttr(conv, "activation", "");
-    if (!activation.empty() && activation != "None") {
+    if (ReadStrAttr(conv, "precision", "float") != "float" || HasActiveActivation(conv)) {
         return false;
     }
     const int64_t group = ReadIntAttr(conv, "groups", ReadIntAttr(conv, "group", 1));
@@ -460,8 +704,11 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *          conv,
     if (!pad_algo.empty() && pad_algo != "EXPLICIT" && pad_algo != "NOTSET" && pad_algo != "VALID") {
         return false;
     }
+    // Only match canonical NHWC Conv2d directly (raw NCHW inputs are absorbed
+    // via PlanUpstream through their leading Transpose([0, 2, 3, 1])), ensuring
+    // output layout contracts are never silently altered.
     const std::string data_format = ReadStrAttr(conv, "data_format", "NHWC");
-    if (data_format != "NHWC" && data_format != "NCHW") {
+    if (data_format != "NHWC") {
         return false;
     }
 
@@ -477,7 +724,8 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *          conv,
         return false;
     }
     const auto w_dims = ValueDims(w_in);
-    if (w_dims.size() != 4 || w_dims[0] <= 0 || w_dims[1] <= 0 || w_dims[2] < 2 || w_dims[3] < 2) {
+    if (w_dims.size() != 4 || w_dims[0] <= 0 || w_dims[1] <= 0 || w_dims[2] < 1 || w_dims[3] < 1 ||
+        (w_dims[2] == 1 && w_dims[3] == 1)) {
         return false;
     }
     const int64_t oc = w_dims[0];
@@ -509,44 +757,59 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *          conv,
         }
     }
 
-    // Check spatial divisibility on static dimensions (if input isn't divisible,
-    // Conv2d truncates trailing pixels whereas PatchEmbed requires exact tiles).
+    // Require proven exact divisibility on both spatial axes (static or
+    // symbolic). Unproven dynamic Conv2d may legally truncate remainder pixels
+    // and must remain pd_op.conv2d.
     const auto x_dims = ValueDims(x_in);
-    if (x_dims.size() != 4) {
+    if (x_dims.size() != 4 || x_dims[0] == 0) {
         return false;
     }
-    const int64_t h = (data_format == "NHWC") ? x_dims[1] : x_dims[2];
-    const int64_t w = (data_format == "NHWC") ? x_dims[2] : x_dims[3];
-    if ((h > 0 && (h % ph) != 0) || (w > 0 && (w % pw) != 0)) {
-        return false;
-    }
-    // Dynamic Conv2d only guarantees exact divisibility if downstream proves or
-    // input is already exact; allow static dims or absorbed NHWC/token patterns.
-    if (h == 0 || w == 0 || x_dims[0] == 0) {
+    if (!HasProvenDivisibleSpatialDim(x_in, 1, ph, shape_analysis) ||
+        !HasProvenDivisibleSpatialDim(x_in, 2, pw, shape_analysis)) {
         return false;
     }
 
-    // Inspect downstream token-flatten pattern before committing upstream LUT.
+    // Inspect downstream token-flatten pattern before materializing any constants.
     std::string                     output_format       = "NHWC";
     ::pir::Operation *              replace_anchor      = conv;
     bool                            emit_trailing_trans = false;
     std::vector<::pir::Operation *> downstream_ops;
 
-    if (data_format == "NHWC" && IsSingleInternalUse(conv->result(0), outputs)) {
+    if (IsSingleInternalUse(conv->result(0), outputs)) {
         ::pir::Operation * user = conv->result(0).use_begin()->owner();
         if (user && user->GetParent() == &block && user->num_results() == 1) {
+            const ::pir::Value conv_out = conv->result(0);
+            const auto         c_dims   = ValueDims(conv_out);
             if (IsNamed(user, "pd_op.reshape") && user->num_operands() >= 1) {
-                const auto r_dims = ValueDims(user->result(0));
-                const auto c_dims = ValueDims(conv->result(0));
-                if (r_dims.size() == 3 && r_dims[0] == c_dims[0] && r_dims[2] == oc &&
-                    (r_dims[1] < 0 || (c_dims[1] > 0 && c_dims[2] > 0 && r_dims[1] == c_dims[1] * c_dims[2]))) {
+                const ::pir::Value r_out   = user->result(0);
+                const auto         r_dims  = ValueDims(r_out);
+                const auto         r_shape = ReadIntegerArrayAttr(user->attribute("shape"));
+                const bool         explicit_nlc =
+                    (r_shape && r_shape->size() == 3 && (*r_shape)[0] == 0 && (*r_shape)[1] == -1 &&
+                     (*r_shape)[2] == oc);
+                const bool static_nlc = (r_dims.size() == 3 && c_dims[0] > 0 && r_dims[0] == c_dims[0] &&
+                                         c_dims[1] > 0 && c_dims[2] > 0 && r_dims[1] == c_dims[1] * c_dims[2] &&
+                                         r_dims[2] == oc);
+                const bool sym_nlc =
+                    (r_dims.size() == 3 && r_dims[2] == oc &&
+                     SameStaticOrSymbolicDim(conv_out, 0, r_out, 0, shape_analysis) && shape_analysis != nullptr &&
+                     const_cast<::pir::ShapeConstraintIRAnalysis *>(shape_analysis)
+                         ->IsProductEqual(conv_out, { 1, 2 }, r_out, { 1 }));
+
+                const bool explicit_lc =
+                    (r_shape && r_shape->size() == 2 && (*r_shape)[0] == -1 && (*r_shape)[1] == oc);
+                const bool static_lc = (r_dims.size() == 2 && c_dims[0] > 0 && c_dims[1] > 0 && c_dims[2] > 0 &&
+                                        r_dims[0] == c_dims[0] * c_dims[1] * c_dims[2] && r_dims[1] == oc);
+                const bool sym_lc =
+                    (r_dims.size() == 2 && r_dims[1] == oc && shape_analysis != nullptr &&
+                     const_cast<::pir::ShapeConstraintIRAnalysis *>(shape_analysis)
+                         ->IsProductEqual(conv_out, { 0, 1, 2 }, r_out, { 0 }));
+
+                if (r_dims.size() == 3 && r_dims[2] == oc && (static_nlc || explicit_nlc || sym_nlc)) {
                     output_format  = "NLC";
                     replace_anchor = user;
                     downstream_ops.push_back(user);
-                } else if (r_dims.size() == 2 && r_dims[1] == oc &&
-                           (r_dims[0] < 0 ||
-                            (c_dims[0] > 0 && c_dims[1] > 0 && c_dims[2] > 0 &&
-                             r_dims[0] == c_dims[0] * c_dims[1] * c_dims[2]))) {
+                } else if (r_dims.size() == 2 && r_dims[1] == oc && (static_lc || explicit_lc || sym_lc)) {
                     output_format  = "LC";
                     replace_anchor = user;
                     downstream_ops.push_back(user);
@@ -556,15 +819,28 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *          conv,
                 if (p1 && *p1 == std::vector<int64_t>{ 0, 3, 1, 2 } && IsSingleInternalUse(user->result(0), outputs)) {
                     ::pir::Operation * r = user->result(0).use_begin()->owner();
                     if (IsNamed(r, "pd_op.reshape") && r->GetParent() == &block && r->num_results() == 1) {
-                        const auto r_dims = ValueDims(r->result(0));
-                        const auto c_dims = ValueDims(conv->result(0));
-                        if (r_dims.size() == 3 && r_dims[0] == c_dims[0] && r_dims[1] == oc &&
-                            (r_dims[2] < 0 || (c_dims[1] > 0 && c_dims[2] > 0 && r_dims[2] == c_dims[1] * c_dims[2]))) {
+                        const ::pir::Value r_out   = r->result(0);
+                        const auto         r_dims  = ValueDims(r_out);
+                        const auto         r_shape = ReadIntegerArrayAttr(r->attribute("shape"));
+                        const bool         explicit_ncl =
+                            (r_shape && r_shape->size() == 3 && (*r_shape)[0] == 0 && (*r_shape)[1] == oc &&
+                             (*r_shape)[2] == -1);
+                        const bool static_ncl =
+                            (r_dims.size() == 3 && c_dims[0] > 0 && r_dims[0] == c_dims[0] && r_dims[1] == oc &&
+                             c_dims[1] > 0 && c_dims[2] > 0 && r_dims[2] == c_dims[1] * c_dims[2]);
+                        const bool sym_ncl =
+                            (r_dims.size() == 3 && r_dims[1] == oc &&
+                             SameStaticOrSymbolicDim(conv_out, 0, r_out, 0, shape_analysis) &&
+                             shape_analysis != nullptr &&
+                             const_cast<::pir::ShapeConstraintIRAnalysis *>(shape_analysis)
+                                 ->IsProductEqual(conv_out, { 1, 2 }, r_out, { 2 }));
+                        if (r_dims.size() == 3 && r_dims[1] == oc && (static_ncl || explicit_ncl || sym_ncl)) {
                             // Check for trailing Transpose([0, 2, 1]) -> [N, P, Cout]
-                            if (IsSingleInternalUse(r->result(0), outputs)) {
-                                ::pir::Operation * t2 = r->result(0).use_begin()->owner();
-                                const auto p2 = IsNamed(t2, "pd_op.transpose") ? ReadIntegerArrayAttr(t2->attribute("perm")) :
-                                                                                 std::nullopt;
+                            if (IsSingleInternalUse(r_out, outputs)) {
+                                ::pir::Operation * t2 = r_out.use_begin()->owner();
+                                const auto         p2 = IsNamed(t2, "pd_op.transpose") ?
+                                                            ReadIntegerArrayAttr(t2->attribute("perm")) :
+                                                            std::nullopt;
                                 if (t2 && t2->GetParent() == &block && p2 && *p2 == std::vector<int64_t>{ 0, 2, 1 }) {
                                     output_format  = "NLC";
                                     replace_anchor = t2;
@@ -586,45 +862,26 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *          conv,
         }
     }
 
-    // Do not steal mid-network high-channel NHWC CNN convolutions that benefit
-    // from conv2d_im2col_mmt4d K-slice/SplitK unless we absorb an upstream
-    // transpose/cast/LUT or a downstream token flatten, or C < 8.
+    // Pure read-only upstream plan + profitability gate before mutating IR or
+    // registering constants.
     const bool has_downstream_flatten = !downstream_ops.empty();
-    // Peek whether upstream has something to absorb (without mutating constants yet).
-    bool will_absorb_upstream = false;
-    if (IsSingleInternalUse(x_in, outputs)) {
-        auto * prev = x_in.defining_op();
-        if (prev && prev->GetParent() == &block) {
-            if (IsNamed(prev, "pd_op.transpose") || IsNamed(prev, "pd_op.cast") || IsNamed(prev, "pd_op.add") ||
-                IsNamed(prev, "pd_op.subtract") || IsNamed(prev, "pd_op.multiply") || IsNamed(prev, "pd_op.divide")) {
-                will_absorb_upstream = true;
-            }
-        }
-    }
-    if (!will_absorb_upstream && !has_downstream_flatten && ic >= 8) {
-        return false;
-    }
-    // Avoid fusing dynamic Conv2d where H/W divisibility cannot be known unless
-    // upstream is an explicit patchify/NCHW stem (ViT/Swin/etc.).
-    if ((h < 0 || w < 0) && !has_downstream_flatten) {
+    auto       up                     = PlanUpstream(x_in, data_format, ic, compute_dtype, block, outputs, constants);
+    const bool absorbed_layout_or_lut = (up.data_format != data_format) || up.has_lut;
+    if (!absorbed_layout_or_lut && !has_downstream_flatten && ic >= 8) {
         return false;
     }
 
-    const auto up = AbsorbUpstream(x_in, data_format, ic, compute_dtype, block, outputs, constants);
-    if (!up.absorbed_any && !has_downstream_flatten && ic >= 8) {
-        return false;
-    }
-
-    auto * pe = BuildPatchEmbedOp(replace_anchor, block, up.x, w_in, bias, up.norm_lut, { ph, pw }, {},
+    const ::pir::Value norm_lut = MaterializeLut(up, compute_dtype, block, constants);
+    auto * pe = BuildPatchEmbedOp(replace_anchor, block, up.x, w_in, bias, norm_lut, { ph, pw }, {},
                                   /*temporal_repeat=*/1, up.data_format, "OIHW", output_format, compute_dtype);
     ::pir::Value replacement = pe->result(0);
     if (emit_trailing_trans) {
-        auto * ctx = conv->ir_context();
+        auto *              ctx = conv->ir_context();
         ::pir::AttributeMap t_attrs;
         t_attrs["perm"] = MakeInt64ArrayAttr(ctx, { 0, 2, 1 });
-        auto * trans =
-            CreateOpBefore(replace_anchor, block, "pd_op.transpose", { replacement }, t_attrs, replace_anchor->result(0).type());
-        replacement = trans->result(0);
+        auto * trans    = CreateOpBefore(replace_anchor, block, "pd_op.transpose", { replacement }, t_attrs,
+                                         replace_anchor->result(0).type());
+        replacement     = trans->result(0);
     }
     CopySourceProvenance(conv->result(0), pe->result(0));
     ReplaceValueAndOutputs(replace_anchor->result(0), replacement, outputs);
@@ -735,6 +992,75 @@ bool NormalizeWeightToOithw(::pir::Value                      rhs,
     return true;
 }
 
+// Read-only feasibility check for folding static temporal_repeat > 1 weights
+// [Cout, C, T, Ph, Pw] along T into [Cout, C, Ph, Pw] before rewriting IR.
+// If any folded element overflows target compute dtype, keep the original chain.
+bool CanFoldTemporalRepeatWeight(::pir::Value              rhs,
+                                 bool                      trans_b,
+                                 bool                      inner_chw,
+                                 int64_t                   oc,
+                                 int64_t                   ic,
+                                 int64_t                   temporal_repeat,
+                                 int64_t                   ph,
+                                 int64_t                   pw,
+                                 const TensorDataContext & constants) {
+    if (temporal_repeat <= 1) {
+        return true;
+    }
+    ::pir::Value src_val = rhs;
+    if (!constants.IsInitializer(src_val)) {
+        auto * r = src_val.defining_op();
+        if (IsNamed(r, "pd_op.reshape") && r->num_operands() >= 1 && constants.IsInitializer(r->operand_source(0))) {
+            src_val = r->operand_source(0);
+        } else {
+            return false;
+        }
+    }
+    const auto raw = constants.Find(src_val);
+    if (!raw) {
+        return false;
+    }
+    const ::pir::Type dtype      = ValueDtype(src_val);
+    const bool        is_fp16    = dtype.isa<::pir::Float16Type>();
+    const size_t      elem_bytes = is_fp16 ? sizeof(::phi::dtype::float16) : sizeof(float);
+    const int64_t     area       = ph * pw;
+    const int64_t     k          = ic * temporal_repeat * area;
+    const size_t      total      = static_cast<size_t>(oc) * static_cast<size_t>(k);
+    if (raw->size() != total * elem_bytes) {
+        return false;
+    }
+    for (int64_t o = 0; o < oc; ++o) {
+        for (int64_t c = 0; c < ic; ++c) {
+            for (int64_t kh = 0; kh < ph; ++kh) {
+                for (int64_t kw = 0; kw < pw; ++kw) {
+                    float acc = 0.0f;
+                    for (int64_t t = 0; t < temporal_repeat; ++t) {
+                        const int64_t src_k =
+                            inner_chw ? (((c * temporal_repeat + t) * ph + kh) * pw + kw) : ((kh * pw + kw) * ic + c);
+                        const size_t src_idx =
+                            trans_b ? (static_cast<size_t>(o) * static_cast<size_t>(k) + static_cast<size_t>(src_k)) :
+                                      (static_cast<size_t>(src_k) * static_cast<size_t>(oc) + static_cast<size_t>(o));
+                        if (is_fp16) {
+                            ::phi::dtype::float16 h;
+                            std::memcpy(&h, raw->data() + src_idx * sizeof(h), sizeof(h));
+                            acc += static_cast<float>(h);
+                        } else {
+                            float f;
+                            std::memcpy(&f, raw->data() + src_idx * sizeof(f), sizeof(f));
+                            acc += f;
+                        }
+                    }
+                    const float folded = RoundCompute(acc, is_fp16);
+                    if (!std::isfinite(folded)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool TryFuseMatmulPatchEmbed(::pir::Operation *          mm,
                              ::pir::Block &              block,
                              std::vector<::pir::Value> * outputs,
@@ -742,7 +1068,8 @@ bool TryFuseMatmulPatchEmbed(::pir::Operation *          mm,
     if (!IsNamed(mm, "pd_op.matmul") || mm->num_operands() < 2 || mm->num_results() != 1) {
         return false;
     }
-    if (ReadStrAttr(mm, "precision", "float") != "float" || ReadBoolAttr(mm, "transA", false)) {
+    if (ReadStrAttr(mm, "precision", "float") != "float" || ReadBoolAttr(mm, "transA", false) ||
+        HasActiveActivation(mm)) {
         return false;
     }
     const bool trans_b = ReadBoolAttr(mm, "transB", false);
@@ -898,11 +1225,8 @@ bool TryFuseMatmulPatchEmbed(::pir::Operation *          mm,
             return false;
         }
         merge_factors = z_merge_factors;
-    } else if (mh >= 2 && mw >= 2) {
+    } else if (mh > 1 || mw > 1) {
         merge_factors = { mh, mw };
-    } else if (mh != 1 || mw != 1) {
-        // Asymmetric single-axis merge (e.g. mh=2, mw=1) is not valid in ParseMergeFactors.
-        return false;
     }
 
     // Trace r7's input back to the 4D NHWC tensor [N, H, W, C]:
@@ -953,7 +1277,16 @@ bool TryFuseMatmulPatchEmbed(::pir::Operation *          mm,
         return false;
     }
 
-    // Normalize weight to OIHW / OITHW (checked before mutating IR or LUT).
+    // Verify temporal_repeat > 1 weights fold finitely BEFORE mutating IR or
+    // registering any constants (otherwise keep the original MatMul chain).
+    if (!CanFoldTemporalRepeatWeight(rhs, trans_b, inner_chw, oc, ic, temporal_repeat, ph, pw, constants)) {
+        return false;
+    }
+
+    // Plan upstream absorption before registering any constants.
+    auto up = PlanUpstream(x_nhwc, "NHWC", ic, compute_dtype, block, outputs, constants);
+
+    // Normalize weight to OIHW / OITHW.
     ::pir::Value                    norm_weight;
     std::vector<::pir::Operation *> weight_ops;
     if (!NormalizeWeightToOithw(rhs, trans_b, inner_chw, oc, ic, temporal_repeat, ph, pw, block, constants,
@@ -961,11 +1294,9 @@ bool TryFuseMatmulPatchEmbed(::pir::Operation *          mm,
         return false;
     }
 
-    // Absorb optional upstream UINT8 norm LUT / FP32->FP16 Cast / NCHW Transpose.
-    const auto up = AbsorbUpstream(x_nhwc, "NHWC", ic, compute_dtype, block, outputs, constants);
-
-    const std::string weight_format = (temporal_repeat > 1) ? "OITHW" : "OIHW";
-    auto * pe = BuildPatchEmbedOp(mm, block, up.x, norm_weight, bias, up.norm_lut, { ph, pw }, merge_factors,
+    const ::pir::Value norm_lut      = MaterializeLut(up, compute_dtype, block, constants);
+    const std::string  weight_format = (temporal_repeat > 1) ? "OITHW" : "OIHW";
+    auto * pe = BuildPatchEmbedOp(mm, block, up.x, norm_weight, bias, norm_lut, { ph, pw }, merge_factors,
                                   temporal_repeat, up.data_format, weight_format, "LC", compute_dtype);
     CopySourceProvenance(mm->result(0), pe->result(0));
     ReplaceValueAndOutputs(mm->result(0), pe->result(0), outputs);
@@ -998,6 +1329,9 @@ class PatchEmbedFusionPass final : public ::pir::Pass {
         }
         auto & block   = op->dyn_cast<::pir::ModuleOp>().block();
         auto * outputs = ::pir::GraphOutputs(*this);
+        auto * program = op->GetParentProgram();
+        const ::pir::ShapeConstraintIRAnalysis * shape_analysis =
+            program ? &::pir::ShapeAnalysisManager::Instance().Get(program) : nullptr;
 
         std::vector<::pir::Operation *> candidates;
         for (auto & candidate : block) {
@@ -1011,7 +1345,7 @@ class PatchEmbedFusionPass final : public ::pir::Pass {
                 continue;
             }
             const bool fused = candidate->name() == "pd_op.conv2d" ?
-                                   TryFuseConv2dPatchEmbed(candidate, block, outputs, *constants) :
+                                   TryFuseConv2dPatchEmbed(candidate, block, outputs, *constants, shape_analysis) :
                                    TryFuseMatmulPatchEmbed(candidate, block, outputs, *constants);
             if (fused) {
                 ++count;

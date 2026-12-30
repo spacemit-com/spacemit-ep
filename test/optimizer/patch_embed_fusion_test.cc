@@ -8,7 +8,9 @@
 #include <vector>
 
 #include "optimizer_test_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/phi_meta/common/float16.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
@@ -566,6 +568,211 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
         ins[1] = mk(f16, { 16, 3, 14, 14 });
         ins[9] = mk(f16, { 1, 256 });
         EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, attrs, false), std::exception);
+    }
+
+    // 5. Malformed 2-input precision=="int8" must throw (requires full 10-slot QDQ schema).
+    {
+        auto attrs                = base_attrs();
+        attrs["precision"]        = pir::StrAttribute::get(ctx, "int8");
+        const auto             i8 = pir::Int8Type::get(ctx);
+        std::vector<pir::Type> ins{ mk(i8, { 1, 28, 28, 3 }), mk(i8, { 16, 3, 14, 14 }) };
+        EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, attrs, false), std::exception);
+    }
+
+    // 6. Non-square 1xP patch and single-axis merge [2, 1] are accepted by schema.
+    {
+        auto attrs             = base_attrs();
+        attrs["patch_size"]    = mk_arr({ 1, 4 });
+        attrs["strides"]       = mk_arr({ 1, 4 });
+        attrs["merge_factors"] = mk_arr({ 2, 1 });
+        std::vector<pir::Type> ins(10);
+        ins[0]         = mk(f32, { 1, 4, 8, 3 });
+        ins[1]         = mk(f32, { 16, 3, 1, 4 });
+        const auto res = paddle::dialect::ValidatePatchEmbed(ins, attrs, true);
+        EXPECT_EQ(res.out_dims, (std::vector<int64_t>{ 1, 8, 16 }));
+    }
+
+    // 7. PatchEmbedMmt4d rejects FP16 prepared bias and mismatched 6-slot flags,
+    // and generated PatchEmbedMmt4dOp builder works across all 4 (lut, residual) combinations.
+    {
+        auto mmt_attrs = [&](bool has_lut, bool has_res) {
+            pir::AttributeMap a;
+            a["logical_weight_shape"] = mk_arr({ 16, 3, 4, 4 });
+            a["merge_factors"]        = mk_arr({});
+            a["data_format"]          = pir::StrAttribute::get(ctx, "NHWC");
+            a["output_format"]        = pir::StrAttribute::get(ctx, "NLC");
+            a["mb"]                   = pir::Int64Attribute::get(ctx, 16);
+            a["nb"]                   = pir::Int64Attribute::get(ctx, 32);
+            a["kb"]                   = pir::Int64Attribute::get(ctx, 8);
+            a["perm_inner"]           = pir::BoolAttribute::get(ctx, false);
+            a["epilogue"]             = pir::Int64Attribute::get(ctx, 136);
+            a["precision"]            = pir::StrAttribute::get(ctx, "float");
+            a["has_lut"]              = pir::BoolAttribute::get(ctx, has_lut);
+            a["has_residual"]         = pir::BoolAttribute::get(ctx, has_res);
+            return a;
+        };
+
+        // FP16 prepared bias must be rejected.
+        {
+            std::vector<pir::Type> ins(6);
+            ins[0] = mk(f16, { 1, 8, 8, 3 });
+            ins[1] = mk(f16, { 1, 1, 6, 32, 8 });
+            ins[2] = mk(f16, { 16 });  // invalid: prepared bias must be FP32
+            ins[3] = mk(f16, { 48 });
+            EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(ins, mmt_attrs(false, false), true), std::exception);
+        }
+
+        // Residual-only must occupy slot 5, never slot 4.
+        {
+            std::vector<pir::Type> ins(6);
+            ins[0] = mk(f16, { 1, 8, 8, 3 });
+            ins[1] = mk(f16, { 1, 1, 6, 32, 8 });
+            ins[2] = mk(f32, { 16 });
+            ins[3] = mk(f16, { 48 });
+            ins[4] = mk(f16, { 1, 4, 16 });  // wrong slot for residual
+            EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(ins, mmt_attrs(false, true), true), std::exception);
+        }
+
+        // Build all 4 combinations with generated PatchEmbedMmt4dOp builder.
+        paddle::dialect::RegisterOperatorDialect();
+        for (bool has_lut : { false, true }) {
+            for (bool has_res : { false, true }) {
+                pir::Program prog(ctx);
+                pir::Builder builder(ctx, prog.block());
+                auto         x   = prog.block()->AddArg(mk(has_lut ? pir::Type(u8) : pir::Type(f16), { 1, 8, 8, 3 }));
+                auto         w   = prog.block()->AddArg(mk(f16, { 1, 1, 6, 32, 8 }));
+                auto         b   = prog.block()->AddArg(mk(f32, { 16 }));
+                auto         p   = prog.block()->AddArg(mk(f16, { 48 }));
+                pir::Value   lut = has_lut ? prog.block()->AddArg(mk(f16, { 1, 256 })) : pir::Value{};
+                pir::Value   res = has_res ? prog.block()->AddArg(mk(f16, { 1, 4, 16 })) : pir::Value{};
+                auto         op  = builder.Build<paddle::dialect::PatchEmbedMmt4dOp>(
+                    x, w, b, p, lut, res, std::vector<int64_t>{ 16, 3, 4, 4 }, std::vector<int64_t>{},
+                    std::string("NHWC"), std::string("NLC"), int64_t(16), int64_t(32), int64_t(8), false, int64_t(136),
+                    std::string("float"), has_lut, has_res, phi::DataType::FLOAT16);
+                EXPECT_EQ(op->num_operands(), 6U);
+                EXPECT_EQ(static_cast<bool>(op->operand_source(4)), has_lut);
+                EXPECT_EQ(static_cast<bool>(op->operand_source(5)), has_res);
+                EXPECT_EQ(pir::ValueDims(op.result(0)), (std::vector<int64_t>{ 1, 4, 16 }));
+            }
+        }
+    }
+}
+
+TEST(PatchEmbedFusion, CodexCounterexamplesAndGeneralizations) {
+    // 1. Dynamic Conv2d without proven H/W divisibility MUST NOT fuse even with downstream flatten.
+    {
+        SpineGraphTestBuilder b("dyn_conv_nondiv");
+        InitializerData       data;
+        b.AddInput("x", { 1, core::kSpineDynamicDim, core::kSpineDynamicDim, 3 }, core::dtype::kFloat32);
+        b.AddInitializer("w", { 16, 3, 2, 2 }, core::dtype::kFloat32);
+        data["w"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(16 * 3 * 4, 0.05f));
+        AddI64Init(b, data, "rshape", { 0, -1, 16 });
+        b.AddTensor("c", { 1, -1, -1, 16 }, core::dtype::kFloat32);
+        b.AddOutput("y", { 1, -1, 16 }, core::dtype::kFloat32);
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w" }, { "c" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", SpineDims{ 2, 2 });
+        conv.AddAttribute("strides", SpineDims{ 2, 2 });
+        b.AddNode("rs", "Reshape", { "c", "rshape" }, { "y" });
+
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*b.Build(), data);
+        cinn::tile_compiler::RunPassesFrontendCommon(imported, cinn::tile_compiler::DefaultFrontendOptions(1));
+        EXPECT_TRUE(FindOps(*imported.program, "pd_op.patch_embed").empty());
+        EXPECT_EQ(FindOps(*imported.program, "pd_op.conv2d").size(), 1U);
+    }
+
+    // 2. Dynamic batch regrouping Reshape ([N, Hp, Wp, OC] -> [N/2, 2*Hp*Wp, OC]) MUST NOT fuse.
+    {
+        SpineGraphTestBuilder b("dyn_batch_regroup");
+        InitializerData       data;
+        b.AddInput("x", { core::kSpineDynamicDim, 4, 4, 3 }, core::dtype::kFloat32);
+        b.AddInput("rshape", { 3 }, core::dtype::kInt64);
+        b.AddInitializer("w", { 16, 3, 2, 2 }, core::dtype::kFloat32);
+        data["w"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(16 * 3 * 4, 0.05f));
+        b.AddTensor("c", { -1, 2, 2, 16 }, core::dtype::kFloat32);
+        b.AddOutput("y", { -1, -1, 16 }, core::dtype::kFloat32);
+        auto & conv     = b.AddNode("conv", "Conv", { "x", "w" }, { "c" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", SpineDims{ 2, 2 });
+        conv.AddAttribute("strides", SpineDims{ 2, 2 });
+        b.AddNode("rs", "Reshape", { "c", "rshape" }, { "y" });
+
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*b.Build(), data);
+        cinn::tile_compiler::RunPassesFrontendCommon(imported, cinn::tile_compiler::DefaultFrontendOptions(1));
+        // Even if Conv itself fuses to NHWC PatchEmbed (ic=3 < 8), the dynamic Reshape MUST NOT be folded!
+        EXPECT_EQ(FindOps(*imported.program, "pd_op.reshape").size(), 1U);
+    }
+
+    // 3. Direct NCHW Conv2d (without upstream Transpose) MUST NOT fuse into NHWC PatchEmbed.
+    {
+        SpineGraphTestBuilder b("direct_nchw_conv");
+        InitializerData       data;
+        b.AddInput("x", { 1, 3, 8, 8 }, core::dtype::kFloat32);
+        b.AddInitializer("w", { 16, 3, 2, 2 }, core::dtype::kFloat32);
+        data["w"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(16 * 3 * 4, 0.05f));
+        b.AddOutput("y", { 1, 16, 4, 4 }, core::dtype::kFloat32);
+        auto & conv = b.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+        conv.AddAttribute("kernel_shape", SpineDims{ 2, 2 });
+        conv.AddAttribute("strides", SpineDims{ 2, 2 });
+
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*b.Build(), data);
+        cinn::tile_compiler::RunPassesFrontendCommon(imported, cinn::tile_compiler::DefaultFrontendOptions(1));
+        EXPECT_TRUE(FindOps(*imported.program, "pd_op.patch_embed").empty());
+        EXPECT_EQ(FindOps(*imported.program, "pd_op.conv2d").size(), 1U);
+    }
+
+    // 4. Qwen temporal_repeat=2 whose FP16 weight sum overflows (40000 + 40000 > 65504)
+    // MUST NOT fuse in Stage 1 and MUST survive full Default optimization via original MatMul chain.
+    {
+        auto [graph, data] = MakeQwenGraph(/*dynamic_hw=*/false, /*oc=*/16);
+        data["w2d"]        = FloatBytes(core::dtype::kFloat16, std::vector<float>(16 * 1536, 40000.0f));
+        OptimizedGraph opt(std::move(graph), data, /*default_consumer=*/true);
+        EXPECT_TRUE(opt.Forward("pd_op.patch_embed_mmt4d").empty());
+        EXPECT_FALSE(opt.Forward("pd_op.matmul_mmt4d_constant").empty());
+    }
+
+    // 5. Non-square 1x4 Conv2d patchify + mixed-precision UINT8 -> FP32 norm([1,3]) -> FP16 Cast fuses into 1 op.
+    {
+        SpineGraphTestBuilder b("nonsquare_mixed_prec_lut");
+        InitializerData       data;
+        b.AddInput("x", { 1, 8, 16, 3 }, core::dtype::kUInt8);
+        b.AddInitializer("mean", { 1, 3 }, core::dtype::kFloat32);
+        b.AddInitializer("inv", { 1, 3 }, core::dtype::kFloat32);
+        data["mean"] = FloatBytes(core::dtype::kFloat32, { 120.0f, 125.0f, 130.0f });
+        data["inv"]  = FloatBytes(core::dtype::kFloat32, { 1.0f / 64.0f, 1.0f / 64.0f, 1.0f / 64.0f });
+        b.AddInitializer("w", { 16, 3, 1, 4 }, core::dtype::kFloat16);
+        data["w"] = FloatBytes(core::dtype::kFloat16, std::vector<float>(16 * 3 * 4, 0.02f));
+        AddI64Init(b, data, "rshape", { 1, 32, 16 });
+
+        b.AddTensor("x32", { 1, 8, 16, 3 }, core::dtype::kFloat32);
+        b.AddTensor("xs", { 1, 8, 16, 3 }, core::dtype::kFloat32);
+        b.AddTensor("xm", { 1, 8, 16, 3 }, core::dtype::kFloat32);
+        b.AddTensor("x16", { 1, 8, 16, 3 }, core::dtype::kFloat16);
+        b.AddTensor("cn", { 1, 8, 4, 16 }, core::dtype::kFloat16);
+        b.AddOutput("y", { 1, 32, 16 }, core::dtype::kFloat16);
+
+        b.AddNode("c0", "Cast", { "x" }, { "x32" }).AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+        b.AddNode("sub", "Sub", { "x32", "mean" }, { "xs" });
+        b.AddNode("mul", "Mul", { "xs", "inv" }, { "xm" });
+        b.AddNode("c1", "Cast", { "xm" }, { "x16" })
+            .AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
+        auto & conv     = b.AddNode("conv", "Conv", { "x16", "w" }, { "cn" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", SpineDims{ 1, 4 });
+        conv.AddAttribute("strides", SpineDims{ 1, 4 });
+        b.AddNode("rs", "Reshape", { "cn", "rshape" }, { "y" });
+
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*b.Build(), data);
+        cinn::tile_compiler::RunPassesFrontendCommon(imported, cinn::tile_compiler::DefaultFrontendOptions(1));
+        const auto pe_ops = FindOps(*imported.program, "pd_op.patch_embed");
+        ASSERT_EQ(pe_ops.size(), 1U);
+        EXPECT_EQ(ReadInt64ArrayAttr(pe_ops[0], "patch_size"), (std::vector<int64_t>{ 1, 4 }));
+        ASSERT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(9)));
+        EXPECT_EQ(pir::ValueDims(pe_ops[0]->operand_source(9)), (std::vector<int64_t>{ 3, 256 }));
+        const auto lut = imported.tensor_data.Read(pe_ops[0]->operand_source(9));
+        EXPECT_NEAR(lut[0 * 256 + 120], 0.0, 1e-3);
+        EXPECT_NEAR(lut[1 * 256 + 189], 1.0, 1e-3);
+        EXPECT_NEAR(lut[2 * 256 + 66], -1.0, 1e-3);
     }
 }
 

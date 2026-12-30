@@ -37,15 +37,17 @@ struct Attributes {
 };
 
 struct Kernels {
-    spekernel::spe_pack_function_def      pack_a;
-    spekernel::spe_mmt4d_function_def     matrix;
-    spekernel::spe_mmt4d_add_function_def matrix_add;
+    spekernel::spe_pack_function_def      pack_a{ nullptr };
+    spekernel::spe_mmt4d_function_def     matrix{ nullptr };
+    spekernel::spe_mmt4d_add_function_def matrix_add{ nullptr };
+    spekernel::spe_memcpy_function_def    copy{ nullptr };
 };
 
 struct Selection {
     Attributes attributes{};
     DLDataType compute_dtype{};
     DLDataType out_dtype{};
+    bool       use_hw_tcm{ false };
     Kernels    kernels{};
 };
 
@@ -63,6 +65,8 @@ struct Context {
     DLDataType     x_dtype{};
     DLDataType     compute_dtype{};
     DLDataType     out_dtype{};
+    bool           use_hw_tcm{ false };
+    bool           compact_io{ true };
     int64_t        compute_bytes{ 0 };
     int64_t        out_bytes{ 0 };
     int64_t        batch{ 0 };
@@ -89,14 +93,30 @@ struct Context {
     int64_t        b_row_bytes{ 0 };
     int64_t        b_block_bytes{ 0 };
     int64_t        m_blocks{ 0 };
-    int64_t        n_chunks{ 1 };
-    int64_t        n_blocks_per_chunk{ 0 };
-    int64_t        total_tasks{ 0 };
-    size_t         a_raw_offset{ 0 };
-    size_t         a_packed_offset{ 0 };
-    size_t         bias_offset{ 0 };
-    size_t         lut_offset{ 0 };
-    size_t         worker_bytes{ 0 };
+    int64_t        m_threads{ 1 };
+    int64_t        n_threads{ 1 };
+    int64_t        m_tile_blocks{ 1 };
+    int64_t        n_tile_blocks{ 1 };
+    bool           loop_nm{ false };
+    bool           stage_b_in_tcm{ false };
+    bool           stage_a_in_tcm{ false };
+    bool           use_a_cache{ false };
+
+    // Per-worker TCM scratch layout (used when use_hw_tcm && aligned shared >= tcm_bytes).
+    size_t tcm_b_offset{ 0 };
+    size_t tcm_a_offset{ 0 };
+    size_t tcm_a_raw_offset{ 0 };
+    size_t tcm_bias_offset{ 0 };
+    size_t tcm_lut_offset{ 0 };
+    size_t tcm_bytes{ 0 };
+
+    // Per-worker DDR fallback + optional L2-resident packed-A cache layout.
+    size_t ddr_a_offset{ 0 };
+    size_t ddr_a_raw_offset{ 0 };
+    size_t ddr_bias_offset{ 0 };
+    size_t ddr_lut_offset{ 0 };
+    size_t ddr_a_cache_offset{ 0 };
+    size_t worker_bytes{ 0 };
 };
 
 const char * Select(const Attributes & attributes,
@@ -110,7 +130,8 @@ const char * BindPlan(const Selection &                     selection,
                       int64_t                               input_size,
                       const DLTensor &                      output,
                       int64_t                               workers,
-                      workspace_detail::Prepared<Context> * result);
+                      workspace_detail::Prepared<Context> * result,
+                      size_t                                shared_mem_bytes = 0);
 
 void Forward(const Context &          context,
              const DLTensor * const * inputs,

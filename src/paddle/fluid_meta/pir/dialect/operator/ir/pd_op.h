@@ -385,11 +385,10 @@ inline const PdOpSchema& GetPdOpSchema(std::string_view op_name) {
       {"out_dtype", Kind::kDataType},
     }},
     {"pd_op.patch_embed_mmt4d", 6, {
-      {"patch_size", Kind::kInt64Array},
+      {"logical_weight_shape", Kind::kInt64Array},
       {"merge_factors", Kind::kInt64Array},
       {"data_format", Kind::kString},
       {"output_format", Kind::kString},
-      {"logical_weight_shape", Kind::kInt64Array},
       {"mb", Kind::kInt64},
       {"nb", Kind::kInt64},
       {"kb", Kind::kInt64},
