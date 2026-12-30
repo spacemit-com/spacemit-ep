@@ -62,6 +62,8 @@ inline bool IsConstantPreparationOp(::pir::Operation * op) {
                                                         "pd_op.conv1d_transpose_mmt4d_pack_weight",
                                                         "pd_op.conv2d_transpose_mmt4d_pack_weight",
                                                         "pd_op.conv3d_transpose_mmt4d_pack_weight",
+                                                        "pd_op.conv1d_transpose_subpixel_pack_weight",
+                                                        "pd_op.conv2d_transpose_subpixel_pack_weight",
                                                         "pd_op.conv2d_dw_pack_weight",
                                                         "pd_op.conv2d_gdw_pack_weight",
                                                         "pd_op.matmul_mmt4d_pack_weight",

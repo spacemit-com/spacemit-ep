@@ -62,6 +62,27 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
             nc_      = detail::CeilDivide(n_, nb_);
             kc_      = detail::CeilDivide(k_, kb_);
             expected = { nc_, kc_, perm_ ? kb_ : nb_, perm_ ? nb_ : kb_ };
+        } else if (kind_ == "pd_op.conv1d_transpose_subpixel_pack_weight" ||
+                   kind_ == "pd_op.conv2d_transpose_subpixel_pack_weight") {
+            const size_t spatial = kind_ == "pd_op.conv1d_transpose_subpixel_pack_weight" ? 1U : 2U;
+            SPINE_EXPECT(weight.shape.size() == spatial + 2, "ConvTransposeSubpixel pack requires IOW/IOHW weight");
+            const auto strides = item.GetIntsAttribute("strides");
+            SPINE_EXPECT(strides.size() == spatial, "ConvTransposeSubpixel pack stride rank mismatch");
+            groups_ = item.GetIntAttribute("group", 1);
+            ic_     = weight.shape[0];
+            oc_     = weight.shape[1];
+            kh_     = spatial == 2U ? weight.shape[2] : 1;
+            kw_     = spatial == 2U ? weight.shape[3] : weight.shape[2];
+            sh_     = spatial == 2U ? strides[0] : 1;
+            sw_     = spatial == 2U ? strides[1] : strides[0];
+            SPINE_EXPECT(
+                groups_ > 0 && ic_ % groups_ == 0 && sh_ >= 1 && sw_ >= 1 && sh_ * sw_ > 1 && kh_ >= sh_ && kw_ >= sw_,
+                "ConvTransposeSubpixel packed geometry is invalid");
+            const int64_t kh_sub = detail::CeilDivide(kh_, sh_);
+            const int64_t kw_sub = detail::CeilDivide(kw_, sw_);
+            nc_                  = detail::CeilDivide(detail::Multiply(detail::Multiply(sh_, sw_), oc_), nb_);
+            kc_      = detail::CeilDivide(detail::Multiply(detail::Multiply(kh_sub, kw_sub), ic_ / groups_), kb_);
+            expected = { groups_, nc_, kc_, perm_ ? kb_ : nb_, perm_ ? nb_ : kb_ };
         } else if (IsTranspose()) {
             const size_t spatial = kind_ == "pd_op.conv1d_transpose_mmt4d_pack_weight" ? 1 :
                                    kind_ == "pd_op.conv3d_transpose_mmt4d_pack_weight" ? 3 :
@@ -182,6 +203,57 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         };
     }
 
+    template <typename T> void SelectTransposeSubpixel(uint64_t arch) {
+        auto fill = sk::get_spe_fill_n_function(arch, sizeof(T));
+        SPINE_EXPECT(fill, "ConvTransposeSubpixel fill kernel unavailable");
+        function_ = [this, fill](void * input, void * output) {
+            const auto *  src     = static_cast<const T *>(input);
+            auto *        dst     = static_cast<T *>(output);
+            const int64_t icg     = ic_ / groups_;
+            const int64_t ocg     = oc_;
+            const int64_t kh_sub  = detail::CeilDivide(kh_, sh_);
+            const int64_t kw_sub  = detail::CeilDivide(kw_, sw_);
+            const int64_t tile_el = nb_ * kb_;
+            T             zero{};
+            fill(dst, static_cast<int64_t>(output_bytes_ / sizeof(T)), &zero);
+            for (int64_t g = 0; g < groups_; ++g) {
+                for (int64_t py = 0; py < sh_; ++py) {
+                    for (int64_t px = 0; px < sw_; ++px) {
+                        const int64_t phase_n = (py * sw_ + px) * ocg;
+                        for (int64_t oc = 0; oc < ocg; ++oc) {
+                            const int64_t n    = phase_n + oc;
+                            const int64_t ni   = n / nb_;
+                            const int64_t nb_i = n % nb_;
+                            for (int64_t r = 0; r < kh_sub; ++r) {
+                                const int64_t kh_tap = sh_ * ((kh_sub - 1) - r) + py;
+                                if (kh_tap >= kh_) {
+                                    continue;
+                                }
+                                for (int64_t c = 0; c < kw_sub; ++c) {
+                                    const int64_t kw_tap = sw_ * ((kw_sub - 1) - c) + px;
+                                    if (kw_tap >= kw_) {
+                                        continue;
+                                    }
+                                    const int64_t tap_k = (r * kw_sub + c) * icg;
+                                    for (int64_t ic = 0; ic < icg; ++ic) {
+                                        const int64_t k    = tap_k + ic;
+                                        const int64_t ki   = k / kb_;
+                                        const int64_t kb_i = k % kb_;
+                                        const int64_t src_idx =
+                                            ((((g * icg + ic) * ocg + oc) * kh_) + kh_tap) * kw_ + kw_tap;
+                                        const int64_t inner   = perm_ ? (kb_i * nb_ + nb_i) : (nb_i * kb_ + kb_i);
+                                        const int64_t dst_idx = ((g * nc_ + ni) * kc_ + ki) * tile_el + inner;
+                                        dst[dst_idx]          = src[src_idx];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
+
     template <typename T, size_t NB, size_t KB, bool Perm> void SelectConv() {
         function_ = [this](void * input, void * output) {
             ext::spe_conv2d_mmt4d_pack_weight<kernels::Panel<T, NB, KB, Perm>>(
@@ -223,6 +295,13 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
                      output, 0, { detail::Multiply(kc_, block_bytes), block_bytes }, { n_, k_ }, { nc_, kc_, nb_, kb_ },
                      const_cast<uint64_t *>(&pad));
             };
+        } else if (kind_ == "pd_op.conv1d_transpose_subpixel_pack_weight" ||
+                   kind_ == "pd_op.conv2d_transpose_subpixel_pack_weight") {
+            if (dtype_ == core::dtype::kFloat32) {
+                SelectTransposeSubpixel<float>(arch);
+            } else if (dtype_ == core::dtype::kFloat16) {
+                SelectTransposeSubpixel<_spe_fp16_>(arch);
+            }
         } else if (IsTranspose()) {
             if (nb_ == 16 && kb_ == 8 && dtype_ == core::dtype::kFloat32 && perm_) {
                 SelectTranspose<float, 16, 8, true>(arch);
@@ -310,8 +389,9 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
     const int64_t                       nb_, kb_, multiplier_, bytes_, ic_expand_, kw_expand_;
     const bool                          perm_, trans_;
     std::function<void(void *, void *)> function_;
-    int64_t workers_{ 1 }, oc_{ 0 }, ic_{ 0 }, kh_{ 0 }, kw_{ 0 }, groups_{ 1 }, nc_{ 0 }, kc_{ 0 }, n_{ 0 }, k_{ 0 };
-    size_t  input_bytes_{ 0 }, output_bytes_{ 0 };
+    int64_t workers_{ 1 }, oc_{ 0 }, ic_{ 0 }, kh_{ 0 }, kw_{ 0 }, sh_{ 1 }, sw_{ 1 }, groups_{ 1 }, nc_{ 0 }, kc_{ 0 },
+        n_{ 0 }, k_{ 0 };
+    size_t input_bytes_{ 0 }, output_bytes_{ 0 };
 };
 }  // namespace
 

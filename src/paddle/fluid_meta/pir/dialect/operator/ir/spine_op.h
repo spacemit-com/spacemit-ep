@@ -556,6 +556,88 @@ class Conv2dTransposeMmt4dPackWeightOp
     bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
 };
 
+// Polyphase (subpixel) 1D floating transposed convolution over NWC features.
+// Input grid windows are contracted over K = ceil(kw/sw)*ICg into N = sw*OCg
+// output phases and scattered directly into disjoint output cells without
+// col2im overlap accumulation. Operands: input, packed_weight, optional f32
+// bias, optional f32 min/max.
+class Conv1dTransposeSubpixelMmt4dOp
+    : public pir::Op<Conv1dTransposeSubpixelMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface,
+                     AxisRoleInterface> {
+  public:
+    using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
+    static const char * name() { return "pd_op.conv1d_transpose_subpixel_mmt4d"; }
+    static constexpr uint32_t attributes_num = 13;
+    static const char * attributes_name[attributes_num];
+    static void Build(pir::Builder & builder, pir::OperationArgument & argument,
+                      pir::Value input, pir::Value packed_weight, pir::Value bias,
+                      pir::Value min, pir::Value max, const std::vector<int64_t> & output_shape,
+                      int64_t mb, int64_t nb, int64_t kb, bool perm_inner,
+                      const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
+                      const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size,
+                      int64_t group, const std::string & matrix_kernel, bool pack_pad_row);
+    bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
+};
+
+// IOW -> [G, ceil(sw*OCg/nb), ceil(ceil(kw/sw)*ICg/kb), nb, kb]
+// (or [..., kb, nb] when perm_inner) for polyphase subpixel 1D ConvTranspose.
+class Conv1dTransposeSubpixelPackWeightOp
+    : public pir::Op<Conv1dTransposeSubpixelPackWeightOp, pir::InferSymbolicShapeInterface> {
+  public:
+    using Op::Op;
+    static const char * name() { return "pd_op.conv1d_transpose_subpixel_pack_weight"; }
+    static constexpr uint32_t attributes_num = 5;
+    static const char * attributes_name[attributes_num];
+    static void Build(pir::Builder & builder, pir::OperationArgument & argument,
+                      pir::Value weight, int64_t nb, int64_t kb, bool perm_inner, int64_t group,
+                      const std::vector<int64_t> & strides);
+    bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
+};
+
+// Polyphase (subpixel) 2D floating transposed convolution over NHWC features.
+// Input grid windows are contracted over K = ceil(kh/sh)*ceil(kw/sw)*ICg into
+// N = sh*sw*OCg output phases and scattered directly into disjoint output cells
+// without col2im overlap accumulation. Operands: input, packed_weight, optional
+// f32 bias, optional f32 min/max.
+class Conv2dTransposeSubpixelMmt4dOp
+    : public pir::Op<Conv2dTransposeSubpixelMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface,
+                     AxisRoleInterface> {
+  public:
+    using Op::Op;
+
+    static void InferMeta(::phi::InferMetaContext *) {}
+    static std::vector<pir::Type> InferMeta(const std::vector<pir::Value> & inputs, pir::AttributeMap * attrs);
+    static const char * name() { return "pd_op.conv2d_transpose_subpixel_mmt4d"; }
+    static constexpr uint32_t attributes_num = 13;
+    static const char * attributes_name[attributes_num];
+    static void Build(pir::Builder & builder, pir::OperationArgument & argument,
+                      pir::Value input, pir::Value packed_weight, pir::Value bias,
+                      pir::Value min, pir::Value max, const std::vector<int64_t> & output_shape,
+                      int64_t mb, int64_t nb, int64_t kb, bool perm_inner,
+                      const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
+                      const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size,
+                      int64_t group, const std::string & matrix_kernel, bool pack_pad_row);
+    bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
+};
+
+// IOHW -> [G, ceil(sh*sw*OCg/nb), ceil(ceil(kh/sh)*ceil(kw/sw)*ICg/kb), nb, kb]
+// (or [..., kb, nb] when perm_inner) for polyphase subpixel 2D ConvTranspose.
+class Conv2dTransposeSubpixelPackWeightOp
+    : public pir::Op<Conv2dTransposeSubpixelPackWeightOp, pir::InferSymbolicShapeInterface> {
+  public:
+    using Op::Op;
+    static const char * name() { return "pd_op.conv2d_transpose_subpixel_pack_weight"; }
+    static constexpr uint32_t attributes_num = 5;
+    static const char * attributes_name[attributes_num];
+    static void Build(pir::Builder & builder, pir::OperationArgument & argument,
+                      pir::Value weight, int64_t nb, int64_t kb, bool perm_inner, int64_t group,
+                      const std::vector<int64_t> & strides);
+    bool InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context);
+};
+
 class Conv1dTransposeMmt4dOp
     : public pir::Op<Conv1dTransposeMmt4dOp, InferMetaInterface, pir::InferSymbolicShapeInterface, AxisRoleInterface> {
   public:
@@ -1942,6 +2024,14 @@ inline std::vector<AxisRole> OutputRolesImpl<Conv2dTransposeMmt4dOp>(pir::Operat
     return { AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel };
 }
 template <>
+inline std::vector<AxisRole> OutputRolesImpl<Conv2dTransposeSubpixelMmt4dOp>(pir::Operation *) {
+    return { AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel };
+}
+template <>
+inline std::vector<AxisRole> OutputRolesImpl<Conv1dTransposeSubpixelMmt4dOp>(pir::Operation *) {
+    return { AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kChannel };
+}
+template <>
 inline std::vector<AxisRole> OutputRolesImpl<Conv1dTransposeMmt4dOp>(pir::Operation *) {
     return { AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kChannel };
 }
@@ -2177,9 +2267,13 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dIm2colMmt4dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dIm2colMmt4dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dTransposeMmt4dOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dTransposeSubpixelMmt4dOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dTransposeSubpixelMmt4dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dTransposeMmt4dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dTransposeMmt4dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dTransposeMmt4dPackWeightOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dTransposeSubpixelPackWeightOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dTransposeSubpixelPackWeightOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dTransposeMmt4dPackWeightOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dTransposeMmt4dPackWeightOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dExpandIm2colMmt4dOp)

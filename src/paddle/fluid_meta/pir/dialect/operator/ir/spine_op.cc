@@ -65,6 +65,20 @@ const char * Conv3dTransposeMmt4dOp::attributes_name[Conv3dTransposeMmt4dOp::att
 const char * Conv2dTransposeMmt4dPackWeightOp::attributes_name[Conv2dTransposeMmt4dPackWeightOp::attributes_num] = {
     "nb", "kb", "perm_inner", "group"
 };
+const char * Conv2dTransposeSubpixelMmt4dOp::attributes_name[Conv2dTransposeSubpixelMmt4dOp::attributes_num] = {
+    "mb", "nb", "kb", "perm_inner", "data_format", "strides", "paddings", "dilations",
+    "kernel_size", "group", "output_channels", "matrix_kernel", "pack_pad_row"
+};
+const char * Conv1dTransposeSubpixelMmt4dOp::attributes_name[Conv1dTransposeSubpixelMmt4dOp::attributes_num] = {
+    "mb", "nb", "kb", "perm_inner", "data_format", "strides", "paddings", "dilations",
+    "kernel_size", "group", "output_channels", "matrix_kernel", "pack_pad_row"
+};
+const char * Conv2dTransposeSubpixelPackWeightOp::attributes_name[Conv2dTransposeSubpixelPackWeightOp::attributes_num] = {
+    "nb", "kb", "perm_inner", "group", "strides"
+};
+const char * Conv1dTransposeSubpixelPackWeightOp::attributes_name[Conv1dTransposeSubpixelPackWeightOp::attributes_num] = {
+    "nb", "kb", "perm_inner", "group", "strides"
+};
 const char * Conv1dTransposeMmt4dPackWeightOp::attributes_name[Conv1dTransposeMmt4dPackWeightOp::attributes_num] = {
     "nb", "kb", "perm_inner", "group"
 };
@@ -578,6 +592,8 @@ DEFINE_ALGORITHM_META(Conv2dDirectOp, ConvMeta)
 DEFINE_ALGORITHM_META(Conv2dDwOp, ConvMeta)
 DEFINE_ALGORITHM_META(Conv2dGdwOp, ConvMeta)
 DEFINE_ALGORITHM_META(Conv2dTransposeMmt4dOp, ConvTransposeMeta)
+DEFINE_ALGORITHM_META(Conv2dTransposeSubpixelMmt4dOp, ConvTransposeMeta)
+DEFINE_ALGORITHM_META(Conv1dTransposeSubpixelMmt4dOp, ConvTransposeMeta)
 DEFINE_ALGORITHM_META(Conv1dTransposeMmt4dOp, ConvTransposeMeta)
 DEFINE_ALGORITHM_META(Conv3dTransposeMmt4dOp, ConvTransposeMeta)
 DEFINE_ALGORITHM_META(Pool2DAvgOp, PoolMeta)
@@ -1434,6 +1450,168 @@ int64_t Conv2dTransposeMmt4dPackWeightOp::group() const { return ReadInt64Attr(*
 bool Conv2dTransposeMmt4dPackWeightOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
     // The builder requires static IOHW and checked every packed dimension.
     // Reuse that result instead of rebuilding potentially overflowing roundups.
+    const auto type = result(0).type().dyn_cast<DenseTensorType>();
+    std::vector<symbol::DimExpr> shape;
+    for (const auto dim : ::common::vectorize<int64_t>(type.dims())) { shape.emplace_back(dim); }
+    SetSymShape(infer_context, result(0), shape);
+    return true;
+}
+
+namespace {
+void BuildConvTransposeSubpixelMmt4d(
+    size_t spatial, pir::OperationArgument & argument, pir::Value input,
+    pir::Value packed_weight, pir::Value bias, pir::Value min, pir::Value max,
+    const std::vector<int64_t> & output_shape, int64_t mb, int64_t nb, int64_t kb,
+    bool perm_inner, const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
+    const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size, int64_t group,
+    const std::string & matrix_kernel, bool pack_pad_row) {
+    auto * ctx = ::pir::IrContext::Instance();
+    const auto input_type = input.type().dyn_cast<DenseTensorType>();
+    PADDLE_ENFORCE_EQ(input_type && (input_type.dtype().isa<pir::Float16Type>() ||
+                                      input_type.dtype().isa<pir::Float32Type>()), true,
+                      ::common::errors::InvalidArgument("ConvTransposeSubpixel requires f16/f32 dense input"));
+    int64_t stride_prod = 1;
+    bool    geom_ok     = (spatial == 1U || spatial == 2U) && kernel_size.size() == spatial &&
+                   output_shape.size() == spatial + 2 && static_cast<size_t>(input_type.dims().size()) == spatial + 2 &&
+                   strides.size() == spatial && dilations == std::vector<int64_t>(spatial, 1) &&
+                   paddings.size() == 2 * spatial;
+    if (geom_ok) {
+        for (size_t a = 0; a < spatial; ++a) {
+            geom_ok &= strides[a] >= 1 && kernel_size[a] >= strides[a];
+            stride_prod *= strides[a];
+        }
+        geom_ok &= stride_prod > 1;
+    }
+    PADDLE_ENFORCE_EQ(geom_ok, true,
+                      ::common::errors::InvalidArgument("ConvTransposeSubpixel requires 1D/2D upsampling geometry"));
+    PADDLE_ENFORCE_EQ(group > 0 && input_type.dims()[spatial + 1] % group == 0 && output_shape.back() % group == 0,
+                      true, ::common::errors::InvalidArgument("ConvTransposeSubpixel group geometry is invalid"));
+    if (bias) {
+        const auto type = bias.type().dyn_cast<DenseTensorType>();
+        PADDLE_ENFORCE_EQ(type && type.dtype().isa<pir::Float32Type>() && type.dims().size() == 1 &&
+                          type.dims()[0] == output_shape.back(), true,
+                          ::common::errors::InvalidArgument("ConvTransposeSubpixel bias must be f32[OC]"));
+    }
+    const auto weight_type = packed_weight.type().dyn_cast<DenseTensorType>();
+    PADDLE_ENFORCE_EQ(weight_type && weight_type.dtype() == input_type.dtype() && weight_type.dims().size() == 5,
+                      true, ::common::errors::InvalidArgument("ConvTransposeSubpixel requires five-axis packed weight"));
+    for (auto value : {input, packed_weight, bias, min, max}) {
+        argument.AddInput(value);
+    }
+    argument.AddOutput(DenseTensorType::get(ctx, input_type.dtype(), ::common::make_ddim(output_shape),
+                                            input_type.data_layout(), input_type.lod(), input_type.offset()));
+    for (const auto & item : std::vector<std::pair<const char *, int64_t>>{
+             {"mb", mb}, {"nb", nb}, {"kb", kb}, {"group", group}, {"output_channels", output_shape.back()}}) {
+        argument.AddAttribute(item.first, pir::Int64Attribute::get(ctx, item.second));
+    }
+    argument.AddAttribute("matrix_kernel", pir::StrAttribute::get(ctx, matrix_kernel));
+    argument.AddAttribute("pack_pad_row", pir::BoolAttribute::get(ctx, pack_pad_row));
+    argument.AddAttribute("perm_inner", pir::BoolAttribute::get(ctx, perm_inner));
+    argument.AddAttribute("data_format", pir::StrAttribute::get(ctx, spatial == 1U ? "NWC" : "NHWC"));
+    argument.AddAttribute("strides", MakeInt64Array(strides));
+    argument.AddAttribute("paddings", MakeInt64Array(paddings));
+    argument.AddAttribute("dilations", MakeInt64Array(dilations));
+    argument.AddAttribute("kernel_size", MakeInt64Array(kernel_size));
+}
+
+void BuildConvTransposeSubpixelPackWeight(size_t spatial, pir::OperationArgument & argument,
+                                          pir::Value weight, int64_t nb, int64_t kb, bool perm_inner,
+                                          int64_t group, const std::vector<int64_t> & strides) {
+    const auto type = weight.type().dyn_cast<DenseTensorType>();
+    PADDLE_ENFORCE_EQ(type && static_cast<size_t>(type.dims().size()) == spatial + 2 &&
+                      (type.dtype().isa<pir::Float16Type>() || type.dtype().isa<pir::Float32Type>()), true,
+                      ::common::errors::InvalidArgument("ConvTransposeSubpixel weight must be f16/f32 IOW/IOHW"));
+    const auto dims = ::common::vectorize<int64_t>(type.dims());
+    using ::common::conv_transpose::CeilDiv;
+    using ::common::conv_transpose::CheckedProduct;
+    int64_t stride_prod = 1;
+    int64_t k_sub_spatial = 1;
+    bool    geom_ok = nb > 0 && kb > 0 && group > 0 && dims[0] > 0 && dims[0] % group == 0 && dims[1] > 0 &&
+                   strides.size() == spatial;
+    if (geom_ok) {
+        for (size_t a = 0; a < spatial; ++a) {
+            geom_ok &= dims[2 + a] > 0 && strides[a] >= 1 && dims[2 + a] >= strides[a];
+            if (geom_ok) {
+                stride_prod   = CheckedProduct({stride_prod, strides[a]}, "subpixel stride product");
+                k_sub_spatial = CheckedProduct({k_sub_spatial, CeilDiv(dims[2 + a], strides[a])}, "subpixel sub-kernel");
+            }
+        }
+        geom_ok &= stride_prod > 1;
+    }
+    PADDLE_ENFORCE_EQ(geom_ok, true,
+                      ::common::errors::InvalidArgument("ConvTransposeSubpixel pack has invalid geometry"));
+    const int64_t n_sub = CheckedProduct({stride_prod, dims[1]}, "subpixel output channels");
+    const int64_t k_sub = CheckedProduct({k_sub_spatial, dims[0] / group}, "subpixel reduction");
+    const std::vector<int64_t> shape{
+        group, CeilDiv(n_sub, nb), CeilDiv(k_sub, kb), perm_inner ? kb : nb, perm_inner ? nb : kb };
+    CheckedProduct({shape[0], shape[1], shape[2], shape[3], shape[4],
+                    type.dtype().isa<pir::Float16Type>() ? 2 : 4}, "subpixel packed weight bytes");
+    CheckedProduct({group, dims[1]}, "output channels");
+    auto * ctx = ::pir::IrContext::Instance();
+    argument.AddInput(weight);
+    argument.AddOutput(DenseTensorType::get(ctx, type.dtype(), ::common::make_ddim(shape), type.data_layout(),
+                                            type.lod(), type.offset()));
+    argument.AddAttribute("nb", pir::Int64Attribute::get(ctx, nb));
+    argument.AddAttribute("kb", pir::Int64Attribute::get(ctx, kb));
+    argument.AddAttribute("group", pir::Int64Attribute::get(ctx, group));
+    argument.AddAttribute("perm_inner", pir::BoolAttribute::get(ctx, perm_inner));
+    argument.AddAttribute("strides", MakeInt64Array(strides));
+}
+}  // namespace
+
+void Conv1dTransposeSubpixelMmt4dOp::Build(
+    pir::Builder &, pir::OperationArgument & argument, pir::Value input,
+    pir::Value packed_weight, pir::Value bias, pir::Value min, pir::Value max,
+    const std::vector<int64_t> & output_shape, int64_t mb, int64_t nb, int64_t kb,
+    bool perm_inner, const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
+    const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size, int64_t group,
+    const std::string & matrix_kernel, bool pack_pad_row) {
+    BuildConvTransposeSubpixelMmt4d(1U, argument, input, packed_weight, bias, min, max, output_shape,
+                                    mb, nb, kb, perm_inner, strides, paddings, dilations, kernel_size,
+                                    group, matrix_kernel, pack_pad_row);
+}
+
+bool Conv1dTransposeSubpixelMmt4dOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
+    return InferConvTransposeAlgorithmShape(operation(), infer_context);
+}
+
+void Conv1dTransposeSubpixelPackWeightOp::Build(pir::Builder &, pir::OperationArgument & argument,
+                                                pir::Value weight, int64_t nb, int64_t kb, bool perm_inner,
+                                                int64_t group, const std::vector<int64_t> & strides) {
+    BuildConvTransposeSubpixelPackWeight(1U, argument, weight, nb, kb, perm_inner, group, strides);
+}
+
+bool Conv1dTransposeSubpixelPackWeightOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
+    const auto type = result(0).type().dyn_cast<DenseTensorType>();
+    std::vector<symbol::DimExpr> shape;
+    for (const auto dim : ::common::vectorize<int64_t>(type.dims())) { shape.emplace_back(dim); }
+    SetSymShape(infer_context, result(0), shape);
+    return true;
+}
+
+void Conv2dTransposeSubpixelMmt4dOp::Build(
+    pir::Builder &, pir::OperationArgument & argument, pir::Value input,
+    pir::Value packed_weight, pir::Value bias, pir::Value min, pir::Value max,
+    const std::vector<int64_t> & output_shape, int64_t mb, int64_t nb, int64_t kb,
+    bool perm_inner, const std::vector<int64_t> & strides, const std::vector<int64_t> & paddings,
+    const std::vector<int64_t> & dilations, const std::vector<int64_t> & kernel_size, int64_t group,
+    const std::string & matrix_kernel, bool pack_pad_row) {
+    BuildConvTransposeSubpixelMmt4d(2U, argument, input, packed_weight, bias, min, max, output_shape,
+                                    mb, nb, kb, perm_inner, strides, paddings, dilations, kernel_size,
+                                    group, matrix_kernel, pack_pad_row);
+}
+
+bool Conv2dTransposeSubpixelMmt4dOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
+    return InferConvTransposeAlgorithmShape(operation(), infer_context);
+}
+
+void Conv2dTransposeSubpixelPackWeightOp::Build(pir::Builder &, pir::OperationArgument & argument,
+                                                pir::Value weight, int64_t nb, int64_t kb, bool perm_inner,
+                                                int64_t group, const std::vector<int64_t> & strides) {
+    BuildConvTransposeSubpixelPackWeight(2U, argument, weight, nb, kb, perm_inner, group, strides);
+}
+
+bool Conv2dTransposeSubpixelPackWeightOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
     const auto type = result(0).type().dyn_cast<DenseTensorType>();
     std::vector<symbol::DimExpr> shape;
     for (const auto dim : ::common::vectorize<int64_t>(type.dims())) { shape.emplace_back(dim); }
@@ -3532,9 +3710,13 @@ IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dIm2colMmt4dWithBinaryOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dIm2colMmt4dOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dIm2colMmt4dOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dTransposeMmt4dOp)
+IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dTransposeSubpixelMmt4dOp)
+IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dTransposeSubpixelMmt4dOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dTransposeMmt4dOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dTransposeMmt4dOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dTransposeMmt4dPackWeightOp)
+IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dTransposeSubpixelPackWeightOp)
+IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dTransposeSubpixelPackWeightOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dTransposeMmt4dPackWeightOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dTransposeMmt4dPackWeightOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dExpandIm2colMmt4dOp)

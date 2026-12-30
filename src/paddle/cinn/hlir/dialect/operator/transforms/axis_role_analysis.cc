@@ -107,6 +107,8 @@ std::unordered_set<std::string_view> BuildSkippedOpsRegistry() {
     add("pd_op.conv2d_transpose_mmt4d_pack_weight");
     add("pd_op.conv1d_transpose_mmt4d_pack_weight");
     add("pd_op.conv3d_transpose_mmt4d_pack_weight");
+    add("pd_op.conv1d_transpose_subpixel_pack_weight");
+    add("pd_op.conv2d_transpose_subpixel_pack_weight");
     add("pd_op.conv1d_direct_pack_weight");
     add("pd_op.conv2d_direct_pack_weight");
     add("pd_op.conv2d_dw_pack_weight");

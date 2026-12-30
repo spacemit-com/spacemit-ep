@@ -173,6 +173,10 @@ std::unique_ptr<ComputeDispatch> CreateConvTransposeDispatch(const OperatorItem 
                                                              const std::vector<SpineTensorInfo> &,
                                                              const SpineTensorInfo &,
                                                              const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateConvTransposeSubpixelDispatch(const OperatorItem &,
+                                                                     const std::vector<SpineTensorInfo> &,
+                                                                     const SpineTensorInfo &,
+                                                                     const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateDeformConvDispatch(const OperatorItem &,
                                                           const std::vector<SpineTensorInfo> &,
                                                           const SpineTensorInfo &,

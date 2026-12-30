@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/impl/operator_dispatch.h"
 #include "operator_test_utils.h"
+#include "pir_item_fixture.h"
 
 #include <gtest/gtest.h>
 
@@ -549,6 +551,577 @@ TEST(OperatorConvTransposeDynamic, DynamicSpatial1DRebindsAcrossLengths) {
         const Dims out_shape{ batch, length * 2, oc };
         const auto expected = Reference(spec, out_shape, raw_inputs[i], weight, bias, {});
         ExpectTensorNear(results[i].at("y"), core::dtype::kFloat32, out_shape, expected, 1e-4);
+    }
+}
+
+TEST(OperatorConvTransposeSubpixel, SelectsSubpixelDispatchAndMatchesReferenceAcrossShapesAndDtypes) {
+    struct SubpixelCase {
+        std::string name;
+        Precision   precision;
+        Dims        spatial, kernel, strides, pads, output_padding;
+        int64_t     batch, ic, oc, groups;
+        bool        with_bias, with_relu;
+    };
+
+    const std::vector<SubpixelCase> cases = {
+        { "k4_s2_p1_oc9_f16_bias",
+         Precision::F16,
+         { 5, 7 },
+         { 4, 4 },
+         { 2, 2 },
+         { 1, 1, 1, 1 },
+         { 0, 0 },
+         1, 16,
+         9,  1,
+         true,  false },
+        { "k4_s2_p1_oc9_f32_relu",
+         Precision::F32,
+         { 5, 7 },
+         { 4, 4 },
+         { 2, 2 },
+         { 1, 1, 1, 1 },
+         { 0, 0 },
+         1, 16,
+         9,  1,
+         true,  true  },
+        { "k4_s2_p1_oc16_f16_nob",
+         Precision::F16,
+         { 4, 6 },
+         { 4, 4 },
+         { 2, 2 },
+         { 1, 1, 1, 1 },
+         { 0, 0 },
+         2, 40,
+         16, 1,
+         false, false },
+        { "k3_s2_p1_op1_f16",
+         Precision::F16,
+         { 6, 8 },
+         { 3, 3 },
+         { 2, 2 },
+         { 1, 1, 1, 1 },
+         { 1, 1 },
+         1, 24,
+         12, 1,
+         true,  false },
+        { "k3_s2_p1_op1_f32",
+         Precision::F32,
+         { 6, 8 },
+         { 3, 3 },
+         { 2, 2 },
+         { 1, 1, 1, 1 },
+         { 1, 1 },
+         1, 24,
+         12, 1,
+         true,  true  },
+        { "k2_s2_p0_direct_f16",
+         Precision::F16,
+         { 5, 9 },
+         { 2, 2 },
+         { 2, 2 },
+         { 0, 0, 0, 0 },
+         { 0, 0 },
+         1, 16,
+         10, 1,
+         true,  false },
+        { "k2_s2_p0_direct_f32",
+         Precision::F32,
+         { 5, 9 },
+         { 2, 2 },
+         { 2, 2 },
+         { 0, 0, 0, 0 },
+         { 0, 0 },
+         1, 16,
+         10, 1,
+         false, false },
+        { "asym_s21_grouped_f16",
+         Precision::F16,
+         { 4, 5 },
+         { 4, 3 },
+         { 2, 1 },
+         { 1, 1, 1, 1 },
+         { 0, 0 },
+         2, 12,
+         14, 2,
+         true,  false },
+        { "asym_s12_grouped_f32",
+         Precision::F32,
+         { 4, 5 },
+         { 3, 4 },
+         { 1, 2 },
+         { 1, 1, 1, 1 },
+         { 0, 0 },
+         1, 10,
+         12, 2,
+         true,  false },
+    };
+
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(tc.name);
+        const auto dtype = StorageType(tc.precision);
+        const Dims input_shape{ tc.batch, tc.spatial[0], tc.spatial[1], tc.ic };
+        const Dims weight_shape{ tc.ic, tc.oc / tc.groups, tc.kernel[0], tc.kernel[1] };
+        const Dims output_shape{
+            tc.batch,
+            (tc.spatial[0] - 1) * tc.strides[0] + tc.kernel[0] + tc.output_padding[0] - tc.pads[0] - tc.pads[2],
+            (tc.spatial[1] - 1) * tc.strides[1] + tc.kernel[1] + tc.output_padding[1] - tc.pads[1] - tc.pads[3], tc.oc
+        };
+
+        std::vector<double> x_vals(Count(input_shape)), w_vals(Count(weight_shape)), b_vals(tc.oc, 0.0);
+        for (size_t i = 0; i < x_vals.size(); ++i) {
+            x_vals[i] = static_cast<double>(static_cast<int>(i * 7 % 17) - 8) * 0.125;
+        }
+        for (size_t i = 0; i < w_vals.size(); ++i) {
+            w_vals[i] = static_cast<double>(static_cast<int>(i * 11 % 13) - 6) * 0.0625;
+        }
+        if (tc.with_bias) {
+            for (int64_t i = 0; i < tc.oc; ++i) {
+                b_vals[i] = static_cast<double>(static_cast<int>(i * 5 % 11) - 5) * 0.125;
+            }
+        }
+
+        GraphBuilder builder("subpixel_" + tc.name);
+        TensorMap    initializers;
+        builder.AddInput("x", input_shape, dtype);
+        AddInitializer(builder, initializers, "w", dtype, weight_shape, w_vals);
+        std::vector<std::string> conv_inputs{ "x", "w" };
+        if (tc.with_bias) {
+            AddInitializer(builder, initializers, "b", dtype, { tc.oc }, b_vals);
+            conv_inputs.push_back("b");
+        }
+        const std::string conv_out = tc.with_relu ? "ct_out" : "y";
+        if (tc.with_relu) {
+            builder.AddTensor("ct_out", output_shape, dtype);
+        }
+        builder.AddOutput("y", output_shape, dtype);
+        auto & conv     = builder.AddNode("ct", "ConvTranspose", conv_inputs, { conv_out });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("data_format", std::string("NHWC"));
+        conv.AddAttribute("kernel_shape", tc.kernel);
+        conv.AddAttribute("strides", tc.strides);
+        conv.AddAttribute("dilations", Dims{ 1, 1 });
+        conv.AddAttribute("pads", tc.pads);
+        conv.AddAttribute("output_padding", tc.output_padding);
+        conv.AddAttribute("group", static_cast<int>(tc.groups));
+        if (tc.with_relu) {
+            builder.AddNode("relu", "Relu", { "ct_out" }, { "y" });
+        }
+
+        const Tensor x_tensor = MakeTensor(dtype, input_shape, x_vals);
+        const auto   result   = RunGraph(builder.Build(),
+                                         {
+                                         { "x", x_tensor }
+        },
+                                         initializers, 3, "conv_transpose_2d_subpixel_mmt4d");
+
+        const ConvTransposeCase spec{
+            tc.name,           tc.precision, tc.spatial, tc.kernel, tc.strides, { 1, 1 },
+                           tc.pads,
+            tc.output_padding, {},
+                           tc.batch,   tc.ic,     tc.oc,      tc.groups
+        };
+        const std::vector<double> actual_bias =
+            tc.with_bias ? Values(initializers.at("b")) : std::vector<double>(tc.oc, 0.0);
+        auto expected = Reference(spec, output_shape, Values(x_tensor), Values(initializers.at("w")), actual_bias, {});
+        if (tc.with_relu) {
+            for (auto & v : expected) {
+                v = std::max(0.0, v);
+            }
+        }
+        ExpectTensorNear(result.at("y"), dtype, output_shape, expected, dtype == core::dtype::kFloat16 ? 0.005 : 1e-5,
+                         dtype == core::dtype::kFloat16 ? 0.005 : 0);
+    }
+}
+
+TEST(OperatorConvTransposeSubpixel, DynamicSpatial2DRebindsAcrossSizes) {
+    constexpr auto      dynamic = core::kSpineDynamicDim;
+    const int64_t       ic = 16, oc = 9;
+    std::vector<double> w_vals(ic * oc * 16), b_vals(oc);
+    for (size_t i = 0; i < w_vals.size(); ++i) {
+        w_vals[i] = static_cast<double>(static_cast<int>(i % 9) - 4) * 0.0625;
+    }
+    for (int64_t i = 0; i < oc; ++i) {
+        b_vals[i] = static_cast<double>(i - 4) * 0.1;
+    }
+
+    for (auto precision : { Precision::F16, Precision::F32 }) {
+        const auto   dtype = StorageType(precision);
+        GraphBuilder builder("subpixel_dynamic_2d");
+        TensorMap    initializers;
+        builder.AddInput("x", { dynamic, dynamic, dynamic, ic }, dtype);
+        AddInitializer(builder, initializers, "w", dtype, { ic, oc, 4, 4 }, w_vals);
+        AddInitializer(builder, initializers, "b", dtype, { oc }, b_vals);
+        builder.AddOutput("y", { dynamic, dynamic, dynamic, oc }, dtype);
+        auto & conv     = builder.AddNode("ct", "ConvTranspose", { "x", "w", "b" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("data_format", std::string("NHWC"));
+        conv.AddAttribute("kernel_shape", Dims{ 4, 4 });
+        conv.AddAttribute("strides", Dims{ 2, 2 });
+        conv.AddAttribute("dilations", Dims{ 1, 1 });
+        conv.AddAttribute("pads", Dims{ 1, 1, 1, 1 });
+        conv.AddAttribute("group", 1);
+
+        const std::vector<Dims> frames{
+            { 1, 5, 7,  ic },
+            { 2, 9, 11, ic },
+            { 1, 5, 7,  ic }
+        };
+        std::vector<TensorMap> inputs;
+        std::vector<Tensor>    x_tensors;
+        for (size_t f = 0; f < frames.size(); ++f) {
+            std::vector<double> vals(Count(frames[f]));
+            for (size_t i = 0; i < vals.size(); ++i) {
+                vals[i] = static_cast<double>(static_cast<int>((i + f * 3) % 13) - 6) * 0.125;
+            }
+            x_tensors.push_back(MakeTensor(dtype, frames[f], vals));
+            inputs.push_back({
+                { "x", x_tensors.back() }
+            });
+        }
+
+        const auto results =
+            RunGraphSequence(builder.Build(), inputs, initializers, 3, "conv_transpose_2d_subpixel_mmt4d");
+        ASSERT_EQ(results.size(), frames.size());
+        for (size_t f = 0; f < frames.size(); ++f) {
+            const Dims              out_shape{ frames[f][0], frames[f][1] * 2, frames[f][2] * 2, oc };
+            const ConvTransposeCase spec{
+                "dyn2d",
+                precision,
+                { frames[f][1], frames[f][2] },
+                { 4, 4 },
+                { 2, 2 },
+                { 1, 1 },
+                { 1, 1, 1, 1 },
+                { 0, 0 },
+                {},
+                frames[f][0],
+                ic,
+                oc,
+                1
+            };
+            const auto expected = Reference(spec, out_shape, Values(x_tensors[f]), Values(initializers.at("w")),
+                                            Values(initializers.at("b")), {});
+            ExpectTensorNear(results[f].at("y"), dtype, out_shape, expected,
+                             dtype == core::dtype::kFloat16 ? 0.005 : 1e-5, dtype == core::dtype::kFloat16 ? 0.005 : 0);
+        }
+    }
+}
+
+TEST(OperatorConvTransposeSubpixel, UnsupportedVariantsFallBackToGeneralMmt4d) {
+    struct FallbackCase {
+        std::string name;
+        Dims        kernel, strides, dilations, pads;
+    };
+
+    const std::vector<FallbackCase> cases = {
+        { "stride_1x1",  { 3, 3 }, { 1, 1 }, { 1, 1 }, { 1, 1, 1, 1 } },
+        { "dilated_2x1", { 3, 3 }, { 2, 2 }, { 2, 1 }, { 1, 1, 1, 1 } },
+        { "kh_lt_sh",    { 1, 2 }, { 2, 2 }, { 1, 1 }, { 0, 0, 0, 0 } },
+        { "large_pad",   { 2, 2 }, { 2, 2 }, { 1, 1 }, { 2, 2, 2, 2 } },
+    };
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(tc.name);
+        const Dims in_shape{ 1, 4, 4, 8 };
+        const Dims w_shape{ 8, 8, tc.kernel[0], tc.kernel[1] };
+        const Dims out_shape{
+            1, (4 - 1) * tc.strides[0] + (tc.kernel[0] - 1) * tc.dilations[0] + 1 - tc.pads[0] - tc.pads[2],
+            (4 - 1) * tc.strides[1] + (tc.kernel[1] - 1) * tc.dilations[1] + 1 - tc.pads[1] - tc.pads[3], 8
+        };
+        GraphBuilder builder("fallback_" + tc.name);
+        TensorMap    initializers;
+        builder.AddInput("x", in_shape, core::dtype::kFloat32);
+        AddInitializer(builder, initializers, "w", core::dtype::kFloat32, w_shape,
+                       std::vector<double>(Count(w_shape), 0.25));
+        builder.AddOutput("y", out_shape, core::dtype::kFloat32);
+        auto & conv     = builder.AddNode("ct", "ConvTranspose", { "x", "w" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("data_format", std::string("NHWC"));
+        conv.AddAttribute("kernel_shape", tc.kernel);
+        conv.AddAttribute("strides", tc.strides);
+        conv.AddAttribute("dilations", tc.dilations);
+        conv.AddAttribute("pads", tc.pads);
+        conv.AddAttribute("group", 1);
+
+        const Tensor x = MakeTensor(core::dtype::kFloat32, in_shape, std::vector<double>(Count(in_shape), 1.0));
+        RunGraph(builder.Build(),
+                 {
+                     { "x", x }
+        },
+                 initializers, 2, "conv_transpose_nd_mmt4d");
+    }
+}
+
+TEST(OperatorConvTransposeSubpixel, PitchedBindingsPreserveOutputGaps) {
+    struct PitchedCase {
+        std::string name;
+        Dims        kernel, pads;
+    };
+
+    const std::vector<PitchedCase> cases = {
+        { "direct_pack_2x2_s2_p0", { 2, 2 }, { 0, 0, 0, 0 } },
+        { "im2col_4x4_s2_p1",      { 4, 4 }, { 1, 1, 1, 1 } },
+    };
+    constexpr auto dtype = core::dtype::kFloat32;
+    const int64_t  n = 1, hi = 3, wi = 4, ic = 5, oc = 7, sh = 2, sw = 2;
+    const int64_t  ho = hi * sh, wo = wi * sw;
+    const int64_t  mb = 8, nb = 32, kb = 8;
+
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(tc.name);
+        const int64_t kh = tc.kernel[0], kw = tc.kernel[1];
+        const int64_t kh_sub = (kh + sh - 1) / sh, kw_sub = (kw + sw - 1) / sw;
+        const int64_t nc_sub = (sh * sw * oc + nb - 1) / nb;
+        const int64_t kc_sub = (kh_sub * kw_sub * ic + kb - 1) / kb;
+
+        std::vector<double> x_logical(n * hi * wi * ic);
+        for (size_t i = 0; i < x_logical.size(); ++i) {
+            x_logical[i] = static_cast<double>(static_cast<int>(i % 11) - 5) * 0.25;
+        }
+        std::vector<double> w_logical(ic * oc * kh * kw);
+        for (size_t i = 0; i < w_logical.size(); ++i) {
+            w_logical[i] = static_cast<double>(static_cast<int>(i % 7) - 3) * 0.125;
+        }
+        std::vector<double> b_logical(oc);
+        for (int64_t c = 0; c < oc; ++c) {
+            b_logical[c] = static_cast<double>(c - 3) * 0.1;
+        }
+
+        // Pack weight via pd_op.conv2d_transpose_subpixel_pack_weight.
+        std::vector<float> w_raw(w_logical.begin(), w_logical.end());
+        std::vector<float> w_packed(nc_sub * kc_sub * kb * nb, 0.0f);
+        Dims               w_dims{ ic, oc, kh, kw };
+        Dims               wp_dims{ 1, nc_sub, kc_sub, kb, nb };
+        auto               w_t  = core::MakeTensor(w_raw.data(), dtype, 4, w_dims.data());
+        auto               wp_t = core::MakeTensor(w_packed.data(), dtype, 5, wp_dims.data());
+
+        PirItems                ops;
+        const pir::AttributeMap pack_attrs{
+            { "nb",         ops.builder.int64_attr(nb)  },
+            { "kb",         ops.builder.int64_attr(kb)  },
+            { "perm_inner", ops.builder.bool_attr(true) },
+            { "group",      ops.builder.int64_attr(1)   },
+            { "strides",    ops.Ints({ sh, sw })        },
+        };
+        auto pack_item =
+            ops.Wire("pd_op.conv2d_transpose_subpixel_pack_weight", { &w_t }, { &wp_t }, { 0 }, pack_attrs);
+        operator_impl::NativeKernelOptions options;
+        options.workers = 1;
+        pack_item->KernelDispatch(options);
+        pack_item->Predict(0, 1, nullptr, nullptr);
+
+        // Build pitched input and pitched output buffers with poison gap sentinels.
+        const int64_t      sx_w = ic + 3, sx_h = wi * sx_w + 5, sx_n = hi * sx_h + 7;
+        const int64_t      sy_w = oc + 4, sy_h = wo * sy_w + 6, sy_n = ho * sy_h + 9;
+        Dims               x_dims{ n, hi, wi, ic }, sx{ sx_n, sx_h, sx_w, 1 };
+        Dims               y_dims{ n, ho, wo, oc }, sy{ sy_n, sy_h, sy_w, 1 };
+        Dims               b_dims{ oc };
+        std::vector<float> x_buf(sx_n, -77.0f);
+        std::vector<float> y_buf(sy_n, -111.0f);
+        std::vector<bool>  y_valid(sy_n, false);
+        for (int64_t h = 0; h < hi; ++h) {
+            for (int64_t w = 0; w < wi; ++w) {
+                for (int64_t c = 0; c < ic; ++c) {
+                    x_buf[h * sx_h + w * sx_w + c] = static_cast<float>(x_logical[(h * wi + w) * ic + c]);
+                }
+            }
+        }
+        std::vector<float> b_raw(b_logical.begin(), b_logical.end());
+        auto               x_t = core::MakeTensor(x_buf.data(), dtype, 4, x_dims.data(), sx.data());
+        auto               b_t = core::MakeTensor(b_raw.data(), dtype, 1, b_dims.data());
+        auto               y_t = core::MakeTensor(y_buf.data(), dtype, 4, y_dims.data(), sy.data());
+
+        const pir::AttributeMap conv_attrs{
+            { "logical_weight_shape", ops.Ints({ ic, oc, kh, kw })         },
+            { "kernel_size",          ops.Ints({ kh, kw })                 },
+            { "strides",              ops.Ints({ sh, sw })                 },
+            { "dilations",            ops.Ints({ 1, 1 })                   },
+            { "paddings",             ops.Ints(tc.pads)                    },
+            { "output_padding",       ops.Ints({ 0, 0 })                   },
+            { "output_size",          ops.Ints({})                         },
+            { "padding_algorithm",    ops.builder.str_attr("NOTSET")       },
+            { "data_format",          ops.builder.str_attr("NHWC")         },
+            { "group",                ops.builder.int64_attr(1)            },
+            { "mb",                   ops.builder.int64_attr(mb)           },
+            { "nb",                   ops.builder.int64_attr(nb)           },
+            { "kb",                   ops.builder.int64_attr(kb)           },
+            { "perm_inner",           ops.builder.bool_attr(true)          },
+            { "pack_pad_row",         ops.builder.bool_attr(false)         },
+            { "matrix_kernel",        ops.builder.str_attr("spe_mmt4d_v2") },
+        };
+        auto conv_item = ops.Wire("pd_op.conv2d_transpose_subpixel_mmt4d", { &x_t, &wp_t, &b_t, nullptr, nullptr },
+                                  { &y_t }, { 1, 2 }, conv_attrs);
+        conv_item->KernelDispatch(options);
+        ASSERT_EQ(conv_item->DispatchName(), "conv_transpose_2d_subpixel_mmt4d");
+        std::vector<uint8_t> scratch(conv_item->WorkspaceBytes() + 64);
+        auto *               aligned =
+            reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(scratch.data()) + 63) & ~uintptr_t(63));
+        conv_item->Predict(0, 1, nullptr, aligned);
+
+        const ConvTransposeCase spec{
+            tc.name, Precision::F32, { hi, wi },
+              tc.kernel, { sh, sw },
+              { 1, 1 },
+              tc.pads, { 0, 0 },
+              {},
+              n, ic, oc, 1
+        };
+        const auto expected = Reference(spec, y_dims, x_logical, w_logical, b_logical, {});
+        for (int64_t h = 0; h < ho; ++h) {
+            for (int64_t w = 0; w < wo; ++w) {
+                for (int64_t c = 0; c < oc; ++c) {
+                    const int64_t phys = h * sy_h + w * sy_w + c;
+                    y_valid[phys]      = true;
+                    EXPECT_NEAR(y_buf[phys], static_cast<float>(expected[(h * wo + w) * oc + c]), 1e-5f)
+                        << "h=" << h << " w=" << w << " c=" << c;
+                }
+            }
+        }
+        for (size_t i = 0; i < y_buf.size(); ++i) {
+            if (!y_valid[i]) {
+                EXPECT_EQ(y_buf[i], -111.0f) << "gap clobbered at physical index " << i;
+            }
+        }
+    }
+}
+
+TEST(OperatorConvTransposeSubpixel, Selects1dSubpixelDispatchAndMatchesReference) {
+    struct Case1d {
+        std::string name;
+        Precision   precision;
+        int64_t     batch, wi, ic, oc, groups;
+        int64_t     kernel, stride, pad_left, pad_right, output_padding;
+        bool        with_bias, with_relu;
+    };
+
+    const std::vector<Case1d> cases = {
+        { "vits_k16_s8_p4_f32",       Precision::F32, 1, 13, 24, 16, 1, 16, 8, 4, 4, 0, true,  false },
+        { "vits_k8_s4_p2_f16_relu",   Precision::F16, 1, 19, 16, 9,  1, 8,  4, 2, 2, 0, true,  true  },
+        { "direct_pack_k2_s2_p0_f16", Precision::F16, 2, 11, 12, 7,  1, 2,  2, 0, 0, 0, false, false },
+        { "odd_k3_s2_p1_op1_f32",     Precision::F32, 1, 15, 10, 6,  1, 3,  2, 1, 1, 1, true,  false },
+        { "grouped_k6_s3_p1_f32",     Precision::F32, 2, 9,  12, 10, 2, 6,  3, 1, 1, 0, true,  true  },
+    };
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(tc.name);
+        const auto    dtype = StorageType(tc.precision);
+        const int64_t wo    = (tc.wi - 1) * tc.stride + tc.kernel - tc.pad_left - tc.pad_right + tc.output_padding;
+        const Dims    in_shape{ tc.batch, tc.wi, tc.ic };
+        const Dims    w_shape{ tc.ic, tc.oc / tc.groups, tc.kernel };
+        const Dims    out_shape{ tc.batch, wo, tc.oc };
+
+        GraphBuilder builder("subpixel_1d_" + tc.name);
+        TensorMap    initializers;
+        builder.AddInput("x", in_shape, dtype);
+        std::vector<double> w_vals(Count(w_shape));
+        for (size_t i = 0; i < w_vals.size(); ++i) {
+            w_vals[i] = static_cast<double>(static_cast<int>(i % 11) - 5) * 0.0625;
+        }
+        AddInitializer(builder, initializers, "w", dtype, w_shape, w_vals);
+        std::vector<std::string> conv_inputs{ "x", "w" };
+        if (tc.with_bias) {
+            std::vector<double> b_vals(tc.oc);
+            for (int64_t c = 0; c < tc.oc; ++c) {
+                b_vals[c] = static_cast<double>(c - tc.oc / 2) * 0.1;
+            }
+            AddInitializer(builder, initializers, "b", dtype, { tc.oc }, b_vals);
+            conv_inputs.push_back("b");
+        }
+        const std::string conv_out = tc.with_relu ? "ct_out" : "y";
+        if (tc.with_relu) {
+            builder.AddTensor(conv_out, out_shape, dtype);
+        }
+        builder.AddOutput("y", out_shape, dtype);
+        auto & conv     = builder.AddNode("ct", "ConvTranspose", conv_inputs, { conv_out });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("data_format", std::string("NWC"));
+        conv.AddAttribute("kernel_shape", Dims{ tc.kernel });
+        conv.AddAttribute("strides", Dims{ tc.stride });
+        conv.AddAttribute("dilations", Dims{ 1 });
+        conv.AddAttribute("pads", Dims{ tc.pad_left, tc.pad_right });
+        if (tc.output_padding != 0) {
+            conv.AddAttribute("output_padding", Dims{ tc.output_padding });
+        }
+        conv.AddAttribute("group", static_cast<int>(tc.groups));
+        if (tc.with_relu) {
+            builder.AddNode("relu", "Relu", { conv_out }, { "y" });
+        }
+
+        std::vector<double> x_vals(Count(in_shape));
+        for (size_t i = 0; i < x_vals.size(); ++i) {
+            x_vals[i] = static_cast<double>(static_cast<int>(i % 13) - 6) * 0.125;
+        }
+        const Tensor x_tensor = MakeTensor(dtype, in_shape, x_vals);
+        const auto   result   = RunGraph(builder.Build(),
+                                         {
+                                         { "x", x_tensor }
+        },
+                                         initializers, 3, "conv_transpose_1d_subpixel_mmt4d");
+
+        const ConvTransposeCase spec{
+            tc.name,
+            tc.precision,
+            { tc.wi },
+            { tc.kernel },
+            { tc.stride },
+            { 1 },
+            { tc.pad_left, tc.pad_right },
+            { tc.output_padding },
+            {},
+            tc.batch,
+            tc.ic,
+            tc.oc,
+            tc.groups
+        };
+        const std::vector<double> actual_bias =
+            tc.with_bias ? Values(initializers.at("b")) : std::vector<double>(tc.oc, 0.0);
+        auto expected = Reference(spec, out_shape, Values(x_tensor), Values(initializers.at("w")), actual_bias, {});
+        if (tc.with_relu) {
+            for (auto & v : expected) {
+                v = std::max(0.0, v);
+            }
+        }
+        ExpectTensorNear(result.at("y"), dtype, out_shape, expected, dtype == core::dtype::kFloat16 ? 0.005 : 1e-5,
+                         dtype == core::dtype::kFloat16 ? 0.005 : 0);
+    }
+}
+
+TEST(OperatorConvTransposeSubpixel, Unsupported1dVariantsFallBackToGeneralMmt4d) {
+    struct Fallback1d {
+        std::string name;
+        int64_t     kernel, stride, dilation, pad;
+    };
+
+    const std::vector<Fallback1d> cases = {
+        { "stride_1",  3, 1, 1, 1 },
+        { "dilated_2", 4, 2, 2, 1 },
+        { "k_lt_s",    2, 4, 1, 0 },
+        { "large_pad", 2, 2, 1, 2 },
+    };
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(tc.name);
+        const Dims   in_shape{ 1, 6, 8 };
+        const Dims   w_shape{ 8, 8, tc.kernel };
+        const Dims   out_shape{ 1, (6 - 1) * tc.stride + (tc.kernel - 1) * tc.dilation + 1 - 2 * tc.pad, 8 };
+        GraphBuilder builder("fallback_1d_" + tc.name);
+        TensorMap    initializers;
+        builder.AddInput("x", in_shape, core::dtype::kFloat32);
+        AddInitializer(builder, initializers, "w", core::dtype::kFloat32, w_shape,
+                       std::vector<double>(Count(w_shape), 0.25));
+        builder.AddOutput("y", out_shape, core::dtype::kFloat32);
+        auto & conv     = builder.AddNode("ct", "ConvTranspose", { "x", "w" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("data_format", std::string("NWC"));
+        conv.AddAttribute("kernel_shape", Dims{ tc.kernel });
+        conv.AddAttribute("strides", Dims{ tc.stride });
+        conv.AddAttribute("dilations", Dims{ tc.dilation });
+        conv.AddAttribute("pads", Dims{ tc.pad, tc.pad });
+        conv.AddAttribute("group", 1);
+
+        const Tensor x = MakeTensor(core::dtype::kFloat32, in_shape, std::vector<double>(Count(in_shape), 1.0));
+        RunGraph(builder.Build(),
+                 {
+                     { "x", x }
+        },
+                 initializers, 2, "conv_transpose_nd_mmt4d");
     }
 }
 }  // namespace
