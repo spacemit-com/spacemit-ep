@@ -97,8 +97,7 @@ class SpineRequantizationDispatch final : public ComputeDispatch {
                 auto * converted = scratch_.Buffer(storage, 1);
                 copy_(detail::BufferData(inputs[0]), rectangle.input_offset, rectangle.input_pitch, gathered, 0,
                       rectangle.columns, rectangle.rows, rectangle.columns);
-                // RVV's four-row mode has different FP16 arithmetic. Keep the
-                // original flat rows=1 conversion even when batching layout IO.
+                // Gathered rows are contiguous in both scratch buffers.
                 function_(gathered, 0, length, converted, 0, length, 1, length, input_scale_, input_zero_,
                           output_scale_, output_zero_);
                 copy_(converted, 0, rectangle.columns, detail::BufferData(outputs[0]), rectangle.output_offset,

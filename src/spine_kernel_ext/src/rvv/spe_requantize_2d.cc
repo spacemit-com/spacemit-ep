@@ -30,7 +30,6 @@ void spe_requantize_2d(void *  in,
     auto *      input_ptr  = geometry::Row<in_type>(in, in_offset, in_stride, 0);
     auto *      output_ptr = geometry::Row<out_type>(out, out_offset, out_stride, 0);
     if constexpr (std::is_same_v<in_type, int8_t>) {
-        // Preserve the legacy four-row fp16 block and f32 tail partition.
         _spe_memcpy2d_quantize_s8(input_ptr, in_stride, output_ptr, out_stride, x0, x1, ratio,
                                   static_cast<int8_t>(in_zero_point), static_cast<int8_t>(out_zero_point));
     } else {

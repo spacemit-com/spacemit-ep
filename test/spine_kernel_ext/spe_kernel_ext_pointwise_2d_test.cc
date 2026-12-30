@@ -514,7 +514,7 @@ template <typename I, typename O, bool RVV = false> void DequantizeLegacyRows() 
     }
 }
 
-template <typename I, typename O, bool RVV = false> void RequantizeLegacyBlock() {
+template <typename I, typename O, bool RVV = false> void RequantizePitchedRows() {
     constexpr bool rvv = RVV;
     for (int64_t rows : { 1, 3, 4, 5, 8 }) {
         const int64_t  cols = 517, ip = cols + 7, op = cols + 11;
@@ -532,10 +532,7 @@ template <typename I, typename O, bool RVV = false> void RequantizeLegacyBlock()
         }
 #endif
         candidate(input.data(), 3, ip, actual.data(), 5, op, rows, cols, 0.125f, 3, 0.25f, 5);
-        // Both ext::scalar::spe_requantize_2d and ext::rvv::spe_requantize_2d fold
-        // out_zp into the affine bias before rounding (io_scale=0.5, io_zp=3.5, exact
-        // in both fp16 and fp32), whereas upstream spine-kernel spe_memcpy2d_quantize
-        // rounds before adding odd out_zp.
+        // Add the output zero point before rounding. This encoding is exact in FP32.
         const float minimum = static_cast<float>(std::numeric_limits<O>::lowest());
         const float maximum = static_cast<float>(std::numeric_limits<O>::max());
         for (int64_t r = 0; r < rows; ++r) {
@@ -941,7 +938,7 @@ template <typename I, typename O, bool RVV> void RunDequantizePair() {
 
 template <typename I, typename O, bool RVV> void RunRequantizePair() {
     SCOPED_TRACE(::testing::Message() << "requantize<" << TypeName<I>() << ", " << TypeName<O>() << ">");
-    RequantizeLegacyBlock<I, O, RVV>();
+    RequantizePitchedRows<I, O, RVV>();
 }
 
 template <bool RVV> void RunCorePointwiseSmoke() {
@@ -1569,40 +1566,52 @@ template <bool RVV> void RequantizeExactInPlace() {
         }
 #endif
         candidate(actual.data(), 3, pitch, actual.data(), 3, pitch, rows, cols, encoding[0], 3, encoding[1], 5);
-        // Both scalar and RVV ext::spe_requantize_2d fold out_zp into the affine bias
-        // before rounding. RVV processes 4-row blocks in fp16 (saturating NaN from
-        // fp16 overflow to RISC-V canonical INT8_MAX) and remaining tail rows in f32.
-        const float      io_scale      = encoding[0] / encoding[1];
-        const float      io_zp         = 5.0f - 3.0f * io_scale;
-        const _spe_fp16_ scale_f16     = static_cast<_spe_fp16_>(io_scale);
-        const _spe_fp16_ zp_f16        = static_cast<_spe_fp16_>(io_zp);
-        const int64_t    rvv_fp16_rows = RVV ? (rows / 4) * 4 : 0;
+        const float ratio = encoding[0] / encoding[1];
         for (int64_t r = 0; r < rows; ++r) {
             for (int64_t c = 0; c < cols; ++c) {
-                const size_t idx = 3 + r * pitch + c;
-                if (r < rvv_fp16_rows) {
-                    const float v = std::fma(static_cast<float>(expected[idx]), static_cast<float>(scale_f16),
-                                             static_cast<float>(zp_f16));
-                    expected[idx] = std::isnan(v) ?
-                                        int8_t{ 127 } :
-                                        static_cast<int8_t>(std::nearbyintf(std::clamp(v, -128.0f, 127.0f)));
-                } else {
-                    const float value =
-                        std::clamp(static_cast<float>(expected[idx]) * io_scale + io_zp, -128.0f, 127.0f);
-                    expected[idx] = static_cast<int8_t>(std::nearbyintf(value));
-                }
+                const size_t idx   = 3 + r * pitch + c;
+                // These power-of-two scales are exact for both scalar and RVV.
+                const float  value = (static_cast<float>(expected[idx]) - 3.0f) * ratio + 5.0f;
+                expected[idx]      = static_cast<int8_t>(std::nearbyintf(std::clamp(value, -128.0f, 127.0f)));
             }
         }
         EXPECT_EQ(actual, expected);
     }
 }
 
-TEST(Pointwise2DScalar, RequantizeAliasPreservesSaturationAndLegacyOverflow) {
+TEST(Pointwise2DScalar, RequantizeAliasSaturatesLargeRatios) {
     RequantizeExactInPlace<false>();
 }
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-TEST(Pointwise2DRvv, RequantizeAliasPreservesFourRowTailAndLegacyOverflow) {
+TEST(Pointwise2DRvv, RequantizeAliasSaturatesLargeRatios) {
     RequantizeExactInPlace<true>();
+}
+
+TEST(Pointwise2DRvv, SignedRequantizeIsIndependentOfRowGrouping) {
+    // With these scales, -112 maps to -97.48042 in FP32 but -97.5 with FP16 parameters.
+    constexpr float   in_scale = 0.050138872f, out_scale = 0.03798511f;
+    constexpr int64_t cols = 517, in_pitch = cols + 7, out_pitch = cols + 11;
+    for (int64_t rows : { 1, 3, 4, 5, 8 }) {
+        SCOPED_TRACE(rows);
+        std::vector<int8_t> input(3 + rows * in_pitch, 42);
+        std::vector<int8_t> grouped(5 + rows * out_pitch, 27), single = grouped;
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t c = 0; c < cols; ++c) {
+                input[3 + r * in_pitch + c] = static_cast<int8_t>(c % 256 - 128);
+            }
+        }
+        auto requantize = [&](int64_t row, int64_t count, std::vector<int8_t> & output) {
+            ext::rvv::spe_requantize_2d<int8_t, int8_t>(input.data(), 3 + row * in_pitch, in_pitch, output.data(),
+                                                        5 + row * out_pitch, out_pitch, count, cols, in_scale, -123,
+                                                        out_scale, -112);
+        };
+        requantize(0, rows, grouped);
+        for (int64_t r = 0; r < rows; ++r) {
+            requantize(r, 1, single);
+            EXPECT_EQ(grouped[5 + r * out_pitch + 16], -97);
+        }
+        EXPECT_EQ(grouped, single);
+    }
 }
 #endif
 

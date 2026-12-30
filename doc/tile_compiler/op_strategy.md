@@ -1067,7 +1067,7 @@ DQ 输入 i8 或常量 i32，输出 f32。需要 f16 结果时保留已有的 DQ
 `pd_op.requantize_linear` 是实际 DQ → Q 对的融合形式，有五个操作数（整数张量、输入缩放因子、输入零点、输出缩放因子和输出零点），无属性。
 每个可折叠行块生成一次 `spekernel_ext::spe_requantize_2d<int8_t,int8_t>` 调用，12 个读参数为 `in, in_byte_offset, in_byte_pitch, out, out_byte_offset,
 out_byte_pitch, rows, cols, in_scale, in_zp, out_scale, out_zp`。
-沿用已有 `FoldPointwiseRows` 划分，行列对应原来的 n/c，保留 RVV 四行算术边界，不做展平。
+`FoldPointwiseRows` 依据布局合并行，保留输入和输出各自的字节行距。RVV 有符号 INT8 再量化使用与 Default 单行调用一致的 FP32 运算顺序。
 `PointwiseCoveredBlock` 恢复整个折叠区域用于校验，`CopyRegion` 也遵循相同的全区域规则。
 新 ABI 和保留的算术规则见 [SPE 内核说明](spe_kernel.md#pointwise-2d)。
 
