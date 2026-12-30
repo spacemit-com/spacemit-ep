@@ -160,15 +160,14 @@ Bufferization 阶段仍会证明步幅合法或插入必要的复制。
 输出侧 Q 接收 FP16，保留原有 i8 结果和参数。
 Attention 头数和所有 q/k/v/qk 缩放属性不变，不插入新的 Attention 属性或类型转换。形状和布局元数据也保留。
 这项精度调整不保证与 FP32 闭包数值等价，不改变全局默认浮点精度或此前融合阶段的 dtype 策略。
-默认情况下（`SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1`），会启用显式 FP32 到 FP16 的 Attention 降精度处理（`CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/true)`），对于其余通过半精度校验的 FP32 `pd_op.attention`（3 或 4 个操作数）或 `pd_op.swin_attention`（5 个操作数），会在操作数前插入 FP32→FP16 的 `pd_op.cast`，在结果后插入 FP16→FP32 的 `pd_op.cast`，并相应更新图输出和符号形状分析；将 `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` 设为 `0` 可关闭该降精度并保持 FP32 执行。
-同一块内直接共享的源值（如共享注意力掩码）只需一次转换。
-Default 可将这些输入、输出的转换放在[私有换轴链的外侧](frontend_canonicalization.md#保留换轴时的精度转换)，
-以 FP16 搬运 Q、K、V 和结果。掩码的转换位置不变。
+默认情况下（`SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1`），会启用显式 FP32 到 FP16 的 Attention 降精度处理（`CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/true, /*expand_fp16_region=*/...)`），对于其余通过半精度校验的 FP32 `pd_op.attention`（3 或 4 个操作数）或 `pd_op.swin_attention`（5 个操作数），会在操作数前插入 FP32→FP16 的 `pd_op.cast`，在结果后插入 FP16→FP32 的 `pd_op.cast`，并相应更新图输出和符号形状分析；将 `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` 设为 `0` 可关闭该降精度并保持 FP32 执行。
+同一块内直接共享的源值（如共享注意力掩码、共享 RoPE `cos`/`sin` 缓存）按支配关系插入并缓存，仅转换一次，常量缓存转换可继续提升至初始化模块。
+Default 在 `SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1` 下额外启用 `expand_attention_fp16_region`（`level=0` 与 TileCompiler 均关闭）：除可将转换放在[私有换轴链的外侧](frontend_canonicalization.md#保留换轴时的精度转换)外，还能在整片 Q/K/V 子图无外部 FP32 观察者时向上游扩展覆盖私有视图、`pd_op.rotary_embedding` 与共享三路 `pd_op.split` 至 QKV 实数输出边界（由 `ExtendedQdqFusionPass` 吸收为 `INT8→FP16` MatMul 并保留延迟缩放守卫，或直接缩窄已绑定且无延迟缩放的实数输出 INT8 MatMul），并在下游无外部 FP32 观察者时让 `pd_op.dynamic_quantize_linear` 直接接收 FP16 输入（输出仍为 `(I8/U8, F32, I8/U8)`，同时在 `ExtendedQdqFusionPass` 后通过 `HalfDynamicQuantizeCleanPass` 清理新插入的 `F16→Cast(F32)→[私有视图]→DQL` 链）。掩码的转换位置不变。
 
 对普通浮点模式，该优化吸收分头的形状变换和转置、独立的 Q/K/V 与分数缩放、QK MatMul、末轴 Softmax、PV MatMul 以及存在时的合头转置和形状变换。
 也接受规范四阶计算核心。被移除的中间算术值和分头布局值必须私有，概率可被外部观察或置换无法证明时不融合。
 带掩码的核心输入可以保留可被观察或无法证明的缩放边界，不影响核心融合。
-结构融合后，同一优化可将一个私有、同 dtype 的标量 Multiply 或可精确表示的 Divide 吸收进带掩码原生算子缺省或为一的 q_scale、k_scale 或 v_scale。
+结构融合后，同一优化可将一个私有、同 dtype 的标量 Multiply 或可精确表示的 Divide（可跨越最多两层私有 `pd_op.transpose`）吸收进原生 `pd_op.attention`（3 或 4 输入）与 `pd_op.swin_attention` 缺省或为一的 q_scale、k_scale 或 v_scale。
 只接受纯浮点算术属性和数据完整的初始化器。使用数据的实际值（包括 FP16 舍入），绝不使用理论注意力归一化常量。
 因子必须不等于一，单位因子留在 SSA 中，以保证重复优化的幂等性。已有的非单位缩放属性和更早的输入算术阶段保持独立，不将系数相乘。
 无掩码匹配器的控制流不变，共用的 MatchScale 校验现在也会拒绝格式错误的操作数或结果以及不支持的算术属性。
@@ -284,23 +283,21 @@ Forward 对照 Prepare 的元数据快照检查当前描述符，包括形状和
 几何信息和输出不重叠性仅在 Prepare 时校验一次。
 工作线程按完整 `(B,H,S)` 行划分任务，分段处理序列，每段受线程行范围、注意力头边界和对齐的线程暂存容量限制。Forward 不分配内存。
 
-张量自然对齐且内层步幅为一时，每段将实部和虚部打包成平面，在整段上调用六次已注册的 MUL/ADD/SUB 内核。
-交错数据通过已注册的 `spe_permute_3d` 调用执行 `[sequence,half,2] <-> [2,sequence,half]`。
-分半布局的数据通过已注册的 spinekernel `spe_memcpy` 逐行复制（支持时使用 RVV）。架构相关的置换选择保留在内核注册表中。
-五个对齐的暂存平面分别存放实部输入、虚部输入、两个乘积和实部结果。该布局允许直接解包实部结果和更新后的虚部平面，无须将结果复制回输入平面。
-稠密的缓存序列区间直接读取。有行间空隙的缓存另用两个平面逐行复制，外层负步幅和批次广播仍有效。不旋转的后缀直接从输入复制到输出，不占用暂存空间。
-容量规划包含对齐填充和全部所需平面。
-若暂存区放不下一行、内核不可用，或不满足对齐和内层步幅要求，则以按字节安全访问的标量方式执行相同运算，使用 spinekernel 标量 `spe_memcpy` 加载和存储未对齐元素。
+张量自然对齐且内层步幅为一时，两条路径分别处理分半与交错布局：
+- **分半布局（`interleaved=0`）**：直接调用已注册的融合内核 `spe_rotary_non_interleaved`（标量与 RVV 均显式使用 `vfmul` + `vfsub`/`vfadd`，禁用 FMA 收缩，与分阶段舍入保持 0-ULP 逐位一致），**无需外部暂存空间（`worker_bytes=0`）**、无暂存平面、无逐行复制。对三维 `[B,S,H*D]` 输入按 `(b,s)` 在外、`h` 在内分块，使 `cos`/`sin` 在所有注意力头之间驻留于寄存器/L1，并直接复制 `[R,D)` 未旋转后缀。
+- **交错布局（`interleaved=1`）**：每段将实部和虚部打包成平面，在整段上调用六次已注册的 MUL/ADD/SUB 内核，通过已注册的 `spe_permute_3d` 执行 `[sequence,half,2] <-> [2,sequence,half]`。架构相关的置换选择保留在内核注册表中。五个对齐的暂存平面分别存放实部输入、虚部输入、两个乘积和实部结果，允许直接解包实部结果和更新后的虚部平面，无须将结果复制回输入平面；稠密的缓存序列区间直接读取，有行间空隙的缓存另用两个平面逐行复制（共七平面），外层负步幅和批次广播仍有效。不旋转的后缀直接从输入复制到输出，不占用暂存空间。容量规划包含对齐填充和全部所需平面。
+
+若内核不可用、不满足对齐和内层步幅要求，或交错路径的暂存区放不下一行，则以按字节安全访问的标量方式执行相同运算，使用 spinekernel 标量 `spe_memcpy` 加载和存储未对齐元素。
 缓存打包和后缀复制也使用已注册的 `spe_memcpy`。调用沿用整体算子已有的 ABI 和启动机制。
 
-Default 通过 `contrib_ops/rotary_embedding.h` 及统一的 `rotary_embedding_detail::Select`、`BindPlan`、`Forward` 辅助函数复用同一套内部的分阶段算术实现。
+Default 通过 `contrib_ops/rotary_embedding.h` 及统一的 `rotary_embedding_detail::Select`、`BindPlan`、`Forward`、`CanUseScratch` 辅助函数复用同一套内部的分阶段算术实现。
 公共 Prepare/Forward 和内核 ABI 不变。内核组合按 `(dtype, arch)` 缓存，包含公共核心准备时使用的架构。
 FP16 选择使用 SPE 的 `_spe_fp16_` 注册标识，宿主机为软件实现，设备为原生实现。
-重新派发时保存已校验为正的物理行距快照，并通过与执行阶段相同的精确五平面或七平面规划器，计算外部逐线程对齐暂存区的大小。
+重新派发时保存已校验为正的物理行距快照。当 `interleaved=0` 且 `spe_rotary_non_interleaved` 可用时，`worker_bytes` 为零，不借用外部内存池也不依赖 TCM；当 `interleaved=1` 时，通过与执行阶段相同的精确五平面或七平面规划器计算外部逐线程对齐暂存区大小。
 显式行数上限为 `min(sequence, ceil(total_rows/workers))`。
 首选字节预算为正时，在此上限内选择能放下的分段，至少保留一整行。预算为零时使用显式行数上限。
 Default 使用后端的共享内存字节预算，从算子项的内存计划中借用相应外部内存池。
-Run 直接使用算子项稳定的输入和输出 memref，无须 Context，因此单线程预运行无须构造虚拟工作线程或 TCM。
+`Run` 接收 `spert::Context *`：在需要暂存区（`worker_bytes > 0`）且 `context` 非空时，优先在对齐后的工作线程 TCM（`context->shared_buffer()`）通过 `CanUseScratch` 容纳至少一整行时直接使用 TCM，否则回退至预先规划的外部工作区切片；`context == nullptr`（如单线程预运行）时直接使用外部工作区，无须构造虚拟工作线程。
 公共 contrib 保留相同的描述符检查和真实工作线程网格，优先在实际 TCM 内容纳完整行，否则借用预先准备的外部线程切片。
 内核或张量视图不受支持时仍回退到标量计算。
 Microsoft Rotary 要求的四输入位置模式及非空 ONNX position_ids 仍不属于此无位置输入的导入契约。

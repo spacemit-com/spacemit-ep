@@ -38,8 +38,7 @@ class RotaryEmbeddingDispatch final : public ComputeDispatch {
             rotary::BindPlan(selection_, descriptors.data(), 3, &descriptors[3], 1,
                              static_cast<uint32_t>(options.workers), options.shared_mem_bytes, &prepared);
         SPINE_EXPECT(!error, "Default RotaryEmbedding preparation failed: {}", error ? error : "");
-        SPINE_EXPECT(prepared.worker_bytes > 0 && prepared.worker_bytes <= size_t(INT64_MAX),
-                     "Default RotaryEmbedding workspace size overflow");
+        SPINE_EXPECT(prepared.worker_bytes <= size_t(INT64_MAX), "Default RotaryEmbedding workspace size overflow");
         geometry_     = prepared.context;
         workers_      = options.workers;
         rows_         = detail::Multiply(detail::Multiply(geometry_.geometry.batch, geometry_.geometry.heads),
@@ -52,14 +51,26 @@ class RotaryEmbeddingDispatch final : public ComputeDispatch {
              void *                          workspace,
              int64_t                         worker_id,
              int64_t                         worker_num,
-             spert::Context *) const override {
+             spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         const auto begin = detail::PartitionStart(rows_, worker_id, worker_num);
         const auto end   = detail::PartitionStart(rows_, worker_id + 1, worker_num);
         if (begin == end) {
             return;
         }
-        SPINE_EXPECT(workspace, "RotaryEmbedding requires external workspace");
+        spert::SharedBufferView scratch{};
+        if (worker_bytes_ > 0) {
+            if (context) {
+                const auto tcm = workspace::AlignView(context->shared_buffer());
+                if (tcm.data && rotary::CanUseScratch(geometry_, tcm.size)) {
+                    scratch = tcm;
+                }
+            }
+            if (!scratch.data) {
+                SPINE_EXPECT(workspace, "RotaryEmbedding requires external workspace");
+                scratch = { static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_, size_t(worker_bytes_) };
+            }
+        }
         if (!bindings_validated_) {
             layouts_[3].ValidateBase(detail::BufferData(outputs[0]));
             for (size_t i = 0; i < 3; ++i) {
@@ -69,8 +80,7 @@ class RotaryEmbeddingDispatch final : public ComputeDispatch {
                              "RotaryEmbedding requires distinct output storage");
             }
         }
-        rotary::Forward(geometry_, inputs.data(), *outputs[0], begin, end,
-                        { static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_, size_t(worker_bytes_) });
+        rotary::Forward(geometry_, inputs.data(), *outputs[0], begin, end, scratch);
     }
 
   private:

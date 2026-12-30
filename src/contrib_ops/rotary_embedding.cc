@@ -131,7 +131,8 @@ Kernels SelectKernels(DLDataType dtype, uint64_t arch) {
                     sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::ADD, false),
                     sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::SUB, false),
                     sk::get_spe_permute_3d_function(arch, half ? sizeof(_Float16) : sizeof(float)),
-                    sk::get_spe_memcpy_function(arch) };
+                    sk::get_spe_memcpy_function(arch),
+                    spekernel_ext::get_spe_rotary_non_interleaved_function(arch, type) };
 }
 
 struct WorkspacePlan {
@@ -245,6 +246,58 @@ void Execute(const Context &          context,
     constexpr int64_t element_bytes = sizeof(T);
     const int64_t     half          = g.rotary / 2;
     const int64_t     half_bytes    = half * element_bytes;
+
+    // Direct fused non-interleaved kernel: zero scratch planes, zero memcpy,
+    // bit-exact staged product rounding, and rank-3 (b, s, h) cache reuse.
+    if (!context.attributes.interleaved && kernels.rotary_non_interleaved) {
+        bool direct = true;
+        for (int operand = 0; direct && operand < 4; ++operand) {
+            const auto & value = operand < 3 ? *inputs[operand] : output;
+            direct &= reinterpret_cast<uintptr_t>(value.data) % element_bytes == 0;
+            direct &= context.strides_bytes[operand][context.ranks[operand] - 1] == element_bytes;
+        }
+        if (!direct) {
+            ExecuteScalar<T>(context, inputs, output, begin, end);
+            return;
+        }
+        const int64_t tail_bytes = (g.dimension - g.rotary) * element_bytes;
+        if (context.ranks[0] == 3) {
+            const int64_t head_stride = g.dimension * element_bytes;
+            for (int64_t row = begin; row < end;) {
+                const int64_t h     = row % g.heads;
+                const int64_t s     = (row / g.heads) % g.sequence;
+                const int64_t b     = row / g.heads / g.sequence;
+                const int64_t count = std::min(end - row, g.heads - h);
+                const auto *  src   = static_cast<const char *>(inputs[0]->data) + DataOffset(context, 0, b, h, s, 0);
+                auto *        dst   = static_cast<char *>(output.data) + DataOffset(context, 3, b, h, s, 0);
+                const auto *  cos   = static_cast<const char *>(inputs[1]->data) + CacheOffset(context, 1, b, s, 0);
+                const auto *  sin   = static_cast<const char *>(inputs[2]->data) + CacheOffset(context, 2, b, s, 0);
+                kernels.rotary_non_interleaved(src, cos, sin, dst, count, head_stride, head_stride, 0, 0, half,
+                                               tail_bytes);
+                row += count;
+            }
+        } else {
+            const int64_t src_s_stride = context.strides_bytes[0][2];
+            const int64_t dst_s_stride = context.strides_bytes[3][2];
+            const int64_t cos_s_stride = context.strides_bytes[1][1];
+            const int64_t sin_s_stride = context.strides_bytes[2][1];
+            for (int64_t row = begin; row < end;) {
+                const int64_t s     = row % g.sequence;
+                const int64_t h     = (row / g.sequence) % g.heads;
+                const int64_t b     = row / g.sequence / g.heads;
+                const int64_t count = std::min(end - row, g.sequence - s);
+                const auto *  src   = static_cast<const char *>(inputs[0]->data) + DataOffset(context, 0, b, h, s, 0);
+                auto *        dst   = static_cast<char *>(output.data) + DataOffset(context, 3, b, h, s, 0);
+                const auto *  cos   = static_cast<const char *>(inputs[1]->data) + CacheOffset(context, 1, b, s, 0);
+                const auto *  sin   = static_cast<const char *>(inputs[2]->data) + CacheOffset(context, 2, b, s, 0);
+                kernels.rotary_non_interleaved(src, cos, sin, dst, count, src_s_stride, dst_s_stride, cos_s_stride,
+                                               sin_s_stride, half, tail_bytes);
+                row += count;
+            }
+        }
+        return;
+    }
+
     const bool dense_cache = context.strides_bytes[1][1] == half_bytes && context.strides_bytes[2][1] == half_bytes;
     const auto aligned     = workspace_detail::AlignView(shared);
     bool       packed      = aligned.data && kernels.multiply && kernels.add && kernels.subtract && kernels.copy &&
@@ -407,17 +460,23 @@ const char * BindPlan(const Selection &                     selection,
     if (const char * error = Configure(inputs, input_size, outputs, output_size, selection.attributes, &context)) {
         return error;
     }
-    context.kernels     = selection.kernels;
-    const int64_t total = context.geometry.batch * context.geometry.heads * context.geometry.sequence;
-    const int64_t row_limit =
-        workers ? std::min(context.geometry.sequence, total / workers + (total % workers != 0)) : 0;
-    const size_t bytes = workers ? WorkspaceBytes(context, row_limit, preferred_budget) : 0;
-    if (workers && !bytes) {
-        return "rotary workspace overflow";
+    context.kernels = selection.kernels;
+    size_t bytes    = 0;
+    if (workers && (context.attributes.interleaved || !context.kernels->rotary_non_interleaved)) {
+        const int64_t total     = context.geometry.batch * context.geometry.heads * context.geometry.sequence;
+        const int64_t row_limit = std::min(context.geometry.sequence, total / workers + (total % workers != 0));
+        bytes                   = WorkspaceBytes(context, row_limit, preferred_budget);
+        if (!bytes) {
+            return "rotary workspace overflow";
+        }
     }
     result->context      = context;
     result->worker_bytes = bytes;
     return nullptr;
+}
+
+bool CanUseScratch(const Context & context, size_t aligned_bytes) {
+    return aligned_bytes > 0 && PlanWorkspace(context, 1, aligned_bytes).rows > 0;
 }
 
 void Forward(const Context &          context,

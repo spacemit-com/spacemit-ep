@@ -490,6 +490,15 @@ SE 不会吸收 Conv 和 Pool 尾处理中的激活函数。只有当激活属�
 例如 K 上的 FP32 标量乘法仍在转换前执行。最终换轴的外部消费者与图输出都接收恢复后的 FP32 值。
 掩码继续使用原来的共享转换，闭合 QDQ 路径和模型已有的 Cast 保持原有处理。
 
+在 Default 的 `SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1` 配置下，`FrontendPassOptions::expand_attention_fp16_region` 额外允许 `AttentionPrecisionPass` 做严格逐位等价的 FP16 边界 Cast 消除（`level=0` 与 TileCompiler 关闭），且绝不扩大算术混合精度范围：
+- **上游边界推进**：仅跨越私有视图、单外轴转置与闭合三路 `pd_op.split`（要求所有分支及共享 `Split` 均无外部 FP32 观察者），**绝不跨越 `Multiply`/`Divide` 缩放或 `pd_op.rotary_embedding`**（避免提前 `Cast(F32→F16)` 导致诸如 `MatMul(100000) * 1e-5` 或 `RoPE(100000, cos=0.5, sin=0)` 提前溢出为 `Inf`）。当推进边界紧邻私有且无延迟缩放的实数输出 INT8 `MatMul` 时，直接将其尾处理收窄为 FP16（与 `F32→Cast(F16)` 数值一致）；否则仅在共享 `Split` 前放置单次 `Cast(F32→F16)`。一旦存在外部 FP32 观察者或中间算术节点，则保持在算术节点之后转换。
+- **下游边界消除**：当 Attention 输出经私有视图后仅送入 `pd_op.dynamic_quantize_linear` 且无外部 FP32 观察者时，直接令 DQL 接收 FP16 输入并省略 FP16→FP32 Cast（与 `F16→F32→DQL` 逐位一致，保留 `(I8/U8, F32, I8/U8)` 输出签名）；在 `ExtendedQdqFusionPass` 为权重型 `out_proj` 插入新 DQL 后，由 `HalfDynamicQuantizeCleanPass` 清理可证等价的 `F16→Cast(F32)→[私有视图]→DQL` 链。
+
+此外，`RunPassesFrontendCommon` 在 `SwiGLUFusionPass` 之后、`ExternalPortCopyPass` 与 `AttentionPrecisionPass` 之前依次运行 `IdentityOpCleanPass`、`RotaryEmbeddingFusionPass` 与 `AttentionLayoutPass`：
+- `IdentityOpCleanPass` 提前折叠输出类型不变的单输出 `pd_op.split`、`pd_op.assign`、同类型 `pd_op.cast` 与单输入 `pd_op.concat`，避免 1 输出恒等 Split 阻断后续注意力布局规约。
+- `RotaryEmbeddingFusionPass` 识别分半旋转模式 `Add(Mul(x, cos_full), Mul(Concat(Neg|Mul(-1)(hi), lo, axis=-1), sin_full))`（兼容 `Split` 与 `Slice`、交换律以及三维 `[S,H,D]` 与四维 `[B,H,S,D]`/`[B,S,H,D]`），在静态证明 `cos`/`sin` 前后半段逐位一致（常量初始化器校验 `memcmp` 与有限值后注册紧凑 `[B,S,D/2]` 缓冲，动态路径校验同 SSA 的 `Concat`/`Tile` 与纯逐元素 `Cos`/`Sin`/`Cast` 并块内复用）后融合为 `pd_op.rotary_embedding`。
+- `AttentionLayoutPass` 将私有的 `Reshape → Transpose(split_axis→0) → Split(axis=0)` 以及无转置的直接 `Reshape → Split(axis=prefix_len)`（含分支上可选的仅移动单例轴 `Transpose` 与 `Squeeze`/`Reshape`）规范化为末轴 `Split` 加分支视图（保证 Default `TensorLayoutPlan` 零拷贝别名），并将前后带头换轴且无掩码的三输入四维 `pd_op.attention` 规范化为三维 `[B,S,H*Dv]` 形式（严格拒绝带掩码 Attention、`pd_op.swin_attention`、共享/导出输出及会破坏末轴 Split 零拷贝别名的分头步幅）。
+
 ## 四维加性掩码注意力
 
 现有 Attention 融合变换将私有的四维浮点 `QK -> [scale] -> Add -> Softmax -> PV` 核心子图识别为 `pd_op.attention`，第四个输入为 `attention_mask`。
@@ -864,3 +873,18 @@ Default 在动态维度绑定后复核两路输入与输出同形。TileCompiler
 - **`geglu_fusion_pass` / `swiglu_fusion_pass`**（位于 `matmul_split_bias_pass` / `matmul_view_fold_pass` / `tensor_view_canonicalize_pass` 之后、`external_port_copy_pass` 之前）：分别将 `pd_op.multiply(pd_op.gelu(x), gate)` 与 `pd_op.multiply(pd_op.swish(x), gate)`（均支持交换操作数顺序）融合为 `pd_op.geglu(x, gate)`（保留 `approximate` 属性 `"none"` 或 `"tanh"`）与 `pd_op.swiglu(x, gate)`（前序 `swish_fusion_pass` 已将 `x * sigmoid(x)` 规范化为 `pd_op.swish(x)`）。准入条件要求激活与乘法均同块且非量化、数据类型为匹配的 FP32 或 FP16、激活结果仅有单处使用且非图输出，并且必须严格证明 `x` 与 `gate` 形状完全一致（全静态相等、`x == gate`、`ShapeConstraintIRAnalysis` 逐维相等、同一 `pd_op.split` 等长分段或同一 `pd_op.slice` 源/轴的等长切片）；任何可广播或无法证明同形的情形均保持原状。
 
 Default 通过 `SelectBinaryDispatch`（`pd_op.geglu` / `pd_op.geglu_tanh` / `pd_op.swiglu`）绑定 `spe_binary_2d<T, T, T, GegluErf/GegluTanh/Swiglu>`，可直接消费 `pd_op.split` 生成的跨步视图；TileCompiler 通过 `spmd_parallel_interface`、`spmd_temp_buffer_interface`、`LowerEltwise` 与 `kernel_abi` 接通 `spe_binary_2d` 同形 lowering。
+
+## RoPE 融合、Attention 布局规范化与 Default FP16 边界扩展
+
+公共前端 `RunStructure` 在 `swiglu_fusion_pass` 之后、`external_port_copy_pass` 之前顺序执行：
+
+1. **`identity_op_clean_pass(preserve_direct_port_copy=true)`**：提前清理内部 1-output `pd_op.split`（单输出且与输入类型一致）、`pd_op.assign`、同类型 `pd_op.cast` 与单输入 `pd_op.concat`，避免恒等 `Split` 阻断后续 Attention 布局重写；对直接连接图输入或图输出端口的单输入 `Concat` / 单输出 `Split` 延迟至 `external_port_copy_pass` 之后再清理，以确保退化直通图仍物化边界 `pd_op.copy`。
+2. **`rotary_embedding_fusion_pass`**：匹配静态正尺寸且末轴 `D` 为偶数的完整半旋转模式 `Add(Mul(x, cos_full), Mul(Concat(Neg|Mul(-1)(hi), lo, axis=-1), sin_full))`（兼容 `Split` 与 `Slice`、交换律及 3D `[S, H, D]` / 4D `[B, H, S, D]`）。仅在逐位证明常量缓存前后半段严格相等（`memcmp`）或动态缓存来自同一 SSA 值 `Concat(u, u)` / `Cos|Sin(Concat(u, u))` / `Tile(u, 2)` 时，提取紧凑 `[1|B, S, D/2]` 半宽缓存（同块 Q/K 共享）并重写为非交错 `pd_op.rotary_embedding(interleaved=0)`。
+3. **`attention_layout_pass`**：
+   - 规则 1（QKV 切分规范化）：将 `Reshape([...prefix..., N, ...inner...]) -> [Transpose(N -> axis 0)] -> Split(axis=0|prefix_len, [1,...,1]) -> [unit-axis Transpose] -> Squeeze/Reshape` 重写为末轴 `Split(x, axis=-1, sections=[inner,...]) -> Reshape`，供 Default 的 `TensorLayoutPlan` 零拷贝别名规划使用。拒绝动态维度、共享或已导出的中间 `Reshape`/`Split` 结果，以及交换非单例轴的 `Transpose`。
+   - 规则 2（无掩码 4D→3D Attention）：将三输入无掩码 `pd_op.attention` 两侧的头维转置规范化为 rank-3 `[B, S, H*D]` `pd_op.attention`，显式拒绝四输入带掩码 `pd_op.attention` 与 `pd_op.swin_attention`。
+
+输入缩放吸收与精度策略边界：
+
+- `attention_fusion_pass` 中的 `AbsorbInputScales` 对三输入无掩码 `pd_op.attention` 仅在算子本身已为 `Float16Type` 时吸收前置标量乘法（四输入带掩码 Attention 与 `swin_attention` 保持原有行为），避免在 FP32 三输入 Attention 上先吸收外部缩放、随后 `attention_precision_pass` 将 `Cast(F32->F16)` 移至缩放前导致大输入溢出（如 `1e5 * 1e-5`）。
+- 当 Default 启用 `expand_attention_fp16_region`（`dense_accuracy_level == 1`）时，`attention_precision_pass` 在 `pd_op.attention` 上游原子校验闭合 Q/K/V 区域（私有视图、单外轴转置、`pd_op.rotary_embedding`、共享 3 路 `pd_op.split` 与 QKV 矩阵乘边界），仅当分支上游本身已处于闭合 FP16 区域内（经 `RoPE` 或 QKV 矩阵乘）时才吸收该分支私有的 FP32 标量缩放；`F32 -> F16 Cast` 经支配安全缓存按 SSA 值去重并尽量下沉至 QKV 矩阵乘输出（供 `qdq_fusion_pass` 吸收为 `INT8 -> FP16` 并保留延迟缩放守卫），下游若仅馈入 `pd_op.dynamic_quantize_linear` 则直接传入 FP16（`half_dynamic_quantize_clean_pass` 同步清理 QDQ 阶段新引入的 `F16 -> Cast(F32) -> DQL`）。TileCompiler 与 `dense_accuracy_level == 0` 保持关闭。

@@ -1387,12 +1387,21 @@ void DeclareNativeHeadMergeRoles(Operation * view, const TensorDataContext * con
     paddle::dialect::SetReshapeResultRoles(view,roles);
 }
 
-// Native masked inputs are already canonical Q/K/V. Try one private scalar
-// stage without making a failed scale proof reject an otherwise valid core.
-void AbsorbMaskedInputScales(Operation * op, const std::vector<Value> * outputs,
-                             const TensorDataContext * constants) {
-    if (!((IsNamed(op,"pd_op.attention") && op->num_operands() == 4) ||
-          (IsNamed(op,"pd_op.swin_attention") && op->num_operands() == 5))) return;
+// Native Attention inputs are already canonical Q/K/V. Try one private scalar
+// stage (only when the corresponding scale attribute is absent or 1.0 so two
+// rounding stages are never merged) without rejecting an otherwise valid core.
+// For 3-input unmasked Attention, only absorb when already FP16; an FP32 3-input
+// Attention may later be lowered by AttentionPrecisionPass, and moving Cast(F16)
+// ahead of an external FP32 scale could overflow large inputs (e.g. 1e5 * 1e-5).
+// Closed Default FP16 regions absorb internal scales inside AttentionPrecisionPass.
+void AbsorbInputScales(Operation * op, const std::vector<Value> * outputs, const TensorDataContext * constants) {
+    const bool is_unmasked_fp16 = IsNamed(op, "pd_op.attention") && op->num_operands() == 3 &&
+                                  op->num_results() == 1 && ValueDtype(op->result(0)).isa<Float16Type>();
+    const bool is_masked_or_swin = (IsNamed(op, "pd_op.attention") && op->num_operands() == 4) ||
+                                   (IsNamed(op, "pd_op.swin_attention") && op->num_operands() == 5);
+    if (!is_unmasked_fp16 && !is_masked_or_swin) {
+        return;
+    }
     const char * names[] = {"q_scale","k_scale","v_scale"};
     for (uint32_t i = 0; i < 3; ++i) {
         const auto attr = op->attribute(names[i]);
@@ -1405,8 +1414,8 @@ void AbsorbMaskedInputScales(Operation * op, const std::vector<Value> * outputs,
         for (int depth = 0; depth < 2; ++depth) {
             if (!Private(input, outputs)) break;
             auto * producer = input.defining_op();
-            if (IsNamed(producer, "pd_op.transpose") && producer->num_operands() == 1 &&
-                producer->operand_source(0)) {
+            if (IsNamed(producer, "pd_op.transpose") && producer->GetParent() == op->GetParent() &&
+                producer->num_operands() == 1 && producer->operand_source(0)) {
                 consumer = producer;
                 slot     = 0;
                 input    = producer->operand_source(0);
@@ -1417,7 +1426,10 @@ void AbsorbMaskedInputScales(Operation * op, const std::vector<Value> * outputs,
         if (!Private(input, outputs)) continue;
         float scale = 1.0f;
         std::vector<Operation *> matched;
-        if (!MatchScale(&input,&scale,&matched,constants) || matched.size() != 1 || scale == 1.0f) continue;
+        if (!MatchScale(&input, &scale, &matched, constants) || matched.size() != 1 || scale == 1.0f ||
+            matched[0]->GetParent() != op->GetParent()) {
+            continue;
+        }
         // A nonunit attribute records this independent rounding stage. Leave
         // unit factors in SSA so another invocation cannot peel a second one.
         consumer->operand(slot).set_source(input);
@@ -1464,7 +1476,9 @@ void AttentionFusionPass::Run(Operation * op) {
             changed=true;break;
         }
     } while(changed);
-    for (auto & item : block) AbsorbMaskedInputScales(&item,outputs,constants);
+    for (auto & item : block) {
+        AbsorbInputScales(&item, outputs, constants);
+    }
     for (auto & item : block) DeclareNativeHeadMergeRoles(&item,constants);
 }
 std::unique_ptr<::pir::Pass> CreateAttentionFusionPass() { return std::make_unique<AttentionFusionPass>(); }

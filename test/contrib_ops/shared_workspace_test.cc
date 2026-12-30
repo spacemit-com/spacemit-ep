@@ -668,6 +668,160 @@ TEST(SharedRotaryWorkspace, UnspecifiedWorkerCapacityRetainsLegacyScalar) {
     CheckRotaryExternal<_Float16>(0);
 }
 
+template <typename T> auto RawBits(T value) {
+    if constexpr (sizeof(T) == sizeof(uint16_t)) {
+        uint16_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    } else {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    }
+}
+
+template <typename T>
+void CheckRotaryNonInterleaved(int64_t  B,
+                               int64_t  H,
+                               int64_t  S,
+                               int64_t  D,
+                               int64_t  R,
+                               bool     rank_four,
+                               int64_t  src_row_mult,
+                               int64_t  cache_pitch_extra,
+                               uint32_t workers) {
+    const int64_t half        = R / 2;
+    const int64_t cache_pitch = half + cache_pitch_extra;
+    int64_t       shape[4]{}, src_strides[4]{}, dst_strides[4]{};
+    int64_t       ndim      = rank_four ? 4 : 3;
+    int64_t       src_elems = 0, dst_elems = 0;
+    if (rank_four) {
+        shape[0]              = B;
+        shape[1]              = H;
+        shape[2]              = S;
+        shape[3]              = D;
+        const int64_t s_pitch = D * src_row_mult;
+        src_strides[3]        = 1;
+        src_strides[2]        = s_pitch;
+        src_strides[1]        = S * s_pitch;
+        src_strides[0]        = H * S * s_pitch;
+        dst_strides[3]        = 1;
+        dst_strides[2]        = D;
+        dst_strides[1]        = S * D;
+        dst_strides[0]        = H * S * D;
+        src_elems             = B * H * S * s_pitch;
+        dst_elems             = B * H * S * D;
+    } else {
+        const int64_t hd      = H * D;
+        const int64_t s_pitch = hd * src_row_mult;
+        shape[0]              = B;
+        shape[1]              = S;
+        shape[2]              = hd;
+        src_strides[2]        = 1;
+        src_strides[1]        = s_pitch;
+        src_strides[0]        = S * s_pitch;
+        dst_strides[2]        = 1;
+        dst_strides[1]        = hd;
+        dst_strides[0]        = S * hd;
+        src_elems             = B * S * s_pitch;
+        dst_elems             = B * S * hd;
+    }
+    int64_t cache_shape[]{ B, S, half }, cache_strides[]{ S * cache_pitch, cache_pitch, 1 };
+
+    std::vector<T> x(static_cast<size_t>(src_elems), T(-77.f));
+    std::vector<T> cos(static_cast<size_t>(B * S * cache_pitch), T(-99.f));
+    std::vector<T> sin(static_cast<size_t>(B * S * cache_pitch), T(-99.f));
+    std::vector<T> y(static_cast<size_t>(dst_elems) + 2, T(-999.f));
+
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t h = 0; h < H; ++h) {
+            for (int64_t s = 0; s < S; ++s) {
+                for (int64_t d = 0; d < D; ++d) {
+                    const int64_t off = rank_four ? b * src_strides[0] + h * src_strides[1] + s * src_strides[2] + d :
+                                                    b * src_strides[0] + s * src_strides[1] + h * D + d;
+                    x[static_cast<size_t>(off)] =
+                        T(float(int((b * 53 + h * 19 + s * 11 + d * 7) % 37) - 18) * 0.125f + (d % 3) * 0.007f);
+                }
+            }
+        }
+    }
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t s = 0; s < S; ++s) {
+            for (int64_t p = 0; p < half; ++p) {
+                const float angle                                       = float((b * S + s) * half + p) * 0.031f - 0.7f;
+                cos[static_cast<size_t>((b * S + s) * cache_pitch + p)] = T(std::cos(angle));
+                sin[static_cast<size_t>((b * S + s) * cache_pitch + p)] = T(std::sin(angle));
+            }
+        }
+    }
+
+    DLTensor          inputs[]{ ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), ndim, shape, src_strides),
+                                ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 3, cache_shape, cache_strides),
+                                ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 3, cache_shape, cache_strides) };
+    DLTensor          output = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), ndim, shape, dst_strides);
+    Owner             owner(workers);
+    const std::string attrs =
+        "num_heads=" + std::to_string(H) + ";interleaved=0;rotary_embedding_dim=" + std::to_string(R);
+    ASSERT_EQ(whole::RotaryEmbeddingPrepare(&owner.runtime, 0, inputs, 3, &output, 1, attrs.c_str()), 0);
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6001), 0);
+    const auto & site = *static_cast<workspace::Site<rotary::Context> *>(owner.slot);
+    EXPECT_EQ(site.header.worker_bytes, 0u);
+    ASSERT_NE(site.context.kernels->rotary_non_interleaved, nullptr);
+
+    inputs[0].data = x.data();
+    inputs[1].data = cos.data();
+    inputs[2].data = sin.data();
+    output.data    = y.data() + 1;
+
+    spert::Stream stream(spert::default_backend(), workers);
+    ASSERT_TRUE(stream.valid());
+    ASSERT_TRUE(LaunchWorkers(stream, workers, [&](spert::Context * worker) {
+        whole::RotaryEmbeddingForward(worker, owner.slot, inputs, 3, &output, 1);
+    }));
+
+    EXPECT_EQ(RawBits(y.front()), RawBits(T(-999.f)));
+    EXPECT_EQ(RawBits(y.back()), RawBits(T(-999.f)));
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t h = 0; h < H; ++h) {
+            for (int64_t s = 0; s < S; ++s) {
+                const int64_t src_base = rank_four ? b * src_strides[0] + h * src_strides[1] + s * src_strides[2] :
+                                                     b * src_strides[0] + s * src_strides[1] + h * D;
+                const int64_t dst_base = rank_four ? b * dst_strides[0] + h * dst_strides[1] + s * dst_strides[2] :
+                                                     b * dst_strides[0] + s * dst_strides[1] + h * D;
+                for (int64_t p = 0; p < half; ++p) {
+                    const float    c  = float(cos[static_cast<size_t>((b * S + s) * cache_pitch + p)]);
+                    const float    t  = float(sin[static_cast<size_t>((b * S + s) * cache_pitch + p)]);
+                    const float    a  = float(x[static_cast<size_t>(src_base + p)]);
+                    const float    z  = float(x[static_cast<size_t>(src_base + half + p)]);
+                    volatile float ac = float(T(a * c));
+                    volatile float zs = float(T(z * t));
+                    volatile float zc = float(T(z * c));
+                    volatile float as = float(T(a * t));
+                    ASSERT_EQ(RawBits(y[static_cast<size_t>(1 + dst_base + p)]), RawBits(T(ac - zs)));
+                    ASSERT_EQ(RawBits(y[static_cast<size_t>(1 + dst_base + half + p)]), RawBits(T(zc + as)));
+                }
+                for (int64_t d = R; d < D; ++d) {
+                    ASSERT_EQ(RawBits(y[static_cast<size_t>(1 + dst_base + d)]),
+                              RawBits(x[static_cast<size_t>(src_base + d)]));
+                }
+            }
+        }
+    }
+}
+
+TEST(SharedRotaryWorkspace, NonInterleavedZeroWorkspaceBitExactAcrossRanksAndStridedQkv) {
+    // Small asymmetric geometry S=5, H=3, D=10 with tail rotary=6 and pitched cache/input.
+    for (bool rank_four : { false, true }) {
+        CheckRotaryNonInterleaved<float>(2, 3, 5, 10, 6, rank_four, 3, 3, 4);
+        CheckRotaryNonInterleaved<_Float16>(2, 3, 5, 10, 6, rank_four, 3, 3, 4);
+    }
+    // Vision-transformer scale S=2304, H=16, D=72 rank-3 with 3*H*D QKV row pitch across 1/4/8 workers.
+    for (uint32_t workers : { 1u, 4u, 8u }) {
+        CheckRotaryNonInterleaved<float>(1, 16, 2304, 72, 72, /*rank_four=*/false, /*src_row_mult=*/3, 0, workers);
+        CheckRotaryNonInterleaved<_Float16>(1, 16, 2304, 72, 72, /*rank_four=*/false, /*src_row_mult=*/3, 0, workers);
+    }
+}
+
 TEST(SharedContribWorkspace, MultiOpSitesShareMaxSizedPoolWithFixedWorkerStride) {
     constexpr uint32_t workers      = 3;
     constexpr int64_t  kWorkspaceId = 6000;

@@ -743,6 +743,202 @@ TEST(DefaultTensorLayoutPlan, AttentionKeepsPitchedQkvSplitViews) {
     }
 }
 
+TEST(DefaultTensorLayoutPlan, QkvSplitReshapeRopeRank3AttentionIsZeroCopy) {
+    namespace fe        = cinn::tile_compiler;
+    constexpr int64_t S = 5, H = 3, D = 10, Half = 5, C = H * D;
+    const auto        f32 = core::dtype::kFloat32;
+    for (bool direct_split : { false, true }) {
+        SCOPED_TRACE(direct_split ? "direct_split_axis1_with_id_splits_and_kscale" : "transpose_split_axis0");
+        Builder b("vit_zero_copy_qkv_rope");
+        b.AddInput("x", { S, 3 * C }, f32);
+        b.AddInitializer("cos", { S, 1, D }, f32);
+        b.AddInitializer("sin", { S, 1, D }, f32);
+        b.AddInitializer("r_qkv", { 4 }, core::dtype::kInt64);
+        b.AddInitializer("r_out", { 2 }, core::dtype::kInt64);
+        if (direct_split) {
+            b.AddInitializer("attn_scale", {}, f32);
+        }
+        b.AddTensor("qkv", { S, 3 * C }, f32);
+        b.AddNode("relu", "Relu", { "x" }, { "qkv" });
+        b.AddTensor("qkv4", { S, 3, H, D }, f32);
+        b.AddNode("r1", "Reshape", { "qkv", "r_qkv" }, { "qkv4" });
+        if (direct_split) {
+            for (const auto * n : { "q0", "k0", "v0" }) {
+                b.AddTensor(n, { S, 1, H, D }, f32);
+            }
+            auto & sp = b.AddNode("sp", "Split", { "qkv4" }, { "q0", "k0", "v0" });
+            sp.AddAttribute("axis", 1);
+            sp.AddAttribute("split", Dims{ 1, 1, 1 });
+            for (const auto * n : { "q", "k" }) {
+                b.AddTensor(std::string(n) + "0_t", { 1, S, H, D }, f32);
+                b.AddNode(std::string("tr_") + n + "0", "Transpose", { std::string(n) + "0" },
+                          { std::string(n) + "0_t" })
+                    .AddAttribute("perm", Dims{ 1, 0, 2, 3 });
+                b.AddTensor(n, { S, H, D }, f32);
+                b.AddNode(std::string("sq_") + n, "Squeeze", { std::string(n) + "0_t" }, { n })
+                    .AddAttribute("axes", Dims{ 0 });
+            }
+            b.AddTensor("v", { S, H, D }, f32);
+            b.AddNode("sq_v", "Squeeze", { "v0" }, { "v" }).AddAttribute("axes", Dims{ 1 });
+        } else {
+            b.AddTensor("qkv_t", { 3, S, H, D }, f32);
+            b.AddNode("t1", "Transpose", { "qkv4" }, { "qkv_t" }).AddAttribute("perm", Dims{ 1, 0, 2, 3 });
+            for (const auto * n : { "q0", "k0", "v0" }) {
+                b.AddTensor(n, { 1, S, H, D }, f32);
+            }
+            auto & sp = b.AddNode("sp", "Split", { "qkv_t" }, { "q0", "k0", "v0" });
+            sp.AddAttribute("axis", 0);
+            sp.AddAttribute("split", Dims{ 1, 1, 1 });
+            for (const auto * n : { "q", "k", "v" }) {
+                b.AddTensor(n, { S, H, D }, f32);
+                b.AddNode(std::string("sq_") + n, "Squeeze", { std::string(n) + "0" }, { n })
+                    .AddAttribute("axes", Dims{ 0 });
+            }
+        }
+        const auto add_rope = [&](const std::string & pfx, const std::string & in, const std::string & out) {
+            b.AddTensor(pfx + "_lo", { S, H, Half }, f32);
+            b.AddTensor(pfx + "_hi", { S, H, Half }, f32);
+            auto & rsp = b.AddNode(pfx + "_sp", "Split", { in }, { pfx + "_lo", pfx + "_hi" });
+            rsp.AddAttribute("axis", 2);
+            rsp.AddAttribute("split", Dims{ Half, Half });
+            b.AddTensor(pfx + "_nhi", { S, H, Half }, f32);
+            b.AddNode(pfx + "_neg", "Neg", { pfx + "_hi" }, { pfx + "_nhi" });
+            b.AddTensor(pfx + "_rot", { S, H, D }, f32);
+            b.AddNode(pfx + "_cat", "Concat", { pfx + "_nhi", pfx + "_lo" }, { pfx + "_rot" }).AddAttribute("axis", 2);
+            b.AddTensor(pfx + "_mc", { S, H, D }, f32);
+            b.AddTensor(pfx + "_ms", { S, H, D }, f32);
+            b.AddNode(pfx + "_mulc", "Mul", { in, "cos" }, { pfx + "_mc" });
+            b.AddNode(pfx + "_muls", "Mul", { pfx + "_rot", "sin" }, { pfx + "_ms" });
+            b.AddTensor(out, { S, H, D }, f32);
+            b.AddNode(pfx + "_add", "Add", { pfx + "_mc", pfx + "_ms" }, { out });
+        };
+        add_rope("q", "q", "qr");
+        add_rope("k", "k", "kr");
+        if (direct_split) {
+            b.AddTensor("qt", { H, S, D }, f32);
+            b.AddNode("tr_q", "Transpose", { "qr" }, { "qt" }).AddAttribute("perm", Dims{ 1, 0, 2 });
+            b.AddTensor("qu", { 1, H, S, D }, f32);
+            b.AddNode("unsq_q", "Unsqueeze", { "qt" }, { "qu" }).AddAttribute("axes", Dims{ 0 });
+            b.AddTensor("q_id", { 1, H, S, D }, f32);
+            auto & s1 = b.AddNode("sp_q", "Split", { "qu" }, { "q_id" });
+            s1.AddAttribute("axis", 2);
+            s1.AddAttribute("split", Dims{ S });
+            b.AddTensor("q_sc", { 1, H, S, D }, f32);
+            b.AddNode("mul_q", "Mul", { "q_id", "attn_scale" }, { "q_sc" });
+
+            b.AddTensor("ku", { 1, S, H, D }, f32);
+            b.AddNode("unsq_k", "Unsqueeze", { "kr" }, { "ku" }).AddAttribute("axes", Dims{ 0 });
+            b.AddTensor("k_id", { 1, S, H, D }, f32);
+            auto & s2 = b.AddNode("sp_k", "Split", { "ku" }, { "k_id" });
+            s2.AddAttribute("axis", 1);
+            s2.AddAttribute("split", Dims{ S });
+            b.AddTensor("k_sc", { 1, S, H, D }, f32);
+            b.AddNode("mul_k", "Mul", { "k_id", "attn_scale" }, { "k_sc" });
+            b.AddTensor("kt", { 1, H, D, S }, f32);
+            b.AddNode("tr_k", "Transpose", { "k_sc" }, { "kt" }).AddAttribute("perm", Dims{ 0, 2, 3, 1 });
+
+            b.AddTensor("vt", { H, S, D }, f32);
+            b.AddNode("tr_v", "Transpose", { "v" }, { "vt" }).AddAttribute("perm", Dims{ 1, 0, 2 });
+            b.AddTensor("vu", { 1, H, S, D }, f32);
+            b.AddNode("unsq_v", "Unsqueeze", { "vt" }, { "vu" }).AddAttribute("axes", Dims{ 0 });
+            b.AddTensor("v_id", { 1, H, S, D }, f32);
+            auto & s3 = b.AddNode("sp_v", "Split", { "vu" }, { "v_id" });
+            s3.AddAttribute("axis", 2);
+            s3.AddAttribute("split", Dims{ S });
+
+            b.AddTensor("scores", { 1, H, S, S }, f32);
+            b.AddNode("qk_mm", "MatMul", { "q_sc", "kt" }, { "scores" });
+            b.AddTensor("probs", { 1, H, S, S }, f32);
+            b.AddNode("sm", "Softmax", { "scores" }, { "probs" }).AddAttribute("axis", -1);
+            b.AddTensor("ctx", { 1, H, S, D }, f32);
+            b.AddNode("pv_mm", "MatMul", { "probs", "v_id" }, { "ctx" });
+        } else {
+            for (const auto & [src, dst] : std::vector<std::pair<std::string, std::string>>{
+                     { "qr", "q4" },
+                     { "kr", "k4" },
+                     { "v",  "v4" }
+            }) {
+                b.AddTensor(dst + "_t", { H, S, D }, f32);
+                b.AddNode(dst + "_t", "Transpose", { src }, { dst + "_t" }).AddAttribute("perm", Dims{ 1, 0, 2 });
+                b.AddTensor(dst, { 1, H, S, D }, f32);
+                b.AddNode(dst, "Unsqueeze", { dst + "_t" }, { dst }).AddAttribute("axes", Dims{ 0 });
+            }
+            b.AddTensor("ctx", { 1, H, S, D }, f32);
+            b.AddNode("attn", "Attention", { "q4", "k4", "v4" }, { "ctx" })
+                .AddAttribute("q_num_heads", static_cast<int>(H));
+        }
+        b.AddTensor("ctx_t", { 1, S, H, D }, f32);
+        b.AddNode("ctx_t", "Transpose", { "ctx" }, { "ctx_t" }).AddAttribute("perm", Dims{ 0, 2, 1, 3 });
+        b.AddOutput("y", { S, C }, f32);
+        b.AddNode("out_r", "Reshape", { "ctx_t", "r_out" }, { "y" });
+
+        std::vector<float>   cos_vals(S * D, 0.8f), sin_vals(S * D, 0.6f), scale_val{ 0.35f };
+        std::vector<int64_t> r_qkv{ S, 3, H, D }, r_out{ S, C };
+        const auto           to_bytes = [](const auto & vec) {
+            std::vector<uint8_t> out(vec.size() * sizeof(vec[0]));
+            std::memcpy(out.data(), vec.data(), out.size());
+            return out;
+        };
+        std::unordered_map<std::string, std::vector<uint8_t>> inits{
+            { "cos",   to_bytes(cos_vals) },
+            { "sin",   to_bytes(sin_vals) },
+            { "r_qkv", to_bytes(r_qkv)    },
+            { "r_out", to_bytes(r_out)    }
+        };
+        if (direct_split) {
+            inits["attn_scale"] = to_bytes(scale_val);
+        }
+        auto graph = b.Build();
+        auto g     = fe::SpineGraphImporter::ImportForAnalysis(*graph, inits);
+        fe::FrontendOptimizer::Optimize(g);
+        operator_impl::TensorLayoutPlan plan;
+        plan.Analyze(g);
+        std::vector<operator_impl::TensorLayoutPlan::Resolved> resolved;
+        plan.Resolve(resolved);
+
+        int                    splits = 0, ropes = 0, attns = 0, transposes = 0, muls = 0;
+        const pir::Operation * split_op = nullptr;
+        for (auto & op : *g.program->block()) {
+            if (op.name() == "pd_op.split") {
+                ++splits;
+                split_op = &op;
+                EXPECT_TRUE(plan.AliasOnly(&op));
+            } else if (op.name() == "pd_op.reshape") {
+                EXPECT_TRUE(plan.AliasOnly(&op));
+            } else if (op.name() == "pd_op.rotary_embedding") {
+                ++ropes;
+            } else if (op.name() == "pd_op.attention") {
+                ++attns;
+                EXPECT_EQ(pir::ValueDims(op.result(0)), (Dims{ 1, S, C }));
+            } else if (op.name() == "pd_op.transpose" || op.name() == "pd_op.permute_single_axis") {
+                ++transposes;
+            } else if (op.name() == "pd_op.multiply") {
+                ++muls;
+            }
+        }
+        ASSERT_NE(split_op, nullptr);
+        EXPECT_EQ(splits, 1);
+        EXPECT_EQ(ropes, 2);
+        EXPECT_EQ(attns, 1);
+        EXPECT_EQ(transposes, 0);
+        // On FP32 3-input Attention, pre-transpose K Mul stays in FP32 ahead of Cast(F32->F16)
+        // so AttentionPrecisionPass never hoists Cast(F16) across an FP32 scalar Multiply.
+        EXPECT_EQ(muls, direct_split ? 1 : 0);
+        // Verify each Split output has exact 3*H*D*elem_bytes row pitch (zero-copy column slice).
+        const int64_t elem_bytes = pir::ValueDtype(split_op->result(0)).isa<pir::Float16Type>() ? 2 : 4;
+        const auto &  all_values = plan.Values();
+        for (uint32_t r = 0; r < 3; ++r) {
+            const auto it = std::find(all_values.begin(), all_values.end(), split_op->result(r));
+            ASSERT_NE(it, all_values.end());
+            const auto & res = resolved[static_cast<size_t>(it - all_values.begin())];
+            ASSERT_EQ(res.layout.strides.size(), 2u);
+            EXPECT_EQ(res.layout.strides[0], 3 * C * elem_bytes);
+            EXPECT_EQ(res.layout.strides[1], elem_bytes);
+            EXPECT_EQ(res.offset, int64_t(r) * C * elem_bytes);
+        }
+    }
+}
+
 TEST(DefaultTensorLayoutPlan, SplitConcatAndReshapeAliasingPreserveLogicalSemantics) {
     // 1. Dynamic Concat places producers directly into rebound caller output.
     {
@@ -1340,6 +1536,215 @@ TEST(SharedAttentionWorkspace, DefaultBorrowsPlannedScratchWithoutAWorkerContext
     EXPECT_TRUE(std::all_of(scratch + 64 + dispatch->WorkspaceBytes(), scratch + 128 + dispatch->WorkspaceBytes(),
                             [](auto val) { return val == 0xa5; }));
     spert::Free(scratch);
+}
+
+TEST(SharedRotaryWorkspace, DefaultDispatchZeroWorkspaceForNonInterleavedAndTcmOrFallbackForInterleaved) {
+    const auto float_bits = [](float v) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return bits;
+    };
+    constexpr int64_t  B = 1, H = 3, S = 5, D = 10, Half = 5;
+    int64_t            x_dims[]{ B, S, H * D }, x_strides[]{ S * H * D, H * D, 1 };
+    int64_t            c_dims[]{ B, S, Half }, c_strides[]{ S * Half, Half, 1 };
+    std::vector<float> x(B * S * H * D), cos_v(B * S * Half), sin_v(B * S * Half), y(B * S * H * D, -999.f);
+    for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = float(int(i % 23) - 11) * 0.125f;
+    }
+    for (size_t i = 0; i < cos_v.size(); ++i) {
+        cos_v[i] = std::cos(float(i) * 0.17f);
+        sin_v[i] = std::sin(float(i) * 0.17f);
+    }
+    DLTensor views[]{ core::MakeTensor(x.data(), core::dtype::kFloat32, 3, x_dims, x_strides),
+                      core::MakeTensor(cos_v.data(), core::dtype::kFloat32, 3, c_dims, c_strides),
+                      core::MakeTensor(sin_v.data(), core::dtype::kFloat32, 3, c_dims, c_strides),
+                      core::MakeTensor(y.data(), core::dtype::kFloat32, 3, x_dims, x_strides) };
+    const operator_impl::SpineTensorInfo x_spec{
+        core::dtype::kFloat32, { B, S, H * D }
+    };
+    const operator_impl::SpineTensorInfo c_spec{
+        core::dtype::kFloat32, { B, S, Half }
+    };
+    const std::vector<operator_impl::SpineTensorInfo> specs{ x_spec, c_spec, c_spec };
+
+    // 1. interleaved=0: zero external workspace required, works with workspace=nullptr and context=nullptr.
+    {
+        PirItems                ops;
+        const pir::AttributeMap attrs{
+            { "num_heads",            ops.builder.int64_attr(H) },
+            { "interleaved",          ops.builder.int64_attr(0) },
+            { "rotary_embedding_dim", ops.builder.int64_attr(D) }
+        };
+        auto item = ops.Wire("pd_op.rotary_embedding", { &views[0], &views[1], &views[2] }, { &views[3] }, {}, attrs);
+        operator_impl::NativeKernelOptions options;
+        options.workers = 3;
+        auto dispatch   = operator_impl::CreateRotaryEmbeddingDispatch(*item, specs, x_spec, options);
+        dispatch->ReDispatch(*item, specs, x_spec, options);
+        EXPECT_EQ(dispatch->WorkspaceBytes(), 0u);
+        std::fill(y.begin(), y.end(), -999.f);
+        for (int64_t w = 0; w < 3; ++w) {
+            dispatch->Run(item->GetInputs(), item->GetOutputs(), nullptr, w, 3, nullptr);
+        }
+        for (int64_t s = 0; s < S; ++s) {
+            for (int64_t h = 0; h < H; ++h) {
+                for (int64_t p = 0; p < Half; ++p) {
+                    const int64_t  base = (s * H + h) * D;
+                    const float    c = cos_v[s * Half + p], t = sin_v[s * Half + p];
+                    volatile float ac = x[base + p] * c, zs = x[base + Half + p] * t;
+                    volatile float zc = x[base + Half + p] * c, as = x[base + p] * t;
+                    EXPECT_EQ(float_bits(y[base + p]), float_bits(ac - zs));
+                    EXPECT_EQ(float_bits(y[base + Half + p]), float_bits(zc + as));
+                }
+            }
+        }
+    }
+
+    // 2. interleaved=1: external workspace fallback when context==nullptr, AND genuine TCM hit with workspace==nullptr.
+    {
+        PirItems                ops;
+        const pir::AttributeMap attrs{
+            { "num_heads",            ops.builder.int64_attr(H) },
+            { "interleaved",          ops.builder.int64_attr(1) },
+            { "rotary_embedding_dim", ops.builder.int64_attr(D) }
+        };
+        auto item = ops.Wire("pd_op.rotary_embedding", { &views[0], &views[1], &views[2] }, { &views[3] }, {}, attrs);
+        operator_impl::NativeKernelOptions options;
+        options.workers = 3;
+        auto dispatch   = operator_impl::CreateRotaryEmbeddingDispatch(*item, specs, x_spec, options);
+        dispatch->ReDispatch(*item, specs, x_spec, options);
+        const size_t ws_bytes = dispatch->WorkspaceBytes();
+        ASSERT_GT(ws_bytes, 0u);
+
+        // 2a. Missing context + null external workspace must fail.
+        EXPECT_THROW(dispatch->Run(item->GetInputs(), item->GetOutputs(), nullptr, 0, 3, nullptr), std::exception);
+
+        // 2b. Missing context (empty TCM) falls back cleanly to external workspace and preserves 64B guards.
+        auto * scratch = static_cast<uint8_t *>(spert::Alloc(ws_bytes + 128));
+        ASSERT_NE(scratch, nullptr);
+        std::memset(scratch, 0xa5, ws_bytes + 128);
+        std::fill(y.begin(), y.end(), -999.f);
+        for (int64_t w = 0; w < 3; ++w) {
+            dispatch->Run(item->GetInputs(), item->GetOutputs(), scratch + 64, w, 3, nullptr);
+        }
+        EXPECT_TRUE(std::all_of(scratch, scratch + 64, [](uint8_t v) { return v == 0xa5; }));
+        EXPECT_TRUE(std::any_of(scratch + 64, scratch + 64 + ws_bytes, [](uint8_t v) { return v != 0xa5; }));
+        EXPECT_TRUE(
+            std::all_of(scratch + 64 + ws_bytes, scratch + 128 + ws_bytes, [](uint8_t v) { return v == 0xa5; }));
+        const std::vector<float> ref = y;
+        spert::Free(scratch);
+
+        // 2c. Genuine TCM hit: pass workspace=nullptr and verify worker shared_buffer() is actually written.
+        const size_t tcm_bytes = spert::backend_info(spert::default_backend()).shared_mem_size;
+        if (tcm_bytes >= ws_bytes + 64) {
+            std::fill(y.begin(), y.end(), -999.f);
+            std::atomic<int> tcm_touched{ 0 };
+            spert::Stream    stream(spert::default_backend(), 3);
+            ASSERT_TRUE(stream.valid());
+            auto future = stream.launch(spert::Grid{ 3 }, [&](spert::Context * ctx) {
+                const auto shared = ctx->shared_buffer();
+                ASSERT_NE(shared.data, nullptr);
+                ASSERT_GE(shared.size, ws_bytes + 64);
+                auto * const tcm_ptr    = static_cast<uint8_t *>(shared.data);
+                const size_t probe_size = std::min(shared.size, ws_bytes + 128);
+                std::memset(tcm_ptr, 0xa5, probe_size);
+                dispatch->Run(item->GetInputs(), item->GetOutputs(), /*workspace=*/nullptr,
+                              static_cast<int64_t>(ctx->program_id(0)), 3, ctx);
+                if (std::any_of(tcm_ptr, tcm_ptr + probe_size, [](uint8_t v) { return v != 0xa5; })) {
+                    tcm_touched.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+            ASSERT_TRUE(future.valid());
+            ASSERT_EQ(future.sync(), spert::Status::Ok);
+            EXPECT_EQ(tcm_touched.load(), 3);
+            ASSERT_EQ(y.size(), ref.size());
+            for (size_t i = 0; i < y.size(); ++i) {
+                EXPECT_EQ(float_bits(y[i]), float_bits(ref[i])) << i;
+            }
+        }
+    }
+
+    // 3. interleaved=1 with non-null spert::Context whose TCM is strictly too small for 1 row:
+    //    must reject TCM (throw on workspace=nullptr) and fall back to external workspace without touching TCM.
+    const size_t tcm_bytes = spert::backend_info(spert::default_backend()).shared_mem_size;
+    if (tcm_bytes > 0 && tcm_bytes <= 8u * 1024u * 1024u) {
+        const int64_t      big_half = static_cast<int64_t>(tcm_bytes / (5 * sizeof(float))) + 64;
+        const int64_t      big_d    = 2 * big_half;
+        int64_t            bx_dims[]{ 1, 1, big_d }, bx_strides[]{ big_d, big_d, 1 };
+        int64_t            bc_dims[]{ 1, 1, big_half }, bc_strides[]{ big_half, big_half, 1 };
+        std::vector<float> bx(big_d), bcos(big_half), bsin(big_half), by(big_d, -999.f);
+        for (int64_t i = 0; i < big_d; ++i) {
+            bx[i] = float(int(i % 29) - 14) * 0.0625f;
+        }
+        for (int64_t p = 0; p < big_half; ++p) {
+            bcos[p] = std::cos(float(p % 64) * 0.05f);
+            bsin[p] = std::sin(float(p % 64) * 0.05f);
+        }
+        DLTensor bviews[]{ core::MakeTensor(bx.data(), core::dtype::kFloat32, 3, bx_dims, bx_strides),
+                           core::MakeTensor(bcos.data(), core::dtype::kFloat32, 3, bc_dims, bc_strides),
+                           core::MakeTensor(bsin.data(), core::dtype::kFloat32, 3, bc_dims, bc_strides),
+                           core::MakeTensor(by.data(), core::dtype::kFloat32, 3, bx_dims, bx_strides) };
+        const operator_impl::SpineTensorInfo bx_spec{
+            core::dtype::kFloat32, { 1, 1, big_d }
+        };
+        const operator_impl::SpineTensorInfo bc_spec{
+            core::dtype::kFloat32, { 1, 1, big_half }
+        };
+        const std::vector<operator_impl::SpineTensorInfo> bspecs{ bx_spec, bc_spec, bc_spec };
+        PirItems                                          ops;
+        const pir::AttributeMap                           attrs{
+                                      { "num_heads",            ops.builder.int64_attr(1)     },
+                                      { "interleaved",          ops.builder.int64_attr(1)     },
+                                      { "rotary_embedding_dim", ops.builder.int64_attr(big_d) }
+        };
+        auto item =
+            ops.Wire("pd_op.rotary_embedding", { &bviews[0], &bviews[1], &bviews[2] }, { &bviews[3] }, {}, attrs);
+        operator_impl::NativeKernelOptions options;
+        options.workers = 1;
+        auto dispatch   = operator_impl::CreateRotaryEmbeddingDispatch(*item, bspecs, bx_spec, options);
+        dispatch->ReDispatch(*item, bspecs, bx_spec, options);
+        const size_t ws_bytes = dispatch->WorkspaceBytes();
+        ASSERT_GT(ws_bytes, tcm_bytes);
+
+        auto * scratch = static_cast<uint8_t *>(spert::Alloc(ws_bytes + 128));
+        ASSERT_NE(scratch, nullptr);
+        std::memset(scratch, 0xa5, ws_bytes + 128);
+
+        bool          null_threw    = false;
+        bool          tcm_untouched = false;
+        spert::Stream stream(spert::default_backend(), 1);
+        ASSERT_TRUE(stream.valid());
+        auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context * ctx) {
+            const auto shared = ctx->shared_buffer();
+            ASSERT_LT(shared.size, ws_bytes);
+            if (shared.data && shared.size > 0) {
+                std::memset(shared.data, 0x5a, shared.size);
+            }
+            try {
+                dispatch->Run(item->GetInputs(), item->GetOutputs(), /*workspace=*/nullptr, 0, 1, ctx);
+            } catch (const std::exception &) {
+                null_threw = true;
+            }
+            dispatch->Run(item->GetInputs(), item->GetOutputs(), scratch + 64, 0, 1, ctx);
+            const auto * tcm_ptr = static_cast<const uint8_t *>(shared.data);
+            tcm_untouched =
+                !tcm_ptr || std::all_of(tcm_ptr, tcm_ptr + shared.size, [](uint8_t v) { return v == 0x5a; });
+        });
+        ASSERT_TRUE(future.valid());
+        ASSERT_EQ(future.sync(), spert::Status::Ok);
+        EXPECT_TRUE(null_threw);
+        EXPECT_TRUE(tcm_untouched);
+        EXPECT_TRUE(std::all_of(scratch, scratch + 64, [](uint8_t v) { return v == 0xa5; }));
+        EXPECT_TRUE(std::any_of(scratch + 64, scratch + 64 + ws_bytes, [](uint8_t v) { return v != 0xa5; }));
+        EXPECT_TRUE(
+            std::all_of(scratch + 64 + ws_bytes, scratch + 128 + ws_bytes, [](uint8_t v) { return v == 0xa5; }));
+        for (int64_t p = 0; p < big_half; ++p) {
+            volatile float ac = bx[2 * p] * bcos[p], zs = bx[2 * p + 1] * bsin[p];
+            volatile float zc = bx[2 * p + 1] * bcos[p], as = bx[2 * p] * bsin[p];
+            ASSERT_EQ(float_bits(by[2 * p]), float_bits(ac - zs)) << p;
+            ASSERT_EQ(float_bits(by[2 * p + 1]), float_bits(zc + as)) << p;
+        }
+        spert::Free(scratch);
+    }
 }
 
 TEST(BinaryBroadcastSchedule, KeepsBroadcastColumnPairsWithinWorkers) {

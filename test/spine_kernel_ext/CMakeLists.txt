@@ -40,6 +40,7 @@ set(SPINE_KERNEL_EXT_TEST_SRCS
     spe_permute_test.cc
     spe_reduce_quantize_test.cc
     spe_resize_nd_test.cc
+    spe_rotary_embedding_test.cc
     spe_where_test.cc)
 if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
   list(

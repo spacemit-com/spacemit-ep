@@ -1092,6 +1092,349 @@ TEST(OperatorAttentionDynamic, ResolvedGeometryUpdatesTheExistingDispatch) {
     }
 }
 
+TEST(OperatorAttentionPrecision, ExternalFp32ScaleBeforeUnmaskedAttentionAvoidsFp16Overflow) {
+    // Regression: Q = K = 0, V = 100000.0f, V_scaled = V * 1e-5f -> 3-input
+    // FP32 Attention lowered by AttentionPrecisionPass (dense_accuracy_level=1).
+    // If AbsorbInputScales or AttentionPrecisionPass moved Cast(F32->F16)
+    // ahead of Mul(1e-5), Cast(100000) would overflow FP16 to +Inf instead of
+    // computing 100000 * 1e-5 = 1.0 first.
+    constexpr int64_t B = 1, H = 2, S = 4, D = 8;
+    const size_t      n = static_cast<size_t>(B * H * S * D);
+
+    // 1. Native 3-input FP32 Attention consuming V * 1e-5 directly.
+    {
+        const Dims   shape{ B, H, S, D };
+        GraphBuilder builder("ext_fp32_scale_native_attn");
+        TensorMap    initializers;
+        builder.AddInput("q", shape, core::dtype::kFloat32);
+        builder.AddInput("k", shape, core::dtype::kFloat32);
+        builder.AddInput("v", shape, core::dtype::kFloat32);
+        AddInitializer(builder, initializers, "v_scale", core::dtype::kFloat32, {}, { 1e-5 });
+        builder.AddTensor("v_scaled", shape, core::dtype::kFloat32);
+        builder.AddNode("v_mul", "Mul", { "v", "v_scale" }, { "v_scaled" });
+        builder.AddOutput("y", shape, core::dtype::kFloat32);
+        builder.AddNode("attn", "Attention", { "q", "k", "v_scaled" }, { "y" })
+            .AddAttribute("q_num_heads", static_cast<int>(H));
+
+        TensorMap inputs{
+            { "q", MakeTensor(core::dtype::kFloat32, shape, std::vector<double>(n, 0.0))      },
+            { "k", MakeTensor(core::dtype::kFloat32, shape, std::vector<double>(n, 0.0))      },
+            { "v", MakeTensor(core::dtype::kFloat32, shape, std::vector<double>(n, 100000.0)) },
+        };
+        const auto actual = RunGraph(builder.Build(), inputs, initializers, 2, "attention");
+        const auto vals   = Values(actual.at("y"));
+        ASSERT_EQ(vals.size(), n);
+        for (double v : vals) {
+            ASSERT_TRUE(std::isfinite(v));
+            EXPECT_NEAR(v, 1.0, 5e-3);
+        }
+    }
+
+    // 2. Decomposed MatMul->Softmax->MatMul where Mul(1e-5) precedes Transpose
+    //    on V (matching the exact pre-transpose Mul path hit by AbsorbInputScales).
+    {
+        const Dims   bhsd{ B, H, S, D }, bshd{ B, S, H, D };
+        GraphBuilder builder("ext_fp32_scale_pre_transpose_v");
+        TensorMap    initializers;
+        builder.AddInput("q", bhsd, core::dtype::kFloat32);
+        builder.AddInput("k", bhsd, core::dtype::kFloat32);
+        builder.AddInput("v", bshd, core::dtype::kFloat32);
+        AddInitializer(builder, initializers, "v_scale", core::dtype::kFloat32, {}, { 1e-5 });
+        builder.AddTensor("v_scaled", bshd, core::dtype::kFloat32);
+        builder.AddNode("v_mul", "Mul", { "v", "v_scale" }, { "v_scaled" });
+        builder.AddTensor("v_head", bhsd, core::dtype::kFloat32);
+        builder.AddNode("tr_v", "Transpose", { "v_scaled" }, { "v_head" }).AddAttribute("perm", Dims{ 0, 2, 1, 3 });
+        builder.AddTensor("kt", { B, H, D, S }, core::dtype::kFloat32);
+        builder.AddNode("tr_k", "Transpose", { "k" }, { "kt" }).AddAttribute("perm", Dims{ 0, 1, 3, 2 });
+        builder.AddTensor("scores", { B, H, S, S }, core::dtype::kFloat32);
+        builder.AddNode("qk", "MatMul", { "q", "kt" }, { "scores" });
+        builder.AddTensor("prob", { B, H, S, S }, core::dtype::kFloat32);
+        builder.AddNode("sm", "Softmax", { "scores" }, { "prob" }).AddAttribute("axis", -1);
+        builder.AddOutput("y", bhsd, core::dtype::kFloat32);
+        builder.AddNode("pv", "MatMul", { "prob", "v_head" }, { "y" });
+
+        TensorMap inputs{
+            { "q", MakeTensor(core::dtype::kFloat32, bhsd, std::vector<double>(n, 0.0))      },
+            { "k", MakeTensor(core::dtype::kFloat32, bhsd, std::vector<double>(n, 0.0))      },
+            { "v", MakeTensor(core::dtype::kFloat32, bshd, std::vector<double>(n, 100000.0)) },
+        };
+        const auto actual = RunGraph(builder.Build(), inputs, initializers, 2, "attention");
+        const auto vals   = Values(actual.at("y"));
+        ASSERT_EQ(vals.size(), n);
+        for (double v : vals) {
+            ASSERT_TRUE(std::isfinite(v));
+            EXPECT_NEAR(v, 1.0, 5e-3);
+        }
+    }
+}
+
+TEST(OperatorAttentionLayout, FormBPitchedQkvSplitRopeAndAttentionMatchesReference) {
+    // End-to-end execution of the real Qwen3-VL / Qwen3.5 ViT attention pattern:
+    //   QKV[S, 3*H*D] -> Reshape([S, 3, H, D]) -> Split(axis=1) ->
+    //     Q/K: Transpose([1,0,2,3]) -> Squeeze(0) -> half-rotate RoPE -> head layout + Mul_4 / Mul_5
+    //     V:   Squeeze(1) -> Transpose([1,0,2]) -> Unsqueeze(0)
+    //   -> MatMul -> Softmax -> MatMul -> Transpose([0,2,1,3]) -> Reshape([S, H*D])
+    // Tested across FP16, FP32 (level 0 & 1), and dynq (INT8->FP16 QKV + D=72
+    // non-multiple-of-32 pitched V + FP16 RoPE + k_scale + FP16 DQL OutProj).
+    struct Case {
+        const char * name;
+        DType        dtype;
+        bool         dynq;
+        int64_t      S, H, D;
+        int64_t      accuracy_level;
+    };
+
+    const std::vector<Case> cases{
+        { "fp16_nonuniform",   core::dtype::kFloat16, false, 7,  3, 10, 1 },
+        { "fp32_level0",       core::dtype::kFloat32, false, 7,  3, 10, 0 },
+        { "fp32_level1",       core::dtype::kFloat32, false, 7,  3, 10, 1 },
+        { "dynq_d72_pitchedv", core::dtype::kFloat32, true,  16, 2, 72, 1 },
+    };
+
+    for (const auto & tc : cases) {
+        SCOPED_TRACE(tc.name);
+        const int64_t S = tc.S, H = tc.H, D = tc.D, Half = D / 2, C = H * D;
+        const float   scale = 1.0f / std::sqrt(std::sqrt(static_cast<float>(D)));
+
+        GraphBuilder b(std::string("form_b_") + tc.name);
+        TensorMap    inits;
+
+        AddInitializer(b, inits, "r_qkv", core::dtype::kInt64, { 4 }, { double(S), 3.0, double(H), double(D) });
+        AddInitializer(b, inits, "r_out", core::dtype::kInt64, { 2 }, { double(S), double(C) });
+        AddInitializer(b, inits, "s0", core::dtype::kInt64, { 1 }, { 0 });
+        AddInitializer(b, inits, "s1", core::dtype::kInt64, { 1 }, { double(Half) });
+        AddInitializer(b, inits, "s2", core::dtype::kInt64, { 1 }, { double(D) });
+        AddInitializer(b, inits, "ax2", core::dtype::kInt64, { 1 }, { 2 });
+        AddInitializer(b, inits, "neg1", tc.dtype, {}, { -1.0 });
+        AddInitializer(b, inits, "attn_scale", tc.dtype, {}, { double(scale) });
+
+        std::vector<double> cos_full(static_cast<size_t>(S * D));
+        std::vector<double> sin_full(static_cast<size_t>(S * D));
+        for (int64_t s = 0; s < S; ++s) {
+            for (int64_t p = 0; p < Half; ++p) {
+                const double theta         = (s * 0.23 + p * 0.17);
+                cos_full[s * D + p]        = std::cos(theta);
+                cos_full[s * D + Half + p] = std::cos(theta);
+                sin_full[s * D + p]        = std::sin(theta);
+                sin_full[s * D + Half + p] = std::sin(theta);
+            }
+        }
+        AddInitializer(b, inits, "cos", tc.dtype, { S, 1, D }, cos_full);
+        AddInitializer(b, inits, "sin", tc.dtype, { S, 1, D }, sin_full);
+
+        std::vector<double> qkv_ref(static_cast<size_t>(S * 3 * C));
+        TensorMap           inputs;
+        if (tc.dynq) {
+            b.AddInput("x", { S, C }, core::dtype::kFloat32);
+            std::vector<double> x_vals(static_cast<size_t>(S * C));
+            for (size_t i = 0; i < x_vals.size(); ++i) {
+                x_vals[i] = (static_cast<int>((i * 19 + i / 7) % 41) - 20) * 0.05;
+            }
+            inputs.emplace("x", MakeTensor(core::dtype::kFloat32, { S, C }, x_vals));
+
+            std::vector<double> w_qkv(static_cast<size_t>(C * 3 * C));
+            std::vector<double> s_qkv(static_cast<size_t>(3 * C));
+            std::vector<double> z_qkv(static_cast<size_t>(3 * C), 0.0);
+            std::vector<double> b_qkv(static_cast<size_t>(3 * C));
+            for (size_t i = 0; i < w_qkv.size(); ++i) {
+                w_qkv[i] = static_cast<double>(static_cast<int>((i * 11 + i / 17) % 25) - 12);
+            }
+            for (int64_t j = 0; j < 3 * C; ++j) {
+                s_qkv[j] = 0.002 + static_cast<double>(j % 7) * 0.0003;
+                b_qkv[j] = (static_cast<int>(j % 13) - 6) * 0.04;
+            }
+            AddInitializer(b, inits, "w_qkv", core::dtype::kInt8, { C, 3 * C }, w_qkv);
+            AddInitializer(b, inits, "s_qkv", core::dtype::kFloat32, { 3 * C }, s_qkv);
+            AddInitializer(b, inits, "z_qkv", core::dtype::kInt8, { 3 * C }, z_qkv);
+            AddInitializer(b, inits, "b_qkv", core::dtype::kFloat32, { 3 * C }, b_qkv);
+
+            b.AddTensor("qkv", { S, 3 * C }, core::dtype::kFloat32);
+            auto & qkv_mm =
+                b.AddNode("qkv_mm", "DynamicQuantizeMatMul", { "x", "w_qkv", "s_qkv", "z_qkv", "b_qkv" }, { "qkv" });
+            qkv_mm.OpDomain() = "com.microsoft";
+            qkv_mm.SetSinceVersion(1);
+
+            // Compute exact reference QKV using dynamic quantization of x.
+            const auto x_in = Values(inputs.at("x"));
+            double     lo = 0.0, hi = 0.0;
+            for (double v : x_in) {
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+            const double        xs = (lo == hi) ? 1.0 : (hi - lo) / 255.0;
+            const int           xz = static_cast<int>(std::nearbyint(std::clamp(-lo / xs, 0.0, 255.0))) - 128;
+            std::vector<double> x_deq(x_in.size());
+            for (size_t i = 0; i < x_in.size(); ++i) {
+                const double q = std::clamp(std::nearbyint(x_in[i] / xs) + xz, -128.0, 127.0);
+                x_deq[i]       = (q - xz) * xs;
+            }
+            for (int64_t m = 0; m < S; ++m) {
+                for (int64_t n = 0; n < 3 * C; ++n) {
+                    double acc = b_qkv[n];
+                    for (int64_t k = 0; k < C; ++k) {
+                        acc += x_deq[m * C + k] * (w_qkv[k * 3 * C + n] * s_qkv[n]);
+                    }
+                    qkv_ref[m * 3 * C + n] = acc;
+                }
+            }
+        } else {
+            b.AddInput("qkv", { S, 3 * C }, tc.dtype);
+            for (size_t i = 0; i < qkv_ref.size(); ++i) {
+                qkv_ref[i] = (static_cast<int>((i * 23 + i / 13) % 47) - 23) * 0.0625;
+            }
+            inputs.emplace("qkv", MakeTensor(tc.dtype, { S, 3 * C }, qkv_ref));
+            qkv_ref = Values(inputs.at("qkv"));
+        }
+
+        b.AddTensor("qkv4", { S, 3, H, D }, tc.dtype);
+        b.AddNode("r4", "Reshape", { "qkv", "r_qkv" }, { "qkv4" });
+        for (const auto * n : { "q0", "k0", "v0" }) {
+            b.AddTensor(n, { S, 1, H, D }, tc.dtype);
+        }
+        auto & sp = b.AddNode("sp", "Split", { "qkv4" }, { "q0", "k0", "v0" });
+        sp.AddAttribute("axis", 1);
+        sp.AddAttribute("split", Dims{ 1, 1, 1 });
+        for (const auto * n : { "q", "k" }) {
+            b.AddTensor(std::string(n) + "0_t", { 1, S, H, D }, tc.dtype);
+            b.AddNode(std::string("tr_") + n + "0", "Transpose", { std::string(n) + "0" }, { std::string(n) + "0_t" })
+                .AddAttribute("perm", Dims{ 1, 0, 2, 3 });
+            b.AddTensor(n, { S, H, D }, tc.dtype);
+            b.AddNode(std::string("sq_") + n, "Squeeze", { std::string(n) + "0_t" }, { n })
+                .AddAttribute("axes", Dims{ 0 });
+        }
+        b.AddTensor("v", { S, H, D }, tc.dtype);
+        b.AddNode("sq_v", "Squeeze", { "v0" }, { "v" }).AddAttribute("axes", Dims{ 1 });
+
+        auto add_rope = [&](const std::string & pfx, const std::string & src, const std::string & dst) {
+            b.AddTensor(pfx + "_lo", { S, H, Half }, tc.dtype);
+            b.AddTensor(pfx + "_hi", { S, H, Half }, tc.dtype);
+            b.AddTensor(pfx + "_nhi", { S, H, Half }, tc.dtype);
+            b.AddTensor(pfx + "_rot", { S, H, D }, tc.dtype);
+            b.AddTensor(pfx + "_mc", { S, H, D }, tc.dtype);
+            b.AddTensor(pfx + "_ms", { S, H, D }, tc.dtype);
+            b.AddTensor(dst, { S, H, D }, tc.dtype);
+            b.AddNode(pfx + "_sl0", "Slice", { src, "s0", "s1", "ax2" }, { pfx + "_lo" });
+            b.AddNode(pfx + "_sl1", "Slice", { src, "s1", "s2", "ax2" }, { pfx + "_hi" });
+            b.AddNode(pfx + "_neg", "Mul", { pfx + "_hi", "neg1" }, { pfx + "_nhi" });
+            b.AddNode(pfx + "_cat", "Concat", { pfx + "_nhi", pfx + "_lo" }, { pfx + "_rot" }).AddAttribute("axis", 2);
+            b.AddNode(pfx + "_mc", "Mul", { src, "cos" }, { pfx + "_mc" });
+            b.AddNode(pfx + "_ms", "Mul", { pfx + "_rot", "sin" }, { pfx + "_ms" });
+            b.AddNode(pfx + "_add", "Add", { pfx + "_mc", pfx + "_ms" }, { dst });
+        };
+        add_rope("q", "q", "qr");
+        add_rope("k", "k", "kr");
+
+        b.AddTensor("qt", { H, S, D }, tc.dtype);
+        b.AddNode("tr_q", "Transpose", { "qr" }, { "qt" }).AddAttribute("perm", Dims{ 1, 0, 2 });
+        b.AddTensor("qu", { 1, H, S, D }, tc.dtype);
+        b.AddNode("unsq_q", "Unsqueeze", { "qt" }, { "qu" }).AddAttribute("axes", Dims{ 0 });
+        b.AddTensor("q_sc", { 1, H, S, D }, tc.dtype);
+        b.AddNode("mul_4", "Mul", { "qu", "attn_scale" }, { "q_sc" });
+
+        b.AddTensor("ku", { 1, S, H, D }, tc.dtype);
+        b.AddNode("unsq_k", "Unsqueeze", { "kr" }, { "ku" }).AddAttribute("axes", Dims{ 0 });
+        b.AddTensor("k_sc", { 1, S, H, D }, tc.dtype);
+        b.AddNode("mul_5", "Mul", { "ku", "attn_scale" }, { "k_sc" });
+        b.AddTensor("kt", { 1, H, D, S }, tc.dtype);
+        b.AddNode("tr_k", "Transpose", { "k_sc" }, { "kt" }).AddAttribute("perm", Dims{ 0, 2, 3, 1 });
+
+        b.AddTensor("vt", { H, S, D }, tc.dtype);
+        b.AddNode("tr_v", "Transpose", { "v" }, { "vt" }).AddAttribute("perm", Dims{ 1, 0, 2 });
+        b.AddTensor("vu", { 1, H, S, D }, tc.dtype);
+        b.AddNode("unsq_v", "Unsqueeze", { "vt" }, { "vu" }).AddAttribute("axes", Dims{ 0 });
+
+        b.AddTensor("scores", { 1, H, S, S }, tc.dtype);
+        b.AddNode("qk_mm", "MatMul", { "q_sc", "kt" }, { "scores" });
+        b.AddTensor("probs", { 1, H, S, S }, tc.dtype);
+        b.AddNode("sm", "Softmax", { "scores" }, { "probs" }).AddAttribute("axis", -1);
+        b.AddTensor("ctx", { 1, H, S, D }, tc.dtype);
+        b.AddNode("pv_mm", "MatMul", { "probs", "vu" }, { "ctx" });
+        b.AddTensor("ctx_t", { 1, S, H, D }, tc.dtype);
+        b.AddNode("tr_out", "Transpose", { "ctx" }, { "ctx_t" }).AddAttribute("perm", Dims{ 0, 2, 1, 3 });
+
+        std::vector<double> w_out, s_out, b_out;
+        if (tc.dynq) {
+            b.AddTensor("ctx_2d", { S, C }, tc.dtype);
+            b.AddNode("out_r", "Reshape", { "ctx_t", "r_out" }, { "ctx_2d" });
+            w_out.resize(static_cast<size_t>(C * C));
+            s_out.resize(static_cast<size_t>(C));
+            b_out.resize(static_cast<size_t>(C));
+            for (size_t i = 0; i < w_out.size(); ++i) {
+                w_out[i] = static_cast<double>(static_cast<int>((i * 7 + i / 11) % 21) - 10);
+            }
+            for (int64_t j = 0; j < C; ++j) {
+                s_out[j] = 0.002 + static_cast<double>(j % 5) * 0.0004;
+                b_out[j] = (static_cast<int>(j % 11) - 5) * 0.03;
+            }
+            AddInitializer(b, inits, "w_out", core::dtype::kInt8, { C, C }, w_out);
+            AddInitializer(b, inits, "s_out", core::dtype::kFloat32, { C }, s_out);
+            AddInitializer(b, inits, "z_out", core::dtype::kInt8, { C }, std::vector<double>(C, 0.0));
+            AddInitializer(b, inits, "b_out", core::dtype::kFloat32, { C }, b_out);
+            b.AddOutput("y", { S, C }, core::dtype::kFloat32);
+            auto & out_mm =
+                b.AddNode("out_mm", "DynamicQuantizeMatMul", { "ctx_2d", "w_out", "s_out", "z_out", "b_out" }, { "y" });
+            out_mm.OpDomain() = "com.microsoft";
+            out_mm.SetSinceVersion(1);
+        } else {
+            b.AddOutput("y", { S, C }, tc.dtype);
+            b.AddNode("out_r", "Reshape", { "ctx_t", "r_out" }, { "y" });
+        }
+
+        // Independent FP64 reference over QKV -> Split -> RoPE -> Attention [-> OutProj].
+        std::vector<double> q_r(static_cast<size_t>(S * C)), k_r(static_cast<size_t>(S * C)),
+            v_r(static_cast<size_t>(S * C));
+        for (int64_t s = 0; s < S; ++s) {
+            for (int64_t h = 0; h < H; ++h) {
+                for (int64_t p = 0; p < Half; ++p) {
+                    const double  c   = cos_full[s * D + p];
+                    const double  sn  = sin_full[s * D + p];
+                    const int64_t qo  = s * 3 * C + 0 * C + h * D;
+                    const int64_t ko  = s * 3 * C + 1 * C + h * D;
+                    const int64_t vo  = s * 3 * C + 2 * C + h * D;
+                    const int64_t o   = (s * H + h) * D;
+                    q_r[o + p]        = qkv_ref[qo + p] * c - qkv_ref[qo + Half + p] * sn;
+                    q_r[o + Half + p] = qkv_ref[qo + Half + p] * c + qkv_ref[qo + p] * sn;
+                    k_r[o + p]        = qkv_ref[ko + p] * c - qkv_ref[ko + Half + p] * sn;
+                    k_r[o + Half + p] = qkv_ref[ko + Half + p] * c + qkv_ref[ko + p] * sn;
+                    v_r[o + p]        = qkv_ref[vo + p];
+                    v_r[o + Half + p] = qkv_ref[vo + Half + p];
+                }
+            }
+        }
+        auto expected = AttentionReference(q_r, k_r, v_r, {}, core::dtype::kFloat32, /*packed=*/true, 1, H, S, D, D,
+                                           { scale, scale, 1.0f, 1.0f });
+        if (tc.dynq) {
+            double lo = 0.0, hi = 0.0;
+            for (double v : expected) {
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+            const double        os = (lo == hi) ? 1.0 : (hi - lo) / 255.0;
+            const int           oz = static_cast<int>(std::nearbyint(std::clamp(-lo / os, 0.0, 255.0))) - 128;
+            std::vector<double> act_deq(expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const double q = std::clamp(std::nearbyint(expected[i] / os) + oz, -128.0, 127.0);
+                act_deq[i]     = (q - oz) * os;
+            }
+            std::vector<double> proj(static_cast<size_t>(S * C));
+            for (int64_t m = 0; m < S; ++m) {
+                for (int64_t n = 0; n < C; ++n) {
+                    double acc = b_out[n];
+                    for (int64_t k = 0; k < C; ++k) {
+                        acc += act_deq[m * C + k] * (w_out[k * C + n] * s_out[n]);
+                    }
+                    proj[m * C + n] = acc;
+                }
+            }
+            expected = std::move(proj);
+        }
+
+        const auto   actual = RunGraph(b.Build(), inputs, inits, 3, "attention", tc.accuracy_level);
+        const double tol = tc.dynq ? 0.05 : (tc.dtype == core::dtype::kFloat16 || tc.accuracy_level == 1 ? 5e-3 : 5e-4);
+        ExpectTensorNear(actual.at("y"), tc.dtype, { S, C }, expected, tol);
+    }
+}
+
 // =============================================================================
 // RotaryEmbedding
 // =============================================================================
@@ -1168,6 +1511,276 @@ INSTANTIATE_TEST_SUITE_P(Fast,
                          ::testing::Combine(::testing::Values(core::dtype::kFloat32, core::dtype::kFloat16),
                                             ::testing::Bool(),
                                             ::testing::Bool()));
+
+TEST(OperatorRotary, NonInterleavedLargeVisionAndSmallNonUniformBitExact) {
+    struct ShapeCase {
+        int64_t S, H, D, R;
+    };
+
+    const std::vector<ShapeCase> cases{
+        { 5,    3,  10, 10 },
+        { 5,    3,  10, 6  },
+        { 2304, 16, 72, 72 },
+    };
+    for (const auto & sc : cases) {
+        for (DType dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+            const Dims   x_shape{ 1, sc.S, sc.H * sc.D };
+            const Dims   c_shape{ 1, sc.S, sc.R / 2 };
+            GraphBuilder builder("rotary_non_interleaved");
+            builder.AddInput("x", x_shape, dtype);
+            builder.AddInput("cos", c_shape, dtype);
+            builder.AddInput("sin", c_shape, dtype);
+            builder.AddOutput("y", x_shape, dtype);
+            auto & node = builder.AddNode("rotary", "RotaryEmbedding", { "x", "cos", "sin" }, { "y" });
+            node.SetSinceVersion(23);
+            node.AddAttribute("num_heads", static_cast<int>(sc.H));
+            node.AddAttribute("rotary_embedding_dim", static_cast<int>(sc.R));
+            node.AddAttribute("interleaved", 0);
+
+            const auto round = [&](double v) {
+                return Values(MakeTensor(dtype, {}, { v })).front();
+            };
+            std::vector<double> x(static_cast<size_t>(sc.S * sc.H * sc.D));
+            std::vector<double> cos(static_cast<size_t>(sc.S * (sc.R / 2)));
+            std::vector<double> sin(cos.size());
+            for (size_t i = 0; i < x.size(); ++i) {
+                x[i] = round((int(i % 29) - 14) * 0.137 + (i % 5) * 0.009);
+            }
+            for (size_t i = 0; i < cos.size(); ++i) {
+                cos[i] = round(std::cos(double(i) * 0.017));
+                sin[i] = round(std::sin(double(i) * 0.017));
+            }
+            auto          expected = x;
+            const int64_t half     = sc.R / 2;
+            for (int64_t s = 0; s < sc.S; ++s) {
+                for (int64_t h = 0; h < sc.H; ++h) {
+                    const int64_t base = (s * sc.H + h) * sc.D;
+                    for (int64_t p = 0; p < half; ++p) {
+                        const double a = x[base + p], z = x[base + half + p];
+                        const double c = cos[s * half + p], t = sin[s * half + p];
+                        expected[base + p]        = round(round(a * c) - round(z * t));
+                        expected[base + half + p] = round(round(z * c) + round(a * t));
+                    }
+                }
+            }
+            const auto actual = RunGraph(builder.Build(),
+                                         {
+                                             { "x",   MakeTensor(dtype, x_shape, x)   },
+                                             { "cos", MakeTensor(dtype, c_shape, cos) },
+                                             { "sin", MakeTensor(dtype, c_shape, sin) }
+            },
+                                         {}, 4, "rotary_embedding");
+            ExpectTensorNear(actual.at("y"), dtype, x_shape, expected, 0.0);
+        }
+    }
+}
+
+TEST(OperatorRotaryEndToEnd, FusedQkvSplitRopeAndRank3AttentionMatchesReference) {
+    constexpr int64_t S = 5, H = 3, D = 10, Half = 5;
+    for (DType dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        SCOPED_TRACE(dtype == core::dtype::kFloat16 ? "f16" : "f32");
+        GraphBuilder builder("vit_qkv_rope_attn_e2e");
+        TensorMap    initializers;
+        builder.AddInput("qkv", { S, 3 * H * D }, dtype);
+        const auto round = [&](double v) {
+            return Values(MakeTensor(dtype, {}, { v })).front();
+        };
+
+        std::vector<double> cos_full(S * D), sin_full(S * D);
+        for (int64_t s = 0; s < S; ++s) {
+            for (int64_t p = 0; p < Half; ++p) {
+                const double c             = round(std::cos(double(s * Half + p) * 0.19 + 0.1));
+                const double t             = round(std::sin(double(s * Half + p) * 0.19 + 0.1));
+                cos_full[s * D + p]        = c;
+                cos_full[s * D + Half + p] = c;
+                sin_full[s * D + p]        = t;
+                sin_full[s * D + Half + p] = t;
+            }
+        }
+        AddInitializer(builder, initializers, "cos", dtype, { S, 1, D }, cos_full);
+        AddInitializer(builder, initializers, "sin", dtype, { S, 1, D }, sin_full);
+        AddInitializer(builder, initializers, "r_qkv", core::dtype::kInt64, { 4 },
+                       { double(S), 3.0, double(H), double(D) });
+        AddInitializer(builder, initializers, "r_out", core::dtype::kInt64, { 2 }, { double(S), double(H * D) });
+
+        builder.AddTensor("qkv4", { S, 3, H, D }, dtype);
+        builder.AddTensor("qkv_t", { 3, S, H, D }, dtype);
+        builder.AddNode("r1", "Reshape", { "qkv", "r_qkv" }, { "qkv4" });
+        builder.AddNode("t1", "Transpose", { "qkv4" }, { "qkv_t" }).AddAttribute("perm", Dims{ 1, 0, 2, 3 });
+        for (const auto * n : { "q0", "k0", "v0" }) {
+            builder.AddTensor(n, { 1, S, H, D }, dtype);
+        }
+        auto & sp = builder.AddNode("sp", "Split", { "qkv_t" }, { "q0", "k0", "v0" });
+        sp.AddAttribute("axis", 0);
+        sp.AddAttribute("split", Dims{ 1, 1, 1 });
+        for (const auto * n : { "q", "k", "v" }) {
+            builder.AddTensor(n, { S, H, D }, dtype);
+            builder.AddNode(std::string("sq_") + n, "Squeeze", { std::string(n) + "0" }, { n })
+                .AddAttribute("axes", Dims{ 0 });
+        }
+
+        const auto add_rope = [&](const std::string & pfx, const std::string & in, const std::string & out) {
+            builder.AddTensor(pfx + "_lo", { S, H, Half }, dtype);
+            builder.AddTensor(pfx + "_hi", { S, H, Half }, dtype);
+            auto & rsp = builder.AddNode(pfx + "_sp", "Split", { in }, { pfx + "_lo", pfx + "_hi" });
+            rsp.AddAttribute("axis", 2);
+            rsp.AddAttribute("split", Dims{ Half, Half });
+            builder.AddTensor(pfx + "_nhi", { S, H, Half }, dtype);
+            builder.AddNode(pfx + "_neg", "Neg", { pfx + "_hi" }, { pfx + "_nhi" });
+            builder.AddTensor(pfx + "_rot", { S, H, D }, dtype);
+            builder.AddNode(pfx + "_cat", "Concat", { pfx + "_nhi", pfx + "_lo" }, { pfx + "_rot" })
+                .AddAttribute("axis", 2);
+            builder.AddTensor(pfx + "_mc", { S, H, D }, dtype);
+            builder.AddTensor(pfx + "_ms", { S, H, D }, dtype);
+            builder.AddNode(pfx + "_mulc", "Mul", { in, "cos" }, { pfx + "_mc" });
+            builder.AddNode(pfx + "_muls", "Mul", { pfx + "_rot", "sin" }, { pfx + "_ms" });
+            builder.AddTensor(out, { S, H, D }, dtype);
+            builder.AddNode(pfx + "_add", "Add", { pfx + "_mc", pfx + "_ms" }, { out });
+        };
+        add_rope("q", "q", "qr");
+        add_rope("k", "k", "kr");
+
+        for (const auto & [src, dst] : std::vector<std::pair<std::string, std::string>>{
+                 { "qr", "q4" },
+                 { "kr", "k4" },
+                 { "v",  "v4" }
+        }) {
+            builder.AddTensor(dst + "_t", { H, S, D }, dtype);
+            builder.AddNode(dst + "_t", "Transpose", { src }, { dst + "_t" }).AddAttribute("perm", Dims{ 1, 0, 2 });
+            builder.AddTensor(dst, { 1, H, S, D }, dtype);
+            builder.AddNode(dst, "Unsqueeze", { dst + "_t" }, { dst }).AddAttribute("axes", Dims{ 0 });
+        }
+        builder.AddTensor("ctx", { 1, H, S, D }, dtype);
+        auto & attn = builder.AddNode("attn", "Attention", { "q4", "k4", "v4" }, { "ctx" });
+        attn.AddAttribute("q_num_heads", static_cast<int>(H));
+        attn.AddAttribute("qk_scale", 0.3125f);
+        builder.AddTensor("ctx_t", { 1, S, H, D }, dtype);
+        builder.AddNode("ctx_t", "Transpose", { "ctx" }, { "ctx_t" }).AddAttribute("perm", Dims{ 0, 2, 1, 3 });
+        builder.AddOutput("y", { S, H * D }, dtype);
+        builder.AddNode("out_r", "Reshape", { "ctx_t", "r_out" }, { "y" });
+
+        // Non-uniform numbered QKV input so any channel/head/token transposition error fails immediately.
+        std::vector<double> qkv(S * 3 * H * D);
+        for (int64_t s = 0; s < S; ++s) {
+            for (int64_t c = 0; c < 3 * H * D; ++c) {
+                qkv[s * 3 * H * D + c] = round(((s * 73 + c * 17) % 43 - 21) * 0.0625 + (c % 7) * 0.015);
+            }
+        }
+        std::vector<double> qr(S * H * D), kr(S * H * D), vr(S * H * D);
+        for (int64_t s = 0; s < S; ++s) {
+            for (int64_t h = 0; h < H; ++h) {
+                for (int64_t d = 0; d < D; ++d) {
+                    const int64_t idx = (s * H + h) * D + d;
+                    vr[idx]           = qkv[s * 3 * H * D + 2 * H * D + h * D + d];
+                }
+                for (int64_t p = 0; p < Half; ++p) {
+                    const double c = cos_full[s * D + p], t = sin_full[s * D + p];
+                    const auto   rot_pair = [&](int64_t branch, std::vector<double> & dst) {
+                        const int64_t base = s * 3 * H * D + branch * H * D + h * D;
+                        const double  a = qkv[base + p], z = qkv[base + Half + p];
+                        dst[(s * H + h) * D + p]        = round(round(a * c) - round(z * t));
+                        dst[(s * H + h) * D + Half + p] = round(round(z * c) + round(a * t));
+                    };
+                    rot_pair(0, qr);
+                    rot_pair(1, kr);
+                }
+            }
+        }
+        const auto expected =
+            AttentionReference(qr, kr, vr, {}, dtype, /*packed=*/true, 1, H, S, D, D, { 1.f, 1.f, 1.f, 0.3125f });
+
+        const auto actual = RunGraph(builder.Build(),
+                                     {
+                                         { "qkv", MakeTensor(dtype, { S, 3 * H * D }, qkv) }
+        },
+                                     initializers, 3, "rotary_embedding");
+        ExpectTensorNear(actual.at("y"), dtype, { S, H * D }, expected, dtype == core::dtype::kFloat16 ? 5e-3 : 5e-3,
+                         dtype == core::dtype::kFloat16 ? 5e-3 : 5e-3);
+    }
+}
+
+TEST(OperatorRotaryEndToEnd, DynqVitBlockWithFp16BoundaryExpansionMatchesFp32Reference) {
+    constexpr int64_t S = 5, H = 3, D = 10, Half = 5, C = H * D;
+    const auto        build = [&](TensorMap & initializers) {
+        GraphBuilder b("dynq_vit_e2e");
+        b.AddInput("x", { S, C }, core::dtype::kFloat32);
+        std::vector<double> w_qkv(C * 3 * C), b_qkv(3 * C), w_out(C * C), cos_v(S * Half), sin_v(S * Half);
+        for (size_t i = 0; i < w_qkv.size(); ++i) {
+            w_qkv[i] = double(int((i * 19 + 5) % 41) - 20);
+        }
+        for (size_t i = 0; i < b_qkv.size(); ++i) {
+            b_qkv[i] = (int(i % 11) - 5) * 0.02;
+        }
+        for (size_t i = 0; i < w_out.size(); ++i) {
+            w_out[i] = double(int((i * 13 + 3) % 37) - 18);
+        }
+        for (size_t i = 0; i < cos_v.size(); ++i) {
+            cos_v[i] = std::cos(double(i) * 0.13);
+            sin_v[i] = std::sin(double(i) * 0.13);
+        }
+        AddInitializer(b, initializers, "w_qkv", core::dtype::kInt8, { C, 3 * C }, w_qkv);
+        AddInitializer(b, initializers, "s_qkv", core::dtype::kFloat32, {}, { 0.01 });
+        AddInitializer(b, initializers, "z_qkv", core::dtype::kInt8, {}, { 0 });
+        AddInitializer(b, initializers, "b_qkv", core::dtype::kFloat32, { 3 * C }, b_qkv);
+        AddInitializer(b, initializers, "w_out", core::dtype::kInt8, { C, C }, w_out);
+        AddInitializer(b, initializers, "s_out", core::dtype::kFloat32, {}, { 0.01 });
+        AddInitializer(b, initializers, "z_out", core::dtype::kInt8, {}, { 0 });
+        AddInitializer(b, initializers, "cos", core::dtype::kFloat32, { 1, S, Half }, cos_v);
+        AddInitializer(b, initializers, "sin", core::dtype::kFloat32, { 1, S, Half }, sin_v);
+        AddInitializer(b, initializers, "s3", core::dtype::kInt64, { 3 }, { 1.0, double(S), double(C) });
+        AddInitializer(b, initializers, "s2", core::dtype::kInt64, { 2 }, { double(S), double(C) });
+
+        b.AddTensor("qkv", { S, 3 * C }, core::dtype::kFloat32);
+        auto & qkv_mm =
+            b.AddNode("qkv_mm", "DynamicQuantizeMatMul", { "x", "w_qkv", "s_qkv", "z_qkv", "b_qkv" }, { "qkv" });
+        qkv_mm.OpDomain() = "com.microsoft";
+        qkv_mm.SetSinceVersion(1);
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddTensor(n, { S, C }, core::dtype::kFloat32);
+            b.AddTensor(std::string(n) + "3", { 1, S, C }, core::dtype::kFloat32);
+        }
+        auto & sp = b.AddNode("sp", "Split", { "qkv" }, { "q", "k", "v" });
+        sp.AddAttribute("axis", 1);
+        sp.AddAttribute("split", Dims{ C, C, C });
+        for (const auto * n : { "q", "k", "v" }) {
+            b.AddNode(std::string("r_") + n, "Reshape", { n, "s3" }, { std::string(n) + "3" });
+        }
+        b.AddTensor("qr", { 1, S, C }, core::dtype::kFloat32);
+        b.AddTensor("kr", { 1, S, C }, core::dtype::kFloat32);
+        auto & rq = b.AddNode("rq", "RotaryEmbedding", { "q3", "cos", "sin" }, { "qr" });
+        rq.SetSinceVersion(23);
+        rq.AddAttribute("num_heads", static_cast<int>(H));
+        auto & rk = b.AddNode("rk", "RotaryEmbedding", { "k3", "cos", "sin" }, { "kr" });
+        rk.SetSinceVersion(23);
+        rk.AddAttribute("num_heads", static_cast<int>(H));
+        b.AddTensor("ctx", { 1, S, C }, core::dtype::kFloat32);
+        b.AddNode("attn", "Attention", { "qr", "kr", "v3" }, { "ctx" })
+            .AddAttribute("q_num_heads", static_cast<int>(H));
+        b.AddTensor("ctx2d", { S, C }, core::dtype::kFloat32);
+        b.AddNode("r_ctx", "Reshape", { "ctx", "s2" }, { "ctx2d" });
+        b.AddOutput("y", { S, C }, core::dtype::kFloat32);
+        auto & out_mm = b.AddNode("out_mm", "DynamicQuantizeMatMul", { "ctx2d", "w_out", "s_out", "z_out" }, { "y" });
+        out_mm.OpDomain() = "com.microsoft";
+        out_mm.SetSinceVersion(1);
+        return b.Build();
+    };
+
+    TensorMap           inits_f16, inits_f32;
+    auto                g_f16 = build(inits_f16);
+    auto                g_f32 = build(inits_f32);
+    std::vector<double> x_vals(S * C);
+    for (size_t i = 0; i < x_vals.size(); ++i) {
+        x_vals[i] = (int((i * 23 + 7) % 31) - 15) * 0.08;
+    }
+    const TensorMap inputs{
+        { "x", MakeTensor(core::dtype::kFloat32, { S, C }, x_vals) }
+    };
+    const auto fp16_out = RunGraph(std::move(g_f16), inputs, inits_f16, 3, "rotary_embedding",
+                                   /*dense_accuracy_level=*/1);
+    const auto fp32_out = RunGraph(std::move(g_f32), inputs, inits_f32, 3, "rotary_embedding",
+                                   /*dense_accuracy_level=*/0);
+    ExpectTensorNear(fp16_out.at("y"), core::dtype::kFloat32, { S, C }, Values(fp32_out.at("y")), 2e-2, 2e-2);
+}
 
 // =============================================================================
 // Squeeze-and-Excitation (SEModule)

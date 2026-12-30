@@ -387,6 +387,22 @@ inline spe_im2col_pack_kslice_2d_artifact get_spe_im2col_pack_kslice_2d_function
 
 spe_im2col_pack_kslice_3d_artifact get_spe_im2col_pack_kslice_3d_function(uint64_t arch, std::type_index layout);
 
+// Fused bit-exact non-interleaved RotaryEmbedding row kernel (no FMA
+// contraction; matches staged MUL then ADD/SUB rounding).
+using spe_rotary_non_interleaved_fn = void (*)(const void * src,
+                                               const void * cos_ptr,
+                                               const void * sin_ptr,
+                                               void *       dst,
+                                               int64_t      rows,
+                                               int64_t      src_row_stride_bytes,
+                                               int64_t      dst_row_stride_bytes,
+                                               int64_t      cos_row_stride_bytes,
+                                               int64_t      sin_row_stride_bytes,
+                                               int64_t      half,
+                                               int64_t      tail_bytes);
+
+spe_rotary_non_interleaved_fn get_spe_rotary_non_interleaved_function(uint64_t arch, std::type_index dtype);
+
 template <typename in_type, typename out_type>
 inline spe_im2col_pack_kslice_3d_artifact get_spe_im2col_pack_kslice_3d_function(uint64_t arch) {
     if constexpr (spekernel::is_dense_pack_input<in_type, out_type>) {
@@ -2736,6 +2752,19 @@ void spe_pool2d_avg_quantize_nc(const T * const * input_rows,
                                 float             out_scale,
                                 int32_t           out_zero_point);
 
+template <typename T>
+void spe_rotary_non_interleaved(const void * src,
+                                const void * cos_ptr,
+                                const void * sin_ptr,
+                                void *       dst,
+                                int64_t      rows,
+                                int64_t      src_row_stride_bytes,
+                                int64_t      dst_row_stride_bytes,
+                                int64_t      cos_row_stride_bytes,
+                                int64_t      sin_row_stride_bytes,
+                                int64_t      half,
+                                int64_t      tail_bytes);
+
 }  // namespace mlir::speir::spekernel_ext::scalar
 
 namespace mlir::speir::spekernel_ext::rvv {
@@ -2935,5 +2964,18 @@ void spe_flash_acc_finalize_ime2_f16(const void *  acc,
                                      int64_t       dv,
                                      int64_t       n_tiles,
                                      const float * l);
+
+template <typename T>
+void spe_rotary_non_interleaved(const void * src,
+                                const void * cos_ptr,
+                                const void * sin_ptr,
+                                void *       dst,
+                                int64_t      rows,
+                                int64_t      src_row_stride_bytes,
+                                int64_t      dst_row_stride_bytes,
+                                int64_t      cos_row_stride_bytes,
+                                int64_t      sin_row_stride_bytes,
+                                int64_t      half,
+                                int64_t      tail_bytes);
 
 }  // namespace mlir::speir::spekernel_ext::rvv
