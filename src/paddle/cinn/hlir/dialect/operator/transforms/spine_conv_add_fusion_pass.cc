@@ -332,6 +332,10 @@ class ConvAddFusionPass final : public ::pir::Pass {
             }
         }
         for (auto * add : adds) {
+            if (TryFusePatchEmbedAdd(add, 0, block, outputs, shape_analysis) ||
+                TryFusePatchEmbedAdd(add, 1, block, outputs, shape_analysis)) {
+                continue;
+            }
             if (!TryFuse(add, 0, block, outputs, context, constants, shape_analysis)) {
                 TryFuse(add, 1, block, outputs, context, constants, shape_analysis);
             }
@@ -339,6 +343,71 @@ class ConvAddFusionPass final : public ::pir::Pass {
     }
 
   private:
+    bool TryFusePatchEmbedAdd(::pir::Operation *                       add,
+                              size_t                                   side,
+                              ::pir::Block &                           block,
+                              std::vector<::pir::Value> &              outputs,
+                              const ::pir::ShapeConstraintIRAnalysis * shape_analysis) const {
+        if (add->num_results() != 1 || add->num_operands() < 2 || add->HasAttribute("activation") ||
+            add->HasAttribute("fused_activation")) {
+            return false;
+        }
+        const auto add_prec = add->attribute<::pir::StrAttribute>("precision");
+        if (add_prec && add_prec.AsString() != "float") {
+            return false;
+        }
+        for (uint32_t i = 2; i < add->num_operands(); ++i) {
+            if (add->operand_source(i)) {
+                return false;
+            }
+        }
+        const auto result   = add->operand_source(side);
+        const auto residual = add->operand_source(1 - side);
+        auto *     producer = result ? result.defining_op() : nullptr;
+        if (!producer || producer->name() != "pd_op.patch_embed_mmt4d" || !residual || result.use_count() != 1 ||
+            std::find(outputs.begin(), outputs.end(), result) != outputs.end()) {
+            return false;
+        }
+        const auto has_res = producer->attribute<::pir::BoolAttribute>("has_residual");
+        const auto prec    = producer->attribute<::pir::StrAttribute>("precision");
+        if ((has_res && has_res.data()) || (prec && prec.AsString() != "float")) {
+            return false;
+        }
+        const auto dtype = ::pir::ValueDtype(add->result(0));
+        if ((!dtype.isa<::pir::Float16Type>() && !dtype.isa<::pir::Float32Type>()) ||
+            ::pir::ValueDtype(result) != dtype || ::pir::ValueDtype(residual) != dtype) {
+            return false;
+        }
+        if (!HasProvenEqualShape(result, residual, add->result(0), 2, 4, shape_analysis)) {
+            return false;
+        }
+        const int64_t mb         = ::pir::IntAttr(producer, "mb");
+        const int64_t nb         = ::pir::IntAttr(producer, "nb");
+        const int64_t kb         = ::pir::IntAttr(producer, "kb");
+        const bool    perm_inner = producer->attribute<::pir::BoolAttribute>("perm_inner") &&
+                                producer->attribute<::pir::BoolAttribute>("perm_inner").data();
+        const int64_t epilogue = ::pir::IntAttr(producer, "epilogue");
+        const int     kind     = static_cast<int>(dtype.isa<::pir::Float16Type>() ? backends::SpeKernelDType::kFloat16 :
+                                                                                    backends::SpeKernelDType::kFloat32);
+        if (!backends::SupportsSpeMmt4dAdd(caps_.KernelTarget(), kind, kind, mb, nb, kb, perm_inner, epilogue)) {
+            return false;
+        }
+
+        auto * ctx      = add->ir_context();
+        auto   operands = producer->operands_source();
+        operands.push_back(residual);
+        auto attrs            = producer->attributes();
+        attrs["has_residual"] = ::pir::BoolAttribute::get(ctx, true);
+        ::pir::Builder builder(ctx, &block);
+        builder.set_insertion_point(add);
+        auto * fused = builder.Build(operands, attrs, { add->result(0).type() },
+                                     ctx->GetRegisteredOpInfo("pd_op.patch_embed_mmt4d"));
+        ::pir::CopySourceProvenance(add->result(0), fused->result(0));
+        ::pir::ReplaceValueAndOutputs(add->result(0), fused->result(0), &outputs);
+        add->Erase();
+        producer->Erase();
+        return true;
+    }
     bool TryFuse(::pir::Operation *                       add,
                  size_t                                   side,
                  ::pir::Block &                           block,

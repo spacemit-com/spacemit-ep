@@ -1,0 +1,657 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/operator_manager.h"
+#include "contrib_ops/patch_embed.h"
+#include "core/core.h"
+#include "operator_test_utils.h"
+#include "pir_item_fixture.h"
+#include "spert_arch_info.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <gtest/gtest.h>
+#include <string>
+#include <vector>
+
+namespace spacemit::test {
+namespace {
+
+// Decode a linear token index within an image into patch-grid coordinates (gy, gx)
+// matching the recursive merge_factors = [fh0, fw0, fh1, fw1, ...] order.
+std::pair<int64_t, int64_t> DecodeTokenGrid(int64_t                      token_in_img,
+                                            int64_t                      gh,
+                                            int64_t                      gw,
+                                            const std::vector<int64_t> & merge_factors) {
+    if (merge_factors.empty()) {
+        return { token_in_img / gw, token_in_img % gw };
+    }
+    const size_t depth = merge_factors.size() / 2;
+    int64_t      mh    = 1;
+    int64_t      mw    = 1;
+    for (size_t i = 0; i < depth; ++i) {
+        mh *= merge_factors[2 * i];
+        mw *= merge_factors[2 * i + 1];
+    }
+    const int64_t block_size = mh * mw;
+    const int64_t gw_outer   = gw / mw;
+    const int64_t outer_idx  = token_in_img / block_size;
+    int64_t       rem        = token_in_img % block_size;
+    int64_t       gy         = (outer_idx / gw_outer) * mh;
+    int64_t       gx         = (outer_idx % gw_outer) * mw;
+    int64_t       rem_h      = mh;
+    int64_t       rem_w      = mw;
+    for (size_t i = 0; i < depth; ++i) {
+        const int64_t fh = merge_factors[2 * i];
+        const int64_t fw = merge_factors[2 * i + 1];
+        rem_h /= fh;
+        rem_w /= fw;
+        const int64_t cell = rem_h * rem_w;
+        const int64_t sub  = rem / cell;
+        rem %= cell;
+        gy += (sub / fw) * rem_h;
+        gx += (sub % fw) * rem_w;
+    }
+    (void) gh;
+    return { gy, gx };
+}
+
+// Independent FP64 reference oracle directly from raw image values, OIHW/OITHW
+// weights, optional LUT, bias, and optional residual.
+std::vector<double> ReferencePatchEmbed(const std::vector<double> &  x,
+                                        int64_t                      n,
+                                        int64_t                      h,
+                                        int64_t                      w,
+                                        int64_t                      ic,
+                                        bool                         nhwc,
+                                        const std::vector<double> &  weight_oihw,
+                                        int64_t                      oc,
+                                        int64_t                      ph,
+                                        int64_t                      pw,
+                                        const std::vector<double> &  bias,
+                                        const std::vector<int64_t> & merge_factors = {},
+                                        const std::vector<double> &  residual      = {}) {
+    const int64_t       gh               = h / ph;
+    const int64_t       gw               = w / pw;
+    const int64_t       tokens_per_image = gh * gw;
+    const int64_t       total_tokens     = n * tokens_per_image;
+    std::vector<double> out(static_cast<size_t>(total_tokens * oc), 0.0);
+
+    for (int64_t b = 0; b < n; ++b) {
+        for (int64_t t = 0; t < tokens_per_image; ++t) {
+            const auto [gy, gx] = DecodeTokenGrid(t, gh, gw, merge_factors);
+            const int64_t m     = b * tokens_per_image + t;
+            for (int64_t o = 0; o < oc; ++o) {
+                double acc = bias.empty() ? 0.0 : bias[static_cast<size_t>(o)];
+                for (int64_t c = 0; c < ic; ++c) {
+                    for (int64_t kh = 0; kh < ph; ++kh) {
+                        for (int64_t kw = 0; kw < pw; ++kw) {
+                            const int64_t ih    = gy * ph + kh;
+                            const int64_t iw    = gx * pw + kw;
+                            const size_t  x_idx = nhwc ? static_cast<size_t>((((b * h + ih) * w + iw) * ic) + c) :
+                                                         static_cast<size_t>((((b * ic + c) * h + ih) * w) + iw);
+                            const size_t  w_idx = static_cast<size_t>((((o * ic + c) * ph + kh) * pw) + kw);
+                            acc += x[x_idx] * weight_oihw[w_idx];
+                        }
+                    }
+                }
+                const size_t out_idx = static_cast<size_t>(m * oc + o);
+                if (!residual.empty()) {
+                    acc += residual[out_idx];
+                }
+                out[out_idx] = acc;
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<double> DeterministicU8(size_t count, uint32_t seed) {
+    std::vector<double> vals(count);
+    for (size_t i = 0; i < count; ++i) {
+        vals[i] = static_cast<double>((i * 37U + seed * 17U) % 256U);
+    }
+    return vals;
+}
+
+std::vector<double> DeterministicFloat(size_t count, double scale, int offset) {
+    std::vector<double> vals(count);
+    for (size_t i = 0; i < count; ++i) {
+        const int centered = static_cast<int>((i * 13U + static_cast<size_t>(offset)) % 23U) - 11;
+        vals[i]            = static_cast<double>(centered) * scale;
+    }
+    return vals;
+}
+
+// Guarded non-compact pitched tensor for contract verification.
+struct PitchedTensor {
+    static constexpr size_t  kGuard  = 64;
+    static constexpr uint8_t kPoison = 0xA5;
+
+    DType                dtype;
+    Dims                 shape;
+    Dims                 elem_strides;
+    std::vector<uint8_t> storage;
+    std::vector<bool>    logical;
+    DLTensor             view{};
+
+    PitchedTensor(DType dt, Dims dims, int64_t gap) : dtype(dt), shape(std::move(dims)) {
+        const int64_t bytes = core::DTypeBytes(dtype);
+        elem_strides.resize(shape.size());
+        int64_t span_elems = 1;
+        for (size_t axis = shape.size(); axis-- > 0;) {
+            elem_strides[axis] = axis + 1 == shape.size() ? 1 : span_elems + gap + static_cast<int64_t>(axis);
+            span_elems += (shape[axis] - 1) * elem_strides[axis];
+        }
+        const size_t span_bytes = static_cast<size_t>(span_elems * bytes);
+        storage.assign(kGuard + span_bytes + kGuard, kPoison);
+        logical.assign(span_bytes, false);
+        const int64_t total = core::ShapeSize(shape);
+        for (int64_t i = 0; i < total; ++i) {
+            const int64_t off = ByteOffset(i);
+            for (int64_t b = 0; b < bytes; ++b) {
+                logical[static_cast<size_t>(off + b)] = true;
+            }
+        }
+        view = core::MakeTensor(storage.data() + kGuard, dtype, shape.size(), shape.data(), elem_strides.data());
+    }
+
+    int64_t ByteOffset(int64_t linear) const {
+        const int64_t bytes = core::DTypeBytes(dtype);
+        int64_t       off   = 0;
+        for (size_t axis = shape.size(); axis-- > 0;) {
+            off += (linear % shape[axis]) * elem_strides[axis] * bytes;
+            linear /= shape[axis];
+        }
+        return off;
+    }
+
+    void Fill(const std::vector<double> & values) {
+        const int64_t total = core::ShapeSize(shape);
+        ASSERT_EQ(static_cast<int64_t>(values.size()), total);
+        uint8_t * base = storage.data() + kGuard;
+        for (int64_t i = 0; i < total; ++i) {
+            const int64_t off = ByteOffset(i);
+            if (dtype == core::dtype::kFloat32) {
+                const float v = static_cast<float>(values[static_cast<size_t>(i)]);
+                std::memcpy(base + off, &v, sizeof(v));
+            } else if (dtype == core::dtype::kFloat16) {
+                const _spe_fp16_ v = static_cast<_spe_fp16_>(static_cast<float>(values[static_cast<size_t>(i)]));
+                std::memcpy(base + off, &v, sizeof(v));
+            } else if (dtype == core::dtype::kUInt8) {
+                base[off] = static_cast<uint8_t>(values[static_cast<size_t>(i)]);
+            } else {
+                FAIL() << "unsupported dtype in PitchedTensor::Fill";
+            }
+        }
+    }
+
+    std::vector<double> ReadLogical() const {
+        const int64_t       total = core::ShapeSize(shape);
+        std::vector<double> out(static_cast<size_t>(total));
+        const uint8_t *     base = storage.data() + kGuard;
+        for (int64_t i = 0; i < total; ++i) {
+            const int64_t off = ByteOffset(i);
+            if (dtype == core::dtype::kFloat32) {
+                float v;
+                std::memcpy(&v, base + off, sizeof(v));
+                out[static_cast<size_t>(i)] = v;
+            } else if (dtype == core::dtype::kFloat16) {
+                _spe_fp16_ v;
+                std::memcpy(&v, base + off, sizeof(v));
+                out[static_cast<size_t>(i)] = static_cast<float>(v);
+            } else {
+                out[static_cast<size_t>(i)] = base[off];
+            }
+        }
+        return out;
+    }
+
+    void ExpectGuardsIntact() const {
+        for (size_t i = 0; i < storage.size(); ++i) {
+            if (i < kGuard || i - kGuard >= logical.size() || !logical[i - kGuard]) {
+                ASSERT_EQ(storage[i], kPoison) << "corrupted guard/gap byte at " << i;
+            }
+        }
+    }
+};
+
+}  // namespace
+
+TEST(OperatorPatchEmbed, MiniCpmDynamicU8ZOrderSequenceAndRejectsInvalidShape) {
+    using namespace core::dtype;
+    constexpr int64_t kOc    = 37;  // exercises oc % nb != 0 tail bias
+    const auto        w_vals = DeterministicFloat(static_cast<size_t>(kOc * 3 * 14 * 14), 0.015, 3);
+    const auto        b_vals = DeterministicFloat(static_cast<size_t>(kOc), 0.05, 1);
+
+    auto make_graph = [&]() -> std::pair<std::unique_ptr<framework::SpineGraph>, TensorMap> {
+        GraphBuilder b("minicpm_dynamic");
+        TensorMap    init;
+
+        b.AddInput("x", { 1, core::kSpineDynamicDim, core::kSpineDynamicDim, 3 }, kUInt8);
+        AddInitializer(b, init, "sub_c", kFloat16, {}, { 127.5 });
+        AddInitializer(b, init, "div_c", kFloat16, {}, { 127.5 });
+        AddInitializer(b, init, "w4d", kFloat16, { kOc, 3, 14, 14 }, w_vals);
+        AddInitializer(b, init, "bias", kFloat16, { kOc }, b_vals);
+        AddInitializer(b, init, "s0", kInt64, { 4 }, { -1, 56, 0, 3 });
+        AddInitializer(b, init, "s1", kInt64, { 7 }, { 0, 4, 14, -1, 4, 14, 3 });
+        AddInitializer(b, init, "s2", kInt64, { 6 }, { -1, 2, 2, 2, 2, 588 });
+        AddInitializer(b, init, "s3", kInt64, { 2 }, { -1, 588 });
+        AddInitializer(b, init, "ws", kInt64, { 2 }, { kOc, 588 });
+
+        b.AddTensor("xf", { 1, -1, -1, 3 }, kFloat16);
+        b.AddTensor("xs", { 1, -1, -1, 3 }, kFloat16);
+        b.AddTensor("xd", { 1, -1, -1, 3 }, kFloat16);
+        b.AddTensor("r0", { -1, 56, -1, 3 }, kFloat16);
+        b.AddTensor("r1", { -1, 4, 14, -1, 4, 14, 3 }, kFloat16);
+        b.AddTensor("t1", { -1, -1, 4, 4, 3, 14, 14 }, kFloat16);
+        b.AddTensor("r2", { -1, 2, 2, 2, 2, 588 }, kFloat16);
+        b.AddTensor("t2", { -1, 2, 2, 2, 2, 588 }, kFloat16);
+        b.AddTensor("r3", { -1, 588 }, kFloat16);
+        b.AddTensor("w2d", { kOc, 588 }, kFloat16);
+        b.AddOutput("y", { -1, kOc }, kFloat16);
+
+        b.AddNode("cast", "Cast", { "x" }, { "xf" })
+            .AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
+        b.AddNode("sub", "Sub", { "xf", "sub_c" }, { "xs" });
+        b.AddNode("div", "Div", { "xs", "div_c" }, { "xd" });
+        b.AddNode("rs0", "Reshape", { "xd", "s0" }, { "r0" });
+        b.AddNode("rs1", "Reshape", { "r0", "s1" }, { "r1" });
+        b.AddNode("tr1", "Transpose", { "r1" }, { "t1" }).AddAttribute("perm", Dims{ 0, 3, 1, 4, 6, 2, 5 });
+        b.AddNode("rs2", "Reshape", { "t1", "s2" }, { "r2" });
+        b.AddNode("tr2", "Transpose", { "r2" }, { "t2" }).AddAttribute("perm", Dims{ 0, 1, 3, 2, 4, 5 });
+        b.AddNode("rs3", "Reshape", { "t2", "s3" }, { "r3" });
+        b.AddNode("wrs", "Reshape", { "w4d", "ws" }, { "w2d" });
+        b.AddNode("gemm", "Gemm", { "r3", "w2d", "bias" }, { "y" }).AddAttribute("transB", 1);
+        return { b.Build(), std::move(init) };
+    };
+
+    auto [graph1, init] = make_graph();
+    const std::vector<std::pair<int64_t, int64_t>> shapes{
+        { 56,  56  },
+        { 112, 56  },
+        { 56,  112 },
+        { 56,  56  },
+    };
+    std::vector<TensorMap>           batches;
+    std::vector<std::vector<double>> refs;
+    std::vector<Dims>                out_shapes;
+    for (size_t s = 0; s < shapes.size(); ++s) {
+        const auto [h, w] = shapes[s];
+        const auto u8     = DeterministicU8(static_cast<size_t>(h * w * 3), static_cast<uint32_t>(s + 1));
+        batches.push_back({
+            { "x", MakeTensor(kUInt8, { 1, h, w, 3 }, u8) }
+        });
+
+        std::vector<double> norm(u8.size());
+        for (size_t i = 0; i < u8.size(); ++i) {
+            norm[i] = static_cast<double>(
+                static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>((u8[i] - 127.5) / 127.5))));
+        }
+        const auto w_q = Values(init.at("w4d"));
+        const auto b_q = Values(init.at("bias"));
+        refs.push_back(ReferencePatchEmbed(norm, 1, h, w, 3, /*nhwc=*/true, w_q, kOc, 14, 14, b_q, { 2, 2, 2, 2 }));
+        out_shapes.push_back({ (h / 14) * (w / 14), kOc });
+    }
+
+    const auto results = RunGraphSequence(std::move(graph1), batches, init, /*workers=*/4, "patch_embed_mmt4d");
+    ASSERT_EQ(results.size(), shapes.size());
+    for (size_t s = 0; s < shapes.size(); ++s) {
+        ExpectTensorNear(results[s].at("y"), kFloat16, out_shapes[s], refs[s], /*atol=*/3e-2, /*rtol=*/1e-2);
+    }
+
+    // Invalid dynamic shape not divisible by patch_size * merge_factors (50 % 56 != 0) must throw.
+    auto [graph2, init2] = make_graph();
+    const TensorMap bad{
+        { "x", MakeTensor(kUInt8, { 1, 50, 56, 3 }, DeterministicU8(50 * 56 * 3, 9)) }
+    };
+    EXPECT_THROW(RunGraph(std::move(graph2), bad, init2, /*workers=*/2), std::exception);
+}
+
+TEST(OperatorPatchEmbed, QwenU8TemporalRepeatWithFusedResidual) {
+    using namespace core::dtype;
+    constexpr int64_t kH = 32, kW = 64, kOc = 35, kL = (kH / 16) * (kW / 16);
+    GraphBuilder      b("qwen_residual");
+    TensorMap         init;
+
+    b.AddInput("x", { 1, kH, kW, 3 }, kUInt8);
+    b.AddInput("pos", { kL, kOc }, kFloat16);
+    AddInitializer(b, init, "sub_c", kFloat16, {}, { 127.5 });
+    AddInitializer(b, init, "div_c", kFloat16, {}, { 127.5 });
+
+    // Distinct weights in t=0 and t=1 slices so temporal folding is verified.
+    const auto          w5d = DeterministicFloat(static_cast<size_t>(kOc * 3 * 2 * 16 * 16), 0.01, 5);
+    std::vector<double> w_folded(static_cast<size_t>(kOc * 3 * 16 * 16), 0.0);
+    for (int64_t o = 0; o < kOc; ++o) {
+        for (int64_t c = 0; c < 3; ++c) {
+            for (int64_t a = 0; a < 256; ++a) {
+                const float w0 = static_cast<float>(static_cast<_spe_fp16_>(
+                    static_cast<float>(w5d[static_cast<size_t>((((o * 3 + c) * 2 + 0) * 256) + a)])));
+                const float w1 = static_cast<float>(static_cast<_spe_fp16_>(
+                    static_cast<float>(w5d[static_cast<size_t>((((o * 3 + c) * 2 + 1) * 256) + a)])));
+                w_folded[static_cast<size_t>((o * 3 + c) * 256 + a)] =
+                    static_cast<float>(static_cast<_spe_fp16_>(w0 + w1));
+            }
+        }
+    }
+    const auto b_vals = DeterministicFloat(static_cast<size_t>(kOc), 0.03, 7);
+    AddInitializer(b, init, "w2d", kFloat16, { kOc, 1536 }, w5d);
+    AddInitializer(b, init, "bias", kFloat16, { kOc }, b_vals);
+    AddInitializer(b, init, "s0", kInt64, { 4 }, { -1, 32, 0, 3 });
+    AddInitializer(b, init, "s1", kInt64, { 7 }, { 0, 2, 16, -1, 2, 16, 3 });
+    AddInitializer(b, init, "s2", kInt64, { 2 }, { -1, 256 });
+    AddInitializer(b, init, "s3", kInt64, { 2 }, { -1, 1536 });
+
+    b.AddTensor("xf", { 1, kH, kW, 3 }, kFloat16);
+    b.AddTensor("xs", { 1, kH, kW, 3 }, kFloat16);
+    b.AddTensor("xd", { 1, kH, kW, 3 }, kFloat16);
+    b.AddTensor("r0", { 1, 32, kW, 3 }, kFloat16);
+    b.AddTensor("r1", { 1, 2, 16, 2, 2, 16, 3 }, kFloat16);
+    b.AddTensor("t1", { 1, 2, 2, 2, 3, 16, 16 }, kFloat16);
+    b.AddTensor("r2", { 24, 256 }, kFloat16);
+    b.AddTensor("cat", { 24, 512 }, kFloat16);
+    b.AddTensor("r3", { kL, 1536 }, kFloat16);
+    b.AddTensor("mm", { kL, kOc }, kFloat16);
+    b.AddOutput("y", { kL, kOc }, kFloat16);
+
+    b.AddNode("cast", "Cast", { "x" }, { "xf" }).AddAttribute("to", int(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16));
+    b.AddNode("sub", "Sub", { "xf", "sub_c" }, { "xs" });
+    b.AddNode("div", "Div", { "xs", "div_c" }, { "xd" });
+    b.AddNode("rs0", "Reshape", { "xd", "s0" }, { "r0" });
+    b.AddNode("rs1", "Reshape", { "r0", "s1" }, { "r1" });
+    b.AddNode("tr1", "Transpose", { "r1" }, { "t1" }).AddAttribute("perm", Dims{ 0, 3, 1, 4, 6, 2, 5 });
+    b.AddNode("rs2", "Reshape", { "t1", "s2" }, { "r2" });
+    b.AddNode("cat_t", "Concat", { "r2", "r2" }, { "cat" }).AddAttribute("axis", 1);
+    b.AddNode("rs3", "Reshape", { "cat", "s3" }, { "r3" });
+    b.AddNode("gemm", "Gemm", { "r3", "w2d", "bias" }, { "mm" }).AddAttribute("transB", 1);
+    b.AddNode("add_pos", "Add", { "mm", "pos" }, { "y" });
+
+    const auto u8  = DeterministicU8(static_cast<size_t>(kH * kW * 3), 4);
+    const auto pos = DeterministicFloat(static_cast<size_t>(kL * kOc), 0.1, 2);
+    TensorMap  frame{
+         { "x",   MakeTensor(kUInt8,   { 1, kH, kW, 3 }, u8)  },
+         { "pos", MakeTensor(kFloat16, { kL, kOc },      pos) },
+    };
+    const auto result = RunGraph(b.Build(), frame, init, /*workers=*/4, "patch_embed_mmt4d_with_binary");
+
+    std::vector<double> norm(u8.size());
+    for (size_t i = 0; i < u8.size(); ++i) {
+        norm[i] = static_cast<double>(
+            static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>((u8[i] - 127.5) / 127.5))));
+    }
+    const auto ref = ReferencePatchEmbed(norm, 1, kH, kW, 3, /*nhwc=*/true, w_folded, kOc, 16, 16,
+                                         Values(init.at("bias")), { 2, 2 }, Values(frame.at("pos")));
+    ExpectTensorNear(result.at("y"), kFloat16, { kL, kOc }, ref, /*atol=*/5e-2, /*rtol=*/1e-2);
+}
+
+TEST(OperatorPatchEmbed, PerChannelRgbLutFp16AndFp32) {
+    using namespace core::dtype;
+    constexpr int64_t kH = 16, kW = 32, kOc = 20;
+    for (DType dtype : { kFloat32, kFloat16 }) {
+        SCOPED_TRACE(core::DTypeName(dtype));
+        GraphBuilder b("per_channel_lut");
+        TensorMap    init;
+        b.AddInput("x", { 1, kH, kW, 3 }, kUInt8);
+        AddInitializer(b, init, "mean", dtype, { 1, 1, 1, 3 }, { 123.675, 116.28, 103.53 });
+        AddInitializer(b, init, "inv_std", dtype, { 1, 1, 1, 3 }, { 1.0 / 58.395, 1.0 / 57.12, 1.0 / 57.375 });
+        const auto w_vals = DeterministicFloat(static_cast<size_t>(kOc * 3 * 8 * 8), 0.02, 11);
+        const auto b_vals = DeterministicFloat(static_cast<size_t>(kOc), 0.04, 5);
+        AddInitializer(b, init, "w", dtype, { kOc, 3, 8, 8 }, w_vals);
+        AddInitializer(b, init, "bias", dtype, { kOc }, b_vals);
+        AddInitializer(b, init, "rshape", kInt64, { 3 }, { 1, 8, kOc });
+
+        b.AddTensor("xf", { 1, kH, kW, 3 }, dtype);
+        b.AddTensor("xs", { 1, kH, kW, 3 }, dtype);
+        b.AddTensor("xm", { 1, kH, kW, 3 }, dtype);
+        b.AddTensor("cn", { 1, 2, 4, kOc }, dtype);
+        b.AddOutput("y", { 1, 8, kOc }, dtype);
+
+        b.AddNode("cast", "Cast", { "x" }, { "xf" }).AddAttribute("to", ToOnnxDType(dtype));
+        b.AddNode("sub", "Sub", { "xf", "mean" }, { "xs" });
+        b.AddNode("mul", "Mul", { "xs", "inv_std" }, { "xm" });
+        auto & conv     = b.AddNode("conv", "Conv", { "xm", "w", "bias" }, { "cn" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", Dims{ 8, 8 });
+        conv.AddAttribute("strides", Dims{ 8, 8 });
+        b.AddNode("rs", "Reshape", { "cn", "rshape" }, { "y" });
+
+        const auto u8 = DeterministicU8(static_cast<size_t>(kH * kW * 3), 6);
+        TensorMap  frame{
+             { "x", MakeTensor(kUInt8, { 1, kH, kW, 3 }, u8) }
+        };
+        const auto res = RunGraph(b.Build(), frame, init, /*workers=*/3, "patch_embed_mmt4d");
+
+        const auto          means = Values(init.at("mean"));
+        const auto          invs  = Values(init.at("inv_std"));
+        std::vector<double> norm(u8.size());
+        for (size_t i = 0; i < u8.size(); ++i) {
+            const size_t c = i % 3;
+            const double v = (u8[i] - means[c]) * invs[c];
+            norm[i]        = dtype == kFloat16 ? static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(v))) : v;
+        }
+        const auto ref = ReferencePatchEmbed(norm, 1, kH, kW, 3, /*nhwc=*/true, Values(init.at("w")), kOc, 8, 8,
+                                             Values(init.at("bias")));
+        ExpectTensorNear(res.at("y"), dtype, { 1, 8, kOc }, ref, dtype == kFloat16 ? 3e-2 : 1e-4,
+                         dtype == kFloat16 ? 1e-2 : 1e-4);
+    }
+}
+
+TEST(OperatorPatchEmbed, VitNchwFp32AndFusedCastFp16MultiWorker2DSplit) {
+    using namespace core::dtype;
+    constexpr int64_t kH = 64, kW = 64, kOc = 70;  // oc=70 -> non-multiple of nb, m_blocks=1..2 < 2*workers(8)
+    for (DType out_dtype : { kFloat32, kFloat16 }) {
+        SCOPED_TRACE(core::DTypeName(out_dtype));
+        GraphBuilder b("vit_nchw");
+        TensorMap    init;
+        b.AddInput("x", { 1, 3, kH, kW }, kFloat32);
+        const auto w_vals = DeterministicFloat(static_cast<size_t>(kOc * 3 * 16 * 16), 0.012, 9);
+        const auto b_vals = DeterministicFloat(static_cast<size_t>(kOc), 0.05, 3);
+        AddInitializer(b, init, "w", out_dtype, { kOc, 3, 16, 16 }, w_vals);
+        AddInitializer(b, init, "bias", out_dtype, { kOc }, b_vals);
+        AddInitializer(b, init, "rshape", kInt64, { 3 }, { 1, kOc, 16 });
+
+        std::string cur = "x";
+        if (out_dtype == kFloat16) {
+            b.AddTensor("x16", { 1, 3, kH, kW }, kFloat16);
+            b.AddNode("cast", "Cast", { "x" }, { "x16" }).AddAttribute("to", ToOnnxDType(kFloat16));
+            cur = "x16";
+        }
+        b.AddTensor("x_nhwc", { 1, kH, kW, 3 }, out_dtype);
+        b.AddTensor("c_nhwc", { 1, 4, 4, kOc }, out_dtype);
+        b.AddTensor("c_nchw", { 1, kOc, 4, 4 }, out_dtype);
+        b.AddTensor("c_flat", { 1, kOc, 16 }, out_dtype);
+        b.AddOutput("y", { 1, 16, kOc }, out_dtype);
+
+        b.AddNode("t_in", "Transpose", { cur }, { "x_nhwc" }).AddAttribute("perm", Dims{ 0, 2, 3, 1 });
+        auto & conv     = b.AddNode("conv", "Conv", { "x_nhwc", "w", "bias" }, { "c_nhwc" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", Dims{ 16, 16 });
+        conv.AddAttribute("strides", Dims{ 16, 16 });
+        b.AddNode("t_out0", "Transpose", { "c_nhwc" }, { "c_nchw" }).AddAttribute("perm", Dims{ 0, 3, 1, 2 });
+        b.AddNode("r_out", "Reshape", { "c_nchw", "rshape" }, { "c_flat" });
+        b.AddNode("t_out1", "Transpose", { "c_flat" }, { "y" }).AddAttribute("perm", Dims{ 0, 2, 1 });
+
+        const auto x_vals = DeterministicFloat(static_cast<size_t>(3 * kH * kW), 0.1, 4);
+        TensorMap  frame{
+             { "x", MakeTensor(kFloat32, { 1, 3, kH, kW }, x_vals) }
+        };
+        const auto res = RunGraph(b.Build(), frame, init, /*workers=*/8, "patch_embed_mmt4d");
+
+        std::vector<double> x_cmp = x_vals;
+        if (out_dtype == kFloat16) {
+            for (double & v : x_cmp) {
+                v = static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(v)));
+            }
+        }
+        const auto ref = ReferencePatchEmbed(x_cmp, 1, kH, kW, 3, /*nhwc=*/false, Values(init.at("w")), kOc, 16, 16,
+                                             Values(init.at("bias")));
+        ExpectTensorNear(res.at("y"), out_dtype, { 1, 16, kOc }, ref, out_dtype == kFloat16 ? 4e-2 : 1e-4,
+                         out_dtype == kFloat16 ? 1e-2 : 1e-4);
+    }
+}
+
+TEST(OperatorPatchEmbed, SwinBatchedNchwFp32AndFp16) {
+    using namespace core::dtype;
+    constexpr int64_t kN = 2, kH = 32, kW = 32, kOc = 24;
+    for (DType out_dtype : { kFloat32, kFloat16 }) {
+        SCOPED_TRACE(core::DTypeName(out_dtype));
+        GraphBuilder b("swin_batched");
+        TensorMap    init;
+        b.AddInput("x", { kN, 3, kH, kW }, kFloat32);
+        AddInitializer(b, init, "w", out_dtype, { kOc, 3, 4, 4 },
+                       DeterministicFloat(static_cast<size_t>(kOc * 3 * 4 * 4), 0.03, 2));
+        AddInitializer(b, init, "bias", out_dtype, { kOc }, DeterministicFloat(static_cast<size_t>(kOc), 0.05, 8));
+        AddInitializer(b, init, "rshape", kInt64, { 3 }, { kN, 64, kOc });
+
+        std::string cur = "x";
+        if (out_dtype == kFloat16) {
+            b.AddTensor("x16", { kN, 3, kH, kW }, kFloat16);
+            b.AddNode("cast", "Cast", { "x" }, { "x16" }).AddAttribute("to", ToOnnxDType(kFloat16));
+            cur = "x16";
+        }
+        b.AddTensor("x_nhwc", { kN, kH, kW, 3 }, out_dtype);
+        b.AddTensor("c_nhwc", { kN, 8, 8, kOc }, out_dtype);
+        b.AddOutput("y", { kN, 64, kOc }, out_dtype);
+
+        b.AddNode("t_in", "Transpose", { cur }, { "x_nhwc" }).AddAttribute("perm", Dims{ 0, 2, 3, 1 });
+        auto & conv     = b.AddNode("conv", "Conv", { "x_nhwc", "w", "bias" }, { "c_nhwc" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", Dims{ 4, 4 });
+        conv.AddAttribute("strides", Dims{ 4, 4 });
+        b.AddNode("r_out", "Reshape", { "c_nhwc", "rshape" }, { "y" });
+
+        const auto x_vals = DeterministicFloat(static_cast<size_t>(kN * 3 * kH * kW), 0.1, 6);
+        TensorMap  frame{
+             { "x", MakeTensor(kFloat32, { kN, 3, kH, kW }, x_vals) }
+        };
+        const auto res = RunGraph(b.Build(), frame, init, /*workers=*/4, "patch_embed_mmt4d");
+
+        std::vector<double> x_cmp = x_vals;
+        if (out_dtype == kFloat16) {
+            for (double & v : x_cmp) {
+                v = static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(v)));
+            }
+        }
+        const auto ref = ReferencePatchEmbed(x_cmp, kN, kH, kW, 3, /*nhwc=*/false, Values(init.at("w")), kOc, 4, 4,
+                                             Values(init.at("bias")));
+        ExpectTensorNear(res.at("y"), out_dtype, { kN, 64, kOc }, ref, out_dtype == kFloat16 ? 2e-2 : 1e-4,
+                         out_dtype == kFloat16 ? 1e-2 : 1e-4);
+    }
+}
+
+TEST(OperatorPatchEmbed, PitchedNonCompactViewsAndGuardsIntact) {
+    using namespace core::dtype;
+    namespace pe = mlir::speir::speoperator::patch_embed_detail;
+
+    // Directly exercise pitched x, residual, and output views across a batch/height
+    // boundary mid-M-block (N=2, H=8, W=8, P=4 -> gh=2, gw=2, 4 tokens/image, 8 total).
+    constexpr int64_t kN = 2, kH = 8, kW = 8, kIc = 3, kOc = 20, kP = 4;
+    const auto        backend = spert::backend_info(spert::default_backend());
+    SpineArchInfoDef  arch_info{};
+    SpineCoreInfo::GetSpineCoreArchInfo(arch_info, static_cast<SpineCoreArchID>(backend.core_arch_id));
+    const uint64_t arch = arch_info.value;
+    const int64_t  mb   = 8;
+    const int64_t  nb   = 16;
+    const int64_t  kb   = 8;
+    const bool     perm = true;  // FP32 RVV/scalar uses perm_inner=true
+
+    // Prepare logical OIHW weight [kOc, kIc, kP, kP] and pack into NHWC HWC-order
+    // MMT4D layout [1, nc, kc, kb, nb] (perm_inner=true) directly in C++.
+    const auto         w_vals = DeterministicFloat(static_cast<size_t>(kOc * kIc * kP * kP), 0.05, 3);
+    const auto         b_vals = DeterministicFloat(static_cast<size_t>(kOc), 0.1, 1);
+    std::vector<float> b_f32(b_vals.begin(), b_vals.end());
+    const int64_t      k  = kIc * kP * kP;
+    const int64_t      nc = (kOc + nb - 1) / nb;
+    const int64_t      kc = (k + kb - 1) / kb;
+    std::vector<float> w_packed(static_cast<size_t>(nc * kc * kb * nb), 0.0f);
+    std::vector<float> pad_f32(static_cast<size_t>(kc * kb), 0.0f);
+    for (int64_t o = 0; o < kOc; ++o) {
+        const int64_t n_blk = o / nb;
+        const int64_t n_in  = o % nb;
+        for (int64_t kh = 0; kh < kP; ++kh) {
+            for (int64_t kw = 0; kw < kP; ++kw) {
+                for (int64_t c = 0; c < kIc; ++c) {
+                    const int64_t kk    = (kh * kP + kw) * kIc + c;
+                    const int64_t k_blk = kk / kb;
+                    const int64_t k_in  = kk % kb;
+                    const size_t  src   = static_cast<size_t>((((o * kIc + c) * kP + kh) * kP) + kw);
+                    const size_t  dst   = static_cast<size_t>((((n_blk * kc + k_blk) * kb + k_in) * nb) + n_in);
+                    w_packed[dst]       = static_cast<float>(w_vals[src]);
+                }
+            }
+        }
+    }
+
+    // Build scalar LUT [1, 256]: (u - 127.5) / 127.5.
+    std::vector<float> lut_f32(256);
+    for (int i = 0; i < 256; ++i) {
+        lut_f32[static_cast<size_t>(i)] = (static_cast<float>(i) - 127.5f) / 127.5f;
+    }
+
+    // Pitched x [N, H, W, C] (u8), pitched residual [N, 2, 2, Oc] (f32), pitched out [N, 2, 2, Oc] (f32).
+    PitchedTensor x_buf(kUInt8, { kN, kH, kW, kIc }, /*gap=*/5);
+    PitchedTensor res_buf(kFloat32, { kN, 2, 2, kOc }, /*gap=*/7);
+    PitchedTensor out_buf(kFloat32, { kN, 2, 2, kOc }, /*gap=*/9);
+    const auto    u8_vals  = DeterministicU8(static_cast<size_t>(kN * kH * kW * kIc), 12);
+    const auto    res_vals = DeterministicFloat(static_cast<size_t>(kN * 2 * 2 * kOc), 0.2, 4);
+    x_buf.Fill(u8_vals);
+    res_buf.Fill(res_vals);
+
+    std::array<int64_t, 5> w_shape{ 1, nc, kc, kb, nb };
+    std::array<int64_t, 1> b_shape{ kOc };
+    std::array<int64_t, 1> p_shape{ kc * kb };
+    std::array<int64_t, 2> l_shape{ 1, 256 };
+    DLTensor               w_t   = core::MakeTensor(w_packed.data(), kFloat32, 5, w_shape.data());
+    DLTensor               b_t   = core::MakeTensor(b_f32.data(), kFloat32, 1, b_shape.data());
+    DLTensor               pad_t = core::MakeTensor(pad_f32.data(), kFloat32, 1, p_shape.data());
+    DLTensor               lut_t = core::MakeTensor(lut_f32.data(), kFloat32, 2, l_shape.data());
+
+    pe::Attributes attrs{};
+    attrs.ph           = kP;
+    attrs.pw           = kP;
+    attrs.ic           = kIc;
+    attrs.oc           = kOc;
+    attrs.mb           = mb;
+    attrs.nb           = nb;
+    attrs.kb           = kb;
+    attrs.perm_inner   = perm;
+    attrs.nhwc         = true;
+    attrs.has_lut      = true;
+    attrs.has_residual = true;
+    attrs.output_kind  = 2;  // NHWC 4D output -> forces pitch splits across gh and batch rows inside an M-block!
+    attrs.epilogue     = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+
+    pe::Selection sel{};
+    ASSERT_EQ(pe::Select(attrs, kFloat32, kFloat32, arch, &sel), nullptr);
+    const std::array<DLTensor, 6> in_descs{ x_buf.view, w_t, b_t, pad_t, lut_t, res_buf.view };
+    mlir::speir::speoperator::workspace_detail::Prepared<pe::Context> prep{};
+    ASSERT_EQ(pe::BindPlan(sel, in_descs.data(), in_descs.size(), out_buf.view, /*workers=*/2, &prep), nullptr);
+
+    std::vector<uint8_t>            ws(prep.worker_bytes * 2, 0);
+    const std::array<DLTensor *, 6> in_ptrs{ &x_buf.view, &w_t, &b_t, &pad_t, &lut_t, &res_buf.view };
+    for (int64_t wid = 0; wid < 2; ++wid) {
+        pe::Forward(prep.context, in_ptrs.data(), out_buf.view, wid, 2, spert::SharedBufferView{}, ws.data());
+    }
+
+    x_buf.ExpectGuardsIntact();
+    res_buf.ExpectGuardsIntact();
+    out_buf.ExpectGuardsIntact();
+
+    std::vector<double> norm(u8_vals.size());
+    for (size_t i = 0; i < u8_vals.size(); ++i) {
+        norm[i] = (u8_vals[i] - 127.5) / 127.5;
+    }
+    const auto ref =
+        ReferencePatchEmbed(norm, kN, kH, kW, kIc, /*nhwc=*/true, w_vals, kOc, kP, kP, b_vals, {}, res_vals);
+    const auto actual = out_buf.ReadLogical();
+    ASSERT_EQ(actual.size(), ref.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        EXPECT_NEAR(actual[i], ref[i], 1e-4) << "at index " << i;
+    }
+}
+
+}  // namespace spacemit::test

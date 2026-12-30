@@ -7,6 +7,7 @@ spine_add_executable(
   operator/attention/attention_test.cc
   operator/convolution/conv_test.cc
   operator/convolution/conv_transpose_test.cc
+  operator/convolution/patch_embed_test.cc
   operator/matmul/matmul_test.cc
   operator/normalization/normalization_test.cc
   operator/operator_test_utils.cc

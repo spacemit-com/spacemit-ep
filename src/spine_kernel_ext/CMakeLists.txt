@@ -26,6 +26,7 @@ add_library(
   ${SPINE_KERNEL_EXT_RVV_SRCS}
   ${SPINE_KERNEL_EXT_IME2_SRCS}
   ../contrib_ops/deform_conv2d.cc
+  ../contrib_ops/patch_embed.cc
   ../contrib_ops/grid_sample.cc
   ../contrib_ops/rotary_embedding.cc
   ../contrib_ops/attention.cc

@@ -76,6 +76,8 @@ Rules MakeRules() {
         meta::ConvTranspose, sym::ConvTranspose, BuildPolicy::kMetaFirst);
     add({"pd_op.deform_conv2d", "pd_op.deform_conv2d_mmt4d"},
         meta::DeformConv, sym::DeformConv, BuildPolicy::kMetaFirst);
+    add({"pd_op.patch_embed", "pd_op.patch_embed_mmt4d"},
+        meta::PatchEmbed, sym::PatchEmbed, BuildPolicy::kMetaFirst);
     // Handwritten Pool ops also have callers of the name-based inference APIs.
     add({"pd_op.pool1d_avg", "pd_op.pool2d_avg", "pd_op.pool3d_avg", "pd_op.poolnd_global_avg",
          "pd_op.pool1d_max", "pd_op.pool2d_max", "pd_op.pool3d_max", "pd_op.poolnd_global_max"},

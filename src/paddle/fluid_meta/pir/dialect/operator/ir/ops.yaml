@@ -1192,3 +1192,17 @@
   args: (Tensor x, Tensor gate)
   output: Tensor(out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: patch_embed
+  # Semantic non-overlapping 2D patch embedding (vision/spectrogram encoders).
+  # Operands follow the 9-slot dense QDQ convention plus optional UINT8 norm_lut.
+  args: (Tensor x, Tensor weight, Tensor bias, Tensor x_scale, Tensor x_zp, Tensor weight_scale, Tensor weight_zp, Tensor out_scale, Tensor out_zp, Tensor norm_lut, int64_t[] patch_size, int64_t[] strides = {}, int64_t[] merge_factors = {}, int64_t temporal_repeat = 1, str data_format = "NHWC", str weight_format = "OIHW", str output_format = "NLC", str precision = "float", DataType out_dtype = DataType::UNDEFINED)
+  optional: bias, x_scale, x_zp, weight_scale, weight_zp, out_scale, out_zp, norm_lut
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: patch_embed_mmt4d
+  # Target-specialized patch embedding consuming pre-packed MMT4D weights and
+  # compact non-null trailing operands (norm_lut, residual) for Default and TC.
+  args: (Tensor x, Tensor packed_weight, Tensor bias, Tensor pad, Tensor norm_lut, Tensor residual, int64_t[] patch_size, int64_t[] merge_factors = {}, str data_format = "NHWC", str output_format = "NLC", int64_t[] logical_weight_shape = {}, int64_t mb = 0, int64_t nb = 0, int64_t kb = 0, bool perm_inner = false, int64_t epilogue = 0, str precision = "float", bool has_lut = false, bool has_residual = false, DataType out_dtype = DataType::UNDEFINED)
+  optional: norm_lut, residual
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface

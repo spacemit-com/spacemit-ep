@@ -6,6 +6,7 @@
 #include <unordered_set>
 #include "paddle/cinn/hlir/framework/operator_call.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_epilogue_fusion_pass.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/spine_conv_add_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/graph_dead_code_elimination_pass.h"
@@ -31,6 +32,19 @@ void ValidateOperationContracts(const ::pir::Block & block) {
     for (const auto & op : block) {
         if (FindOperatorCallSpec(op.name())) ValidateWholeOperator(op, false);
         if (op.name() == "pd_op.gather") ::paddle::dialect::ValidateGatherOperation(op, false);
+        if (op.name() == "pd_op.patch_embed" || op.name() == "pd_op.patch_embed_mmt4d") {
+            std::vector<::pir::Type> types;
+            types.reserve(op.num_operands());
+            for (uint32_t i = 0; i < op.num_operands(); ++i) {
+                const auto v = op.operand_source(i);
+                types.push_back(v ? v.type() : ::pir::Type{});
+            }
+            if (op.name() == "pd_op.patch_embed") {
+                ::paddle::dialect::ValidatePatchEmbed(types, op.attributes(), false);
+            } else {
+                ::paddle::dialect::ValidatePatchEmbedMmt4d(types, op.attributes(), false);
+            }
+        }
         if (op.name() == "pd_op.quantize_linear" || op.name() == "pd_op.dequantize_linear") {
             PADDLE_ENFORCE_EQ(op.num_operands() == 3 && op.num_results() == 1 &&
                               op.operand_source(0) && op.operand_source(1) && op.operand_source(2), true,
@@ -143,6 +157,7 @@ TargetSpecializationOptions DefaultSpecializationOptions(bool disable_float16_ep
     policy.dynamic_zero_point = true;
     policy.fp32_conv_reduction = true;
     policy.deform_conv2d = dialect::ir::OpSpecializationPolicy::DeformConvPlan::kNative;
+    policy.patch_embed = true;
     policy.matmul.promote_vectors = true;
     policy.matmul.prepacked_transpose_a = true;
     policy.matmul.require_fixed_positive_rhs = true;

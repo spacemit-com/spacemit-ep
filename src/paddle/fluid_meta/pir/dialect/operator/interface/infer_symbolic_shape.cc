@@ -8,6 +8,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/grid_sample_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/rotary_embedding_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
@@ -274,6 +275,53 @@ bool DeformConv(::pir::Operation * op, Context * ctx, const std::string & name) 
     const auto result = InferMetaForOp(name, op->operands_source(), op->attributes());
     const auto dims = result.at(0).cast<::pir::DenseTensorType>().dims();
     SetShape(ctx, op->result(0), {C(dims[0]), C(dims[1]), C(dims[2]), C(dims[3])});
+    return true;
+}
+
+bool PatchEmbed(::pir::Operation * op, Context * ctx, const std::string & name) {
+    const auto types  = InferenceInputTypes(op->operands_source());
+    const auto schema = name == "pd_op.patch_embed_mmt4d" ? ValidatePatchEmbedMmt4d(types, op->attributes(), false) :
+                                                            ValidatePatchEmbed(types, op->attributes(), false);
+    const auto x      = GetShape(ctx, op->operand_source(0));
+    if (x.size() != 4) {
+        return false;
+    }
+    const bool    nhwc = (schema.data_format == "NHWC");
+    const DimExpr n    = x[0];
+    const DimExpr h    = nhwc ? x[1] : x[2];
+    const DimExpr w    = nhwc ? x[2] : x[3];
+    const DimExpr c    = nhwc ? x[3] : x[1];
+    ctx->AddEqualCstr(c, C(schema.ic));
+
+    const DimExpr hp = h / C(schema.ph);
+    const DimExpr wp = w / C(schema.pw);
+    const DimExpr p  = hp * wp;
+
+    std::vector<DimExpr> out;
+    if (schema.output_format == "NLC") {
+        out = { n, p, C(schema.oc) };
+    } else if (schema.output_format == "LC") {
+        out = { (n.isa<int64_t>() && n.Get<int64_t>() == 1) ? p : (n * p), C(schema.oc) };
+    } else {
+        out = { n, hp, wp, C(schema.oc) };
+    }
+    for (size_t i = 0; i < out.size() && i < schema.out_dims.size(); ++i) {
+        if (schema.out_dims[i] >= 0) {
+            out[i] = C(schema.out_dims[i]);
+        }
+    }
+    if (name == "pd_op.patch_embed_mmt4d") {
+        const auto has_res = op->attribute("has_residual").dyn_cast<::pir::BoolAttribute>();
+        if (has_res && has_res.data() && op->num_operands() >= 5) {
+            const auto res = GetShape(ctx, op->operand_source(op->num_operands() - 1));
+            if (res.size() == out.size()) {
+                for (size_t i = 0; i < out.size(); ++i) {
+                    ctx->AddEqualCstr(out[i], res[i]);
+                }
+            }
+        }
+    }
+    SetShape(ctx, op->result(0), out);
     return true;
 }
 

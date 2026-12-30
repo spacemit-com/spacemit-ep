@@ -153,6 +153,7 @@ std::unordered_map<std::string, OperatorSpec> BuiltinOperators() {
         { "pd_op.conv2d_gdw_pack_weight",                { &SingleOutput<CreatePreparationPackDispatch> }                               },
         { "pd_op.matmul_mmt4d_pack_weight",              { &SingleOutput<CreatePreparationPackDispatch> }                               },
         { "pd_op.deform_conv2d_mmt4d",                   { &SameTypeOutput<CreateDeformConvDispatch>, LayoutRule::kChannelsLast }       },
+        { "pd_op.patch_embed_mmt4d",                     { &SingleOutput<CreatePatchEmbedDispatch> }                                    },
         { "pd_op.conv2d_im2col_mmt4d",                   { &SingleOutput<CreateConvMmt4dDispatch>, LayoutRule::kChannelsLast }          },
         { "pd_op.conv2d_im2col_mmt4d_with_binary",
          { &SingleOutput<CreateConvMmt4dDispatch>, LayoutRule::kChannelsLast }                                                          },

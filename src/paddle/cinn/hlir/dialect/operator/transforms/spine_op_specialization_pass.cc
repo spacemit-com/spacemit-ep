@@ -22,6 +22,7 @@
 #include "paddle/common/conv_transpose_quantization.h"
 #include "paddle/common/ddim.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_type.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
@@ -604,6 +605,7 @@ class OpSpecializationPass : public ::pir::Pass {
         std::vector<::pir::Operation *> conv_ops;
         std::vector<::pir::Operation *> conv_transpose_ops;
         std::vector<::pir::Operation *> deform_ops;
+        std::vector<::pir::Operation *> patch_embed_ops;
         std::vector<::pir::Operation *> matmul_ops;
         std::vector<::pir::Operation *> pool_ops;
         std::vector<::pir::Operation *> transpose_ops;
@@ -627,6 +629,8 @@ class OpSpecializationPass : public ::pir::Pass {
             } else if (name == "pd_op.deform_conv2d" &&
                        policy_.deform_conv2d != OpSpecializationPolicy::DeformConvPlan::kDisabled) {
                 deform_ops.push_back(&sub);
+            } else if (name == "pd_op.patch_embed" && policy_.patch_embed) {
+                patch_embed_ops.push_back(&sub);
             } else if (IsConvTranspose(&sub)) {
                 conv_transpose_ops.push_back(&sub);
             } else if (sub.isa<MatmulOp>()) {
@@ -713,6 +717,9 @@ class OpSpecializationPass : public ::pir::Pass {
         }
         for (auto * conv : deform_ops) {
             RewriteDeformConv2d(builder, conv, outputs);
+        }
+        for (auto * pe : patch_embed_ops) {
+            RewritePatchEmbed(builder, pe, outputs);
         }
         for (auto * conv : conv_transpose_ops) {
             RewriteConvTranspose(builder, conv, outputs);
@@ -1614,6 +1621,147 @@ class OpSpecializationPass : public ::pir::Pass {
         PreserveAlgorithmGeometry(conv, algorithm);
         ::pir::ReplaceValueAndOutputs(conv->result(0), algorithm->result(0), outputs);
         conv->Erase();
+    }
+
+    void RewritePatchEmbed(::pir::Builder & builder, ::pir::Operation * op, std::vector<::pir::Value> * outputs) {
+        auto * ctx = builder.ir_context();
+        std::vector<::pir::Type> in_types;
+        in_types.reserve(op->num_operands());
+        for (uint32_t i = 0; i < op->num_operands(); ++i) {
+            const auto v = op->operand_source(i);
+            in_types.push_back(v ? v.type() : ::pir::Type{});
+        }
+        const auto schema = ::paddle::dialect::ValidatePatchEmbed(in_types, op->attributes(), /*require_static=*/false);
+        const std::string precision = ReadStrOrDefault(op, "precision", "float");
+        PADDLE_ENFORCE_EQ(precision, std::string("float"),
+                          ::common::errors::Unimplemented("Stage-1 patch_embed specialization supports float only"));
+
+        builder.set_insertion_point(op);
+        const ::pir::Value x        = op->operand_source(0);
+        ::pir::Value       weight   = op->operand_source(1);
+        const ::pir::Value bias     = op->num_operands() > 2 ? op->operand_source(2) : ::pir::Value{};
+        const ::pir::Value norm_lut = op->num_operands() > 9 ? op->operand_source(9) : ::pir::Value{};
+
+        // Fold static temporal_repeat > 1 float weight [Cout, C, T, Ph, Pw] -> [Cout, C, Ph, Pw]
+        // by summing along T in FP32 accumulation and checking target dtype finiteness.
+        if (schema.temporal_repeat > 1) {
+            auto * constants = ::pir::GraphTensors(*this);
+            PADDLE_ENFORCE_EQ(constants != nullptr && constants->IsInitializer(weight), true,
+                              ::common::errors::InvalidArgument("patch_embed temporal_repeat > 1 requires initializer weight"));
+            const auto raw = constants->Find(weight);
+            PADDLE_ENFORCE_EQ(raw.has_value(), true,
+                              ::common::errors::InvalidArgument("patch_embed temporal_repeat > 1 requires weight payload"));
+            const bool    is_fp16    = schema.compute_dtype.isa<::pir::Float16Type>();
+            const size_t  elem_bytes = is_fp16 ? sizeof(_spe_fp16_) : sizeof(float);
+            const int64_t oc         = schema.oc;
+            const int64_t ic         = schema.ic;
+            const int64_t t_rep      = schema.temporal_repeat;
+            const int64_t area       = schema.ph * schema.pw;
+            const size_t  out_elems  = static_cast<size_t>(oc) * static_cast<size_t>(ic) * static_cast<size_t>(area);
+            PADDLE_ENFORCE_EQ(raw->size(), out_elems * static_cast<size_t>(t_rep) * elem_bytes,
+                              ::common::errors::InvalidArgument("patch_embed OITHW payload size mismatch"));
+            std::vector<uint8_t> folded(out_elems * elem_bytes);
+            for (int64_t o = 0; o < oc; ++o) {
+                for (int64_t c = 0; c < ic; ++c) {
+                    for (int64_t a = 0; a < area; ++a) {
+                        float acc = 0.0f;
+                        for (int64_t t = 0; t < t_rep; ++t) {
+                            const size_t src_idx =
+                                static_cast<size_t>((((o * ic + c) * t_rep + t) * area) + a);
+                            if (is_fp16) {
+                                _spe_fp16_ h;
+                                std::memcpy(&h, raw->data() + src_idx * sizeof(h), sizeof(h));
+                                acc += static_cast<float>(h);
+                            } else {
+                                float f;
+                                std::memcpy(&f, raw->data() + src_idx * sizeof(f), sizeof(f));
+                                acc += f;
+                            }
+                        }
+                        const size_t dst_idx = static_cast<size_t>((o * ic + c) * area + a);
+                        if (is_fp16) {
+                            const _spe_fp16_ out_h = static_cast<_spe_fp16_>(acc);
+                            PADDLE_ENFORCE_EQ(std::isfinite(static_cast<float>(out_h)), true,
+                                              ::common::errors::InvalidArgument(
+                                                  "patch_embed temporal_repeat weight fold overflows FP16"));
+                            std::memcpy(folded.data() + dst_idx * sizeof(out_h), &out_h, sizeof(out_h));
+                        } else {
+                            PADDLE_ENFORCE_EQ(std::isfinite(acc), true,
+                                              ::common::errors::InvalidArgument(
+                                                  "patch_embed temporal_repeat weight fold overflows FP32"));
+                            std::memcpy(folded.data() + dst_idx * sizeof(acc), &acc, sizeof(acc));
+                        }
+                    }
+                }
+            }
+            const auto folded_type = DenseTensorType::get(
+                ctx, schema.compute_dtype, ::common::make_ddim({ oc, ic, schema.ph, schema.pw }));
+            weight = constants->RegisterConstant(*op->GetParent(), folded_type, std::move(folded),
+                                                 "patch_embed_folded_weight");
+        }
+
+        const auto tile = hlir::framework::DecideInnerTileMMT4D(
+            caps_, op, hlir::framework::Mmt4dAlgorithm::kStandard, /*int8_hp_scale_safe=*/false,
+            /*disable_float16_epilogue=*/true);
+
+        const int64_t k  = schema.ic * schema.ph * schema.pw;
+        const int64_t kc = (k - 1) / tile.kb + 1;
+        ::pir::Value  packed_weight;
+        if (schema.data_format == "NHWC") {
+            packed_weight =
+                builder.Build<Conv2dMmt4dPackWeightOp>(weight, tile.nb, tile.kb, tile.perm_inner, 0, 0, 1).result(0);
+        } else {
+            // NCHW keeps CHW K-order [ic, kh, kw] via reshape + matmul_mmt4d_pack_weight(transB=true).
+            auto w_2d = builder.Build<::paddle::dialect::ReshapeOp>(
+                weight, std::vector<int64_t>{ schema.oc, k }).result(0);
+            packed_weight =
+                builder.Build<MatmulMmt4dPackWeightOp>(w_2d, tile.nb, tile.kb, /*transB=*/true, tile.perm_inner).result(0);
+        }
+
+        ::pir::Value prepared_bias = CastBiasToF32(builder, bias);
+        if (!prepared_bias) {
+            prepared_bias = ::paddle::dialect::BuildAssignValue(
+                builder, 0.0, { schema.oc }, ::pir::Float32Type::get(ctx));
+        }
+        ::pir::Value pad = ::paddle::dialect::BuildAssignValue(
+            builder, 0.0, { kc * tile.kb }, schema.compute_dtype);
+
+        std::vector<::pir::Value> operands{ x, packed_weight, prepared_bias, pad };
+        const bool                has_lut = static_cast<bool>(norm_lut);
+        if (has_lut) {
+            operands.push_back(norm_lut);
+        }
+
+        const auto make_int_array = [&](const std::vector<int64_t> & vals) {
+            std::vector<::pir::Attribute> elems;
+            elems.reserve(vals.size());
+            for (int64_t v : vals) {
+                elems.push_back(::pir::Int64Attribute::get(ctx, v));
+            }
+            return ::pir::ArrayAttribute::get(ctx, elems);
+        };
+        ::pir::AttributeMap attrs;
+        attrs["patch_size"]           = make_int_array({ schema.ph, schema.pw });
+        attrs["merge_factors"]        = make_int_array(ReadIntVecOrDefault(op, "merge_factors", {}));
+        attrs["data_format"]          = ::pir::StrAttribute::get(ctx, schema.data_format);
+        attrs["output_format"]        = ::pir::StrAttribute::get(ctx, schema.output_format);
+        attrs["logical_weight_shape"] = make_int_array({ schema.oc, schema.ic, schema.ph, schema.pw });
+        attrs["mb"]                   = ::pir::Int64Attribute::get(ctx, tile.mb);
+        attrs["nb"]                   = ::pir::Int64Attribute::get(ctx, tile.nb);
+        attrs["kb"]                   = ::pir::Int64Attribute::get(ctx, tile.kb);
+        attrs["perm_inner"]           = ::pir::BoolAttribute::get(ctx, tile.perm_inner);
+        attrs["epilogue"]             = ::pir::Int64Attribute::get(ctx, DenseEpilogue(/*hp_bias=*/false, "float"));
+        attrs["precision"]            = ::pir::StrAttribute::get(ctx, "float");
+        attrs["has_lut"]              = ::pir::BoolAttribute::get(ctx, has_lut);
+        attrs["has_residual"]         = ::pir::BoolAttribute::get(ctx, false);
+        if (const auto od = op->attribute("out_dtype")) {
+            attrs["out_dtype"] = od;
+        }
+        auto * algorithm = builder.Build(operands, attrs, { op->result(0).type() },
+                                         ctx->GetRegisteredOpInfo("pd_op.patch_embed_mmt4d"));
+        ::pir::CopySourceProvenance(op->result(0), algorithm->result(0));
+        ::pir::ReplaceValueAndOutputs(op->result(0), algorithm->result(0), outputs);
+        op->Erase();
     }
 
     void RewriteDeformConv2d(::pir::Builder & builder, ::pir::Operation * conv, std::vector<::pir::Value> * outputs) {

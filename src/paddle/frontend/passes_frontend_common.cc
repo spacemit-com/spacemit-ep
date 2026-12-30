@@ -14,6 +14,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/attention_layout_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_precision_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/matmul_dequant_fusion_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/patch_embed_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/rotary_embedding_fusion_pass.h"
 
 #include "paddle/fluid_meta/pir/transforms/general/constant_folding_pass.h"
@@ -53,6 +54,7 @@ FrontendPassOptions DefaultFrontendOptions(int64_t dense_accuracy_level) {
     options.fp32_attention_to_fp16 = dense_accuracy_level == 1;
     options.move_attention_casts = options.fp32_attention_to_fp16;
     options.expand_attention_fp16_region = options.fp32_attention_to_fp16;
+    options.fuse_patch_embed = true;
     options.qdq.allow_native_requantization = dense_accuracy_level != 0;
     options.qdq.transport_max = true;
     options.qdq.dynamic_matmul = true;
@@ -224,6 +226,20 @@ void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPa
         }
         pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
         pm.Run(program);
+    }
+
+    if (options.fuse_patch_embed) {
+        int64_t            fused_patch_embeds = 0;
+        ::pir::PassManager patch_pm(program->module_op().ir_context());
+        patch_pm.AddPass(graph.Bind(pir::CreatePatchEmbedFusionPass(&fused_patch_embeds)));
+        patch_pm.Run(program);
+        if (fused_patch_embeds > 0) {
+            ::pir::PassManager cleanup_pm(program->module_op().ir_context());
+            cleanup_pm.AddPass(graph.Bind(pir::CreateRemoveRedundantTransposePass()));
+            cleanup_pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
+            cleanup_pm.Run(program);
+            if (infer) RunPassesInferShape(imported, ShapePhase::kPrepare);
+        }
     }
 
     // Run shared-weight batch merge after every QDQ propagation/fusion round
