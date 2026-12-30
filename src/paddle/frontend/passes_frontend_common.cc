@@ -33,6 +33,7 @@
 #include "paddle/fluid_meta/pir/transforms/general/shape_reshape_fold_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/tensor_view_canonicalize_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/concat_slice_elimination_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/slice_propagation_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/slice_to_split_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/scalar_gather_to_slice_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/shared_weight_batch_merge_pass.h"
@@ -117,6 +118,8 @@ static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & grap
     pm.AddPass(graph.Bind(pir::CreateSliceToSplitPass()));
     pm.AddPass(graph.Bind(pir::CreateConcatSliceEliminationPass()));
     pm.AddPass(graph.Bind(pir::CreateGraphDeadCodeEliminationPass()));
+    // Remove orphaned DQ edges before counting the consumers of each value.
+    pm.AddPass(graph.Bind(pir::CreateSlicePropagationPass()));
     // Bias fusion exposes terminal Split views for whole-chain folding.
     pm.AddPass(graph.Bind(pir::CreateMatmulSplitBiasPass()));
     pm.AddPass(graph.Bind(pir::CreateMatmulViewFoldPass()));
