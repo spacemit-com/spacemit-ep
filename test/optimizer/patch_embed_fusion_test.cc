@@ -1063,6 +1063,50 @@ TEST(PatchEmbedFusion, Int8VitRequantSwinDequantHpAndNegativeControls) {
         EXPECT_TRUE(pir::ValueDtype(pe_ops[0]->operand_source(0)).isa<pir::Int8Type>());
         EXPECT_EQ(FindOps(*imported.program, "pd_op.quantize_linear").size(), 1U);
     }
+
+    // 4. Negative control: broadcast Add after INT8 Dequant patch_embed_mmt4d must NOT fuse as residual.
+    {
+        SpineGraphTestBuilder b("int8_bcast_add_no_fuse");
+        InitializerData       data;
+        constexpr int64_t     kOc = 16;
+        b.AddInput("x", { 1, 3, 16, 16 }, core::dtype::kFloat32);
+        b.AddInput("bias_bcast", { 1, 1, kOc }, core::dtype::kFloat32);
+        add_f32_scalar(b, data, "xs", 0.02f);
+        add_i8_scalar(b, data, "xz", 0);
+        add_i8_vec(b, data, "w_q", { kOc, 3, 4, 4 }, 1);
+        b.AddInitializer("ws", { kOc }, core::dtype::kFloat32);
+        data["ws"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(kOc, 0.01f));
+        add_i8_vec(b, data, "wz", { kOc }, 0);
+        b.AddInitializer("bias", { kOc }, core::dtype::kFloat32);
+        data["bias"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(kOc, 0.05f));
+        AddI64Init(b, data, "rshape", { 1, 16, kOc });
+
+        b.AddTensor("xt", { 1, 16, 16, 3 }, core::dtype::kFloat32);
+        b.AddTensor("xq", { 1, 16, 16, 3 }, core::dtype::kInt8);
+        b.AddTensor("xdq", { 1, 16, 16, 3 }, core::dtype::kFloat32);
+        b.AddTensor("wdq", { kOc, 3, 4, 4 }, core::dtype::kFloat32);
+        b.AddTensor("c_out", { 1, 4, 4, kOc }, core::dtype::kFloat32);
+        b.AddTensor("tok", { 1, 16, kOc }, core::dtype::kFloat32);
+        b.AddOutput("y", { 1, 16, kOc }, core::dtype::kFloat32);
+
+        b.AddNode("t_in", "Transpose", { "x" }, { "xt" }).AddAttribute("perm", SpineDims{ 0, 2, 3, 1 });
+        b.AddNode("q_in", "QuantizeLinear", { "xt", "xs", "xz" }, { "xq" });
+        b.AddNode("dq_in", "DequantizeLinear", { "xq", "xs", "xz" }, { "xdq" });
+        b.AddNode("dq_w", "DequantizeLinear", { "w_q", "ws", "wz" }, { "wdq" }).AddAttribute("axis", 0);
+        auto & conv     = b.AddNode("conv", "Conv", { "xdq", "wdq", "bias" }, { "c_out" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", SpineDims{ 4, 4 });
+        conv.AddAttribute("strides", SpineDims{ 4, 4 });
+        b.AddNode("rs", "Reshape", { "c_out", "rshape" }, { "tok" });
+        b.AddNode("add", "Add", { "tok", "bias_bcast" }, { "y" });
+
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        const auto     pe_ops = opt.Forward("pd_op.patch_embed_mmt4d");
+        ASSERT_EQ(pe_ops.size(), 1U);
+        EXPECT_FALSE(pe_ops[0]->attribute<pir::BoolAttribute>("has_residual").data());
+        EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(5)));
+        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1U);
+    }
 }
 
 }  // namespace spacemit::optimizer_test

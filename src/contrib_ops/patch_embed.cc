@@ -434,31 +434,53 @@ struct InputQuantParams {
     int32_t zp{ 0 };
 };
 
-inline int8_t QuantizeScalarToI8(float v, const InputQuantParams & qp) {
+inline InputQuantParams MakeInputQuantParams(float x_scale, int32_t x_zp) noexcept {
+    // Match spe_quantize_2d (`const float scale_scalar = 1.0 / out_scale`) bit-for-bit.
+    const float inv_scale = static_cast<float>(1.0 / static_cast<double>(x_scale));
+    return { inv_scale, -128.0f - static_cast<float>(x_zp), 127.0f - static_cast<float>(x_zp), x_zp };
+}
+
+// Explicit ties-to-even rounding independent of the ambient FPU rounding mode.
+// Precondition: v is finite and |v| <= 255.0f (guaranteed after clamping to [lower, upper]).
+inline int32_t RoundTiesToEvenBounded(float v) noexcept {
+    const float f    = std::floor(v);
+    const float diff = v - f;
+    int32_t     i    = static_cast<int32_t>(f);
+    if (diff > 0.5f || (diff == 0.5f && (i & 1) != 0)) {
+        ++i;
+    }
+    return i;
+}
+
+inline int8_t QuantizeScalarToI8(float v, const InputQuantParams & qp) noexcept {
     float normalized = v * qp.inv_scale;
     if (std::isnan(normalized)) {
         normalized = 0.0f;
     }
-    double rounded = static_cast<double>(std::nearbyintf(normalized)) + static_cast<double>(qp.zp);
-    rounded        = std::max(rounded, -128.0);
-    rounded        = std::min(rounded, 127.0);
-    return static_cast<int8_t>(rounded);
+    normalized = std::max(normalized, qp.lower);
+    normalized = std::min(normalized, qp.upper);
+    return static_cast<int8_t>(RoundTiesToEvenBounded(normalized) + qp.zp);
 }
+
+#if defined(__riscv_v_intrinsic)
+inline vint8m1_t QuantizeF32VecToI8(vfloat32m4_t v, const InputQuantParams & qp, size_t vl) {
+    vfloat32m4_t   norm = __riscv_vfmul_vf_f32m4(v, qp.inv_scale, vl);
+    const vbool8_t nan  = __riscv_vmfne_vv_f32m4_b8(norm, norm, vl);
+    norm                = __riscv_vfmerge_vfm_f32m4(norm, 0.0f, nan, vl);
+    norm                = __riscv_vfmax_vf_f32m4(norm, qp.lower, vl);
+    norm                = __riscv_vfmin_vf_f32m4(norm, qp.upper, vl);
+    vint32m4_t q32      = __riscv_vfcvt_x_f_v_i32m4_rm(norm, __RISCV_FRM_RNE, vl);
+    q32                 = __riscv_vadd_vx_i32m4(q32, qp.zp, vl);
+    return __riscv_vncvt_x_x_w_i8m1(__riscv_vncvt_x_x_w_i16m2(q32, vl), vl);
+}
+#endif
 
 inline void ConvertF32LineToI8(const float * src, int8_t * dst, int64_t count, const InputQuantParams & qp) {
     int64_t i = 0;
 #if defined(__riscv_v_intrinsic)
     for (; i < count;) {
-        const size_t   vl    = __riscv_vsetvl_e32m4(static_cast<size_t>(count - i));
-        vfloat32m4_t   norm  = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(src + i, vl), qp.inv_scale, vl);
-        const vbool8_t nan   = __riscv_vmfne_vv_f32m4_b8(norm, norm, vl);
-        norm                 = __riscv_vfmerge_vfm_f32m4(norm, 0.0f, nan, vl);
-        norm                 = __riscv_vfmax_vf_f32m4(norm, qp.lower, vl);
-        norm                 = __riscv_vfmin_vf_f32m4(norm, qp.upper, vl);
-        vint32m4_t q32       = __riscv_vfcvt_x_f_v_i32m4_rm(norm, __RISCV_FRM_RNE, vl);
-        q32                  = __riscv_vadd_vx_i32m4(q32, qp.zp, vl);
-        const vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(q32, vl);
-        __riscv_vse8_v_i8m1(dst + i, __riscv_vncvt_x_x_w_i8m1(q16, vl), vl);
+        const size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>(count - i));
+        __riscv_vse8_v_i8m1(dst + i, QuantizeF32VecToI8(__riscv_vle32_v_f32m4(src + i, vl), qp, vl), vl);
         i += static_cast<int64_t>(vl);
     }
 #else
@@ -473,17 +495,9 @@ inline void ConvertF16LineToI8(const _spe_fp16_ * src, int8_t * dst, int64_t cou
 #if defined(__riscv_v_intrinsic) && defined(__riscv_zvfh)
     const auto * src_f16 = reinterpret_cast<const _Float16 *>(src);
     for (; i < count;) {
-        const size_t vl      = __riscv_vsetvl_e32m4(static_cast<size_t>(count - i));
-        vfloat32m4_t norm    = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(src_f16 + i, vl), vl);
-        norm                 = __riscv_vfmul_vf_f32m4(norm, qp.inv_scale, vl);
-        const vbool8_t nan   = __riscv_vmfne_vv_f32m4_b8(norm, norm, vl);
-        norm                 = __riscv_vfmerge_vfm_f32m4(norm, 0.0f, nan, vl);
-        norm                 = __riscv_vfmax_vf_f32m4(norm, qp.lower, vl);
-        norm                 = __riscv_vfmin_vf_f32m4(norm, qp.upper, vl);
-        vint32m4_t q32       = __riscv_vfcvt_x_f_v_i32m4_rm(norm, __RISCV_FRM_RNE, vl);
-        q32                  = __riscv_vadd_vx_i32m4(q32, qp.zp, vl);
-        const vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(q32, vl);
-        __riscv_vse8_v_i8m1(dst + i, __riscv_vncvt_x_x_w_i8m1(q16, vl), vl);
+        const size_t vl   = __riscv_vsetvl_e32m4(static_cast<size_t>(count - i));
+        vfloat32m4_t f32v = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(src_f16 + i, vl), vl);
+        __riscv_vse8_v_i8m1(dst + i, QuantizeF32VecToI8(f32v, qp, vl), vl);
         i += static_cast<int64_t>(vl);
     }
 #else
@@ -960,15 +974,10 @@ bool TryGatherAndPackNchwF32ToI8Direct(const Context &          ctx,
                                        int64_t                  rows,
                                        uint8_t *                a_packed) {
     const auto & a = ctx.attributes;
-    if (!ctx.is_int8 || ctx.x_dtype != ::spacemit::core::dtype::kFloat32 || a.nhwc || a.merge_depth != 0 ||
-        ctx.x_strides_bytes[3] != 4) {
+    if (ctx.pack_mode == PackMode::kGeneric) {
         return false;
     }
-    const bool line_aligned  = (a.pw == a.kb);
-    const bool plane_aligned = (!line_aligned && a.ph * a.pw == a.kb && a.pw == 4);
-    if (!line_aligned && !plane_aligned) {
-        return false;
-    }
+    const bool line_aligned = (ctx.pack_mode == PackMode::kDirectNchwF32ToI8Line);
 
     const int64_t sx0   = ctx.x_strides_bytes[0];
     const int64_t sx1   = ctx.x_strides_bytes[1];
@@ -1013,15 +1022,7 @@ bool TryGatherAndPackNchwF32ToI8Direct(const Context &          ctx,
                             if ((vl & 3U) != 0U) {
                                 break;
                             }
-                            vfloat32m4_t norm =
-                                __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(src_f32 + j * 4, vl), qp.inv_scale, vl);
-                            const vbool8_t nan       = __riscv_vmfne_vv_f32m4_b8(norm, norm, vl);
-                            norm                     = __riscv_vfmerge_vfm_f32m4(norm, 0.0f, nan, vl);
-                            norm                     = __riscv_vfmax_vf_f32m4(norm, qp.lower, vl);
-                            norm                     = __riscv_vfmin_vf_f32m4(norm, qp.upper, vl);
-                            vint32m4_t q32           = __riscv_vfcvt_x_f_v_i32m4_rm(norm, __RISCV_FRM_RNE, vl);
-                            q32                      = __riscv_vadd_vx_i32m4(q32, qp.zp, vl);
-                            const vint8m1_t  q8      = __riscv_vncvt_x_x_w_i8m1(__riscv_vncvt_x_x_w_i16m2(q32, vl), vl);
+                            const vint8m1_t q8 = QuantizeF32VecToI8(__riscv_vle32_v_f32m4(src_f32 + j * 4, vl), qp, vl);
                             const vint32m1_t packed4 = __riscv_vreinterpret_v_i8m1_i32m1(q8);
                             const size_t     patches = vl / 4U;
                             __riscv_vsse32_v_i32m1(reinterpret_cast<int32_t *>(dst_kh + j * a.kb),
@@ -1448,10 +1449,15 @@ const char * BindPlan(const Selection &                     selection,
             return "patch_embed lut buffer size overflow";
         }
     }
-    const bool direct_nchw_f32_i8 = ctx.compact_io && ctx.is_int8 && x.dtype == ::spacemit::core::dtype::kFloat32 &&
-                                    !a.nhwc && a.merge_depth == 0 && ctx.x_strides_bytes[3] == 4 &&
-                                    (a.pw == a.kb || (a.ph * a.pw == a.kb && a.pw == 4));
-    const size_t a_raw_bytes = direct_nchw_f32_i8 ? 0U : static_cast<size_t>(a_raw_bytes_i64);
+    if (ctx.compact_io && ctx.is_int8 && x.dtype == ::spacemit::core::dtype::kFloat32 && !a.nhwc &&
+        a.merge_depth == 0 && ctx.x_strides_bytes[3] == 4) {
+        if (a.pw == a.kb) {
+            ctx.pack_mode = PackMode::kDirectNchwF32ToI8Line;
+        } else if (a.ph * a.pw == a.kb && a.pw == 4) {
+            ctx.pack_mode = PackMode::kDirectNchwF32ToI8Plane;
+        }
+    }
+    const size_t a_raw_bytes = (ctx.pack_mode != PackMode::kGeneric) ? 0U : static_cast<size_t>(a_raw_bytes_i64);
     const size_t a_row_sz    = static_cast<size_t>(ctx.a_row_bytes);
     const size_t b_row_sz    = static_cast<size_t>(ctx.b_row_bytes);
 
@@ -1734,11 +1740,9 @@ void Forward(const Context &          ctx,
             }
         }
         if (ctx.fused_input_quant) {
-            const float x_scale = *static_cast<const float *>(inputs[ctx.x_scale_slot]->data);
-            qp.inv_scale        = 1.0f / x_scale;
-            qp.zp               = static_cast<int32_t>(*static_cast<const int8_t *>(inputs[ctx.x_zp_slot]->data));
-            qp.lower            = -128.0f - static_cast<float>(qp.zp);
-            qp.upper            = 127.0f - static_cast<float>(qp.zp);
+            const float   x_scale = *static_cast<const float *>(inputs[ctx.x_scale_slot]->data);
+            const int32_t x_zp    = static_cast<int32_t>(*static_cast<const int8_t *>(inputs[ctx.x_zp_slot]->data));
+            qp                    = MakeInputQuantParams(x_scale, x_zp);
         }
     }
 

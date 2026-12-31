@@ -448,7 +448,10 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
     };
     const auto is_channel_vec = [&](const ::pir::DenseTensorType & t) {
         const auto d = ::common::vectorize(t.dims());
-        int64_t    p = 1;
+        if (d.empty()) {
+            return false;
+        }
+        int64_t p = 1;
         for (int64_t v : d) {
             if (v <= 0) {
                 return false;
@@ -461,6 +464,9 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
     if (precision == "float") {
         require(patch_embed_detail::IsFloatOrHalf(compute_dtype) && out_dtype == compute_dtype,
                 "float patch_embed_mmt4d requires FP16 or FP32 packed weight and matching output dtype");
+        require((epilogue & (SpineEpilogue::kRequant | SpineEpilogue::kDequant | SpineEpilogue::kHpRequant |
+                             SpineEpilogue::kHpDequant | SpineEpilogue::kHpAddBias)) == 0,
+                "float patch_embed_mmt4d must not carry quantized or HP epilogue flags");
         require(x_dtype == compute_dtype || x_dtype.isa<::pir::UInt8Type>() ||
                     (x_dtype.isa<::pir::Float32Type>() && compute_dtype.isa<::pir::Float16Type>()),
                 "unsupported input x dtype for float patch_embed_mmt4d");

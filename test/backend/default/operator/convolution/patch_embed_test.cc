@@ -6,11 +6,14 @@
 #include "contrib_ops/patch_embed.h"
 #include "core/core.h"
 #include "operator_test_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h"
 #include "pir_item_fixture.h"
+#include "spe_kernel_ext.h"
 #include "spert_arch_info.h"
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1369,6 +1372,383 @@ TEST(OperatorPatchEmbed, Int8DirectInputF16QuantPitchedAndNegativeRuntimeContrac
         for (size_t i = 0; i < ref.size(); ++i) {
             EXPECT_NEAR(static_cast<float>(y_f16[i]), ref[i], 2e-2) << "FP16->INT8->FP16 mismatch at " << i;
         }
+    }
+}
+
+TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts) {
+    namespace pe             = mlir::speir::speoperator::patch_embed_detail;
+    namespace sk_ext         = mlir::speir::spekernel_ext::scalar;
+    const auto       backend = spert::backend_info(spert::default_backend());
+    SpineArchInfoDef arch_info{};
+    SpineCoreInfo::GetSpineCoreArchInfo(arch_info, static_cast<SpineCoreArchID>(backend.core_arch_id));
+    const uint64_t arch   = arch_info.value;
+    const auto     kInt8  = core::dtype::kInt8;
+    const auto     kInt32 = core::dtype::kInt32;
+    const auto     kF32   = core::dtype::kFloat32;
+
+    // 1. Multi-panel cross-image direct-pack equivalence (4x4 plane & 16x16 line)
+    //    vs generic path + single-worker & multi-worker + TCM/DDR fallback + guard pages.
+    auto check_direct_vs_generic = [&](int64_t p, pe::PackMode expected_mode) {
+        constexpr int64_t kN  = 2;
+        constexpr int64_t kHp = 3;
+        constexpr int64_t kWp = 11;  // 2 * 3 * 11 = 66 tokens (> 4 panels for mb=16, > 8 panels for mb=8)
+        constexpr int64_t kIc = 3;
+        constexpr int64_t kOc = 33;  // non-multiple of nb (tail OC)
+        const int64_t     kH  = kHp * p;
+        const int64_t     kW  = kWp * p;
+        const int64_t     kK  = kIc * p * p;
+
+        int64_t        mb = 16, nb = 32, kb = 16;
+        pe::Attributes probe_attrs{};
+        probe_attrs.ph       = p;
+        probe_attrs.pw       = p;
+        probe_attrs.ic       = kIc;
+        probe_attrs.oc       = kOc;
+        probe_attrs.mb       = mb;
+        probe_attrs.nb       = nb;
+        probe_attrs.kb       = kb;
+        probe_attrs.nhwc     = false;
+        probe_attrs.epilogue = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        pe::Selection probe_sel{};
+        if (pe::Select(probe_attrs, kInt8, kInt8, arch, &probe_sel) != nullptr) {
+            mb = 8;
+            nb = 16;
+            kb = 8;
+            if (expected_mode == pe::PackMode::kDirectNchwF32ToI8Line) {
+                expected_mode = (p == kb) ? pe::PackMode::kDirectNchwF32ToI8Line : pe::PackMode::kGeneric;
+            } else {
+                expected_mode =
+                    (p * p == kb && p == 4) ? pe::PackMode::kDirectNchwF32ToI8Plane : pe::PackMode::kGeneric;
+            }
+        }
+        const int64_t nc = (kOc + nb - 1) / nb;
+        const int64_t kc = (kK + kb - 1) / kb;
+
+        constexpr float  kXs = 1.0f / 7.0f;  // tests double-reciprocal precision
+        constexpr int8_t kXz = -13;
+        constexpr float  kOs = 0.045f;
+        constexpr int8_t kOz = 9;
+
+        std::vector<float> x_nchw(static_cast<size_t>(kN * kIc * kH * kW));
+        for (size_t i = 0; i < x_nchw.size(); ++i) {
+            x_nchw[i] = static_cast<float>(static_cast<int>((i * 29 + 7) % 101) - 50) * 0.125f;
+        }
+        x_nchw[0]                     = std::numeric_limits<float>::quiet_NaN();
+        x_nchw[1]                     = std::numeric_limits<float>::infinity();
+        x_nchw[2]                     = -std::numeric_limits<float>::infinity();
+        x_nchw[3]                     = 0.5f * kXs;
+        x_nchw[x_nchw.size() / 2 + 5] = 1.5f * kXs;
+
+        std::vector<int8_t>  w_packed(static_cast<size_t>(nc * kc * nb * kb), 0);
+        std::vector<int32_t> col_sum(static_cast<size_t>(nc * nb), 0);
+        for (int64_t o = 0; o < kOc; ++o) {
+            int32_t wsum = 0;
+            for (int64_t kk = 0; kk < kK; ++kk) {
+                const int8_t wv = static_cast<int8_t>(static_cast<int>(((o * 17 + kk * 13) % 15) - 7));
+                w_packed[static_cast<size_t>((((o / nb) * kc + (kk / kb)) * nb + (o % nb)) * kb + (kk % kb))] = wv;
+                wsum += static_cast<int32_t>(wv);
+            }
+            col_sum[static_cast<size_t>(o)] = -static_cast<int32_t>(kXz) * wsum;
+        }
+        std::vector<float> q_scale(kOc), bias_norm(kOc);
+        for (int64_t o = 0; o < kOc; ++o) {
+            q_scale[static_cast<size_t>(o)]   = (kXs * (0.01f + 0.0005f * static_cast<float>(o % 7))) / kOs;
+            bias_norm[static_cast<size_t>(o)] = (0.05f * static_cast<float>((o % 9) - 4)) / kOs;
+        }
+        std::vector<int8_t> pad_i8(1, kXz);  // 1-element pad verified safe for spe_pack_v2
+        float               xs_v = kXs;
+        int8_t              xz_v = kXz, oz_v = kOz;
+
+        std::array<int64_t, 4> x_dims{ kN, kIc, kH, kW };
+        std::array<int64_t, 4> w_dims{ nc, kc, nb, kb };
+        std::array<int64_t, 1> oc_dims{ kOc };
+        std::array<int64_t, 1> p1_dims{ 1 };
+        std::array<int64_t, 2> cs_dims{ nc, nb };
+        std::array<int64_t, 3> y_dims{ kN, kHp * kWp, kOc };
+        DLTensor               x_t   = core::MakeTensor(x_nchw.data(), kF32, 4, x_dims.data());
+        DLTensor               w_t   = core::MakeTensor(w_packed.data(), kInt8, 4, w_dims.data());
+        DLTensor               b_t   = core::MakeTensor(bias_norm.data(), kF32, 1, oc_dims.data());
+        DLTensor               pad_t = core::MakeTensor(pad_i8.data(), kInt8, 1, p1_dims.data());
+        DLTensor               qs_t  = core::MakeTensor(q_scale.data(), kF32, 1, oc_dims.data());
+        DLTensor               cs_t  = core::MakeTensor(col_sum.data(), kInt32, 2, cs_dims.data());
+        DLTensor               oz_t  = core::MakeTensor(&oz_v, kInt8, 1, p1_dims.data());
+        DLTensor               xs_t  = core::MakeTensor(&xs_v, kF32, 1, p1_dims.data());
+        DLTensor               xz_t  = core::MakeTensor(&xz_v, kInt8, 1, p1_dims.data());
+
+        // Reference via pitched NCHW (forces generic gather + spe_pack_v2 because compact_io == false).
+        PitchedTensor       x_pitched(kF32, { kN, kIc, kH, kW }, /*gap=*/3);
+        PitchedTensor       y_pitched(kInt8, { kN, kHp * kWp, kOc }, /*gap=*/5);
+        std::vector<double> x_dbl(x_nchw.begin(), x_nchw.end());
+        x_pitched.Fill(x_dbl);
+
+        pe::Attributes attrs{};
+        attrs.ph          = p;
+        attrs.pw          = p;
+        attrs.ic          = kIc;
+        attrs.oc          = kOc;
+        attrs.mb          = mb;
+        attrs.nb          = nb;
+        attrs.kb          = kb;
+        attrs.nhwc        = false;
+        attrs.output_kind = 0;
+        attrs.epilogue    = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+
+        pe::Selection sel{};
+        ASSERT_EQ(pe::Select(attrs, kInt8, kInt8, arch, &sel), nullptr);
+
+        // Generic run (pitched I/O -> PackMode::kGeneric).
+        const std::array<DLTensor, 9> gen_descs{ x_pitched.view, w_t, b_t, pad_t, qs_t, cs_t, oz_t, xs_t, xz_t };
+        mlir::speir::speoperator::workspace_detail::Prepared<pe::Context> gen_prep{};
+        ASSERT_EQ(pe::BindPlan(sel, gen_descs.data(), gen_descs.size(), y_pitched.view, /*workers=*/1, &gen_prep, 0),
+                  nullptr);
+        EXPECT_EQ(gen_prep.context.pack_mode, pe::PackMode::kGeneric);
+        std::vector<uint8_t>            gen_ws(gen_prep.worker_bytes, 0);
+        const std::array<DLTensor *, 9> gen_ptrs{
+            &x_pitched.view, &w_t, &b_t, &pad_t, &qs_t, &cs_t, &oz_t, &xs_t, &xz_t
+        };
+        pe::Forward(gen_prep.context, gen_ptrs.data(), y_pitched.view, 0, 1, spert::SharedBufferView{}, gen_ws.data());
+        x_pitched.ExpectGuardsIntact();
+        y_pitched.ExpectGuardsIntact();
+        const auto gen_out = y_pitched.ReadLogical();
+
+        // Direct run across 1 worker (multi-panel single thread) and 4 workers, with and without TCM.
+        for (int64_t workers : { int64_t(1), int64_t(4) }) {
+            for (size_t tcm_sz : { size_t(0), size_t(384U * 1024U) }) {
+                std::vector<int8_t>           y_dir(static_cast<size_t>(kN * kHp * kWp * kOc), 0);
+                DLTensor                      y_t = core::MakeTensor(y_dir.data(), kInt8, 3, y_dims.data());
+                const std::array<DLTensor, 9> dir_descs{ x_t, w_t, b_t, pad_t, qs_t, cs_t, oz_t, xs_t, xz_t };
+                mlir::speir::speoperator::workspace_detail::Prepared<pe::Context> dir_prep{};
+                ASSERT_EQ(pe::BindPlan(sel, dir_descs.data(), dir_descs.size(), y_t, workers, &dir_prep, tcm_sz),
+                          nullptr);
+                EXPECT_EQ(dir_prep.context.pack_mode, expected_mode);
+                std::vector<uint8_t>            dir_ws(dir_prep.worker_bytes * static_cast<size_t>(workers), 0);
+                std::vector<uint8_t>            fake_tcm(tcm_sz, 0);
+                const std::array<DLTensor *, 9> dir_ptrs{ &x_t, &w_t, &b_t, &pad_t, &qs_t, &cs_t, &oz_t, &xs_t, &xz_t };
+                for (int64_t wid = 0; wid < workers; ++wid) {
+                    spert::SharedBufferView sv = tcm_sz ? spert::SharedBufferView{ fake_tcm.data(), fake_tcm.size() } :
+                                                          spert::SharedBufferView{};
+                    pe::Forward(dir_prep.context, dir_ptrs.data(), y_t, wid, workers, sv, dir_ws.data());
+                }
+                ASSERT_EQ(y_dir.size(), gen_out.size());
+                for (size_t i = 0; i < y_dir.size(); ++i) {
+                    EXPECT_EQ(static_cast<int>(y_dir[i]), static_cast<int>(gen_out[i]))
+                        << "direct vs generic mismatch p=" << p << " workers=" << workers << " tcm=" << tcm_sz
+                        << " idx=" << i;
+                }
+            }
+        }
+    };
+    check_direct_vs_generic(4, pe::PackMode::kDirectNchwF32ToI8Plane);
+    check_direct_vs_generic(16, pe::PackMode::kDirectNchwF32ToI8Line);
+
+    // 2. Bit-exact match against actual spe_quantize_2d + FE_UPWARD invariance
+    //    (contiguous vs pitched) + K=9 tail-K with 1-element pad + in-place residual alias.
+    {
+        constexpr int64_t kN = 1, kH = 3, kW = 2, kIc = 3, kPh = 3, kPw = 1, kOc = 9;
+        constexpr int64_t kK  = kIc * kPh * kPw;  // K=9 (tail K for both kb=8 and kb=16)
+        constexpr float   kXs = 7.0f;             // tests 45.5f * float(1.0 / 7.0) == spe_quantize_2d
+        constexpr int8_t  kXz = -128;             // extreme zp
+
+        std::vector<float> x_vals{
+            0.5f * kXs,
+            1.5f * kXs,
+            -0.5f * kXs,
+            -1.5f * kXs,
+            45.5f,
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            2.5f * kXs,
+            3.5f * kXs,
+            -2.5f * kXs,
+            10000.0f,
+            -10000.0f,
+            0.0f,
+            -0.0f,
+            7.0f * 127.0f,
+            7.0f * 255.0f,
+            7.0f * 128.0f,
+        };
+        ASSERT_EQ(x_vals.size(), static_cast<size_t>(kN * kH * kW * kIc));
+
+        // Ground-truth quantized inputs from actual spe_quantize_2d (under default FE_TONEAREST).
+        std::vector<int8_t> expected_q(x_vals.size(), 0);
+        sk_ext::spe_quantize_2d<float, int8_t>(x_vals.data(), 0, static_cast<int64_t>(x_vals.size()), expected_q.data(),
+                                               0, static_cast<int64_t>(x_vals.size()), 1,
+                                               static_cast<int64_t>(x_vals.size()), kXs, kXz);
+
+        int64_t              mb = 8, nb = 16, kb = 8;
+        const int64_t        nc = (kOc + nb - 1) / nb;
+        const int64_t        kc = (kK + kb - 1) / kb;
+        std::vector<int8_t>  w_packed(static_cast<size_t>(nc * kc * nb * kb), 0);
+        std::vector<int32_t> col_sum(static_cast<size_t>(nc * nb), 0);
+        for (int64_t o = 0; o < kOc; ++o) {
+            w_packed[static_cast<size_t>((((o / nb) * kc + (o / kb)) * nb + (o % nb)) * kb + (o % kb))] = 1;
+            col_sum[static_cast<size_t>(o)] = -static_cast<int32_t>(kXz) * 1;
+        }
+        std::vector<float>  scale_one(kOc, 1.0f), bias_zero(kOc, 0.0f);
+        std::vector<int8_t> pad_one(1, kXz);
+        float               xs_v = kXs;
+        int8_t              xz_v = kXz;
+
+        std::array<int64_t, 5> w_dims{ 1, nc, kc, nb, kb };
+        std::array<int64_t, 1> oc_dims{ kOc };
+        std::array<int64_t, 1> p1_dims{ 1 };
+        std::array<int64_t, 2> cs_dims{ nc, nb };
+        DLTensor               w_t   = core::MakeTensor(w_packed.data(), kInt8, 5, w_dims.data());
+        DLTensor               b_t   = core::MakeTensor(bias_zero.data(), kF32, 1, oc_dims.data());
+        DLTensor               pad_t = core::MakeTensor(pad_one.data(), kInt8, 1, p1_dims.data());
+        DLTensor               ds_t  = core::MakeTensor(scale_one.data(), kF32, 1, oc_dims.data());
+        DLTensor               cs_t  = core::MakeTensor(col_sum.data(), kInt32, 2, cs_dims.data());
+        DLTensor               xs_t  = core::MakeTensor(&xs_v, kF32, 1, p1_dims.data());
+        DLTensor               xz_t  = core::MakeTensor(&xz_v, kInt8, 1, p1_dims.data());
+
+        // First verify bit-exact parity with spe_quantize_2d under default FE_TONEAREST (scale=7.0).
+        pe::Attributes attrs{};
+        attrs.ph           = kPh;
+        attrs.pw           = kPw;
+        attrs.ic           = kIc;
+        attrs.oc           = kOc;
+        attrs.mb           = mb;
+        attrs.nb           = nb;
+        attrs.kb           = kb;
+        attrs.nhwc         = true;
+        attrs.has_residual = true;
+        attrs.output_kind  = 0;  // NLC [1, 2, 9]
+        attrs.epilogue     = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT;
+
+        pe::Selection sel{};
+        ASSERT_EQ(pe::Select(attrs, kInt8, kF32, arch, &sel), nullptr);
+
+        PitchedTensor       x_pit(kF32, { kN, kH, kW, kIc }, /*gap=*/3);
+        std::vector<double> x_d(x_vals.begin(), x_vals.end());
+        x_pit.Fill(x_d);
+        std::vector<float>     y_buf(static_cast<size_t>(2 * kOc), 0.25f);
+        std::array<int64_t, 3> y_dims{ kN, 2, kOc };
+        DLTensor               y_t = core::MakeTensor(y_buf.data(), kF32, 3, y_dims.data());
+
+        const std::array<DLTensor, 9> descs{ x_pit.view, w_t, b_t, pad_t, y_t, ds_t, cs_t, xs_t, xz_t };
+        mlir::speir::speoperator::workspace_detail::Prepared<pe::Context> prep{};
+        ASSERT_EQ(pe::BindPlan(sel, descs.data(), descs.size(), y_t, /*workers=*/1, &prep, 0), nullptr);
+        std::vector<uint8_t>            ws(prep.worker_bytes, 0);
+        const std::array<DLTensor *, 9> ptrs{ &x_pit.view, &w_t, &b_t, &pad_t, &y_t, &ds_t, &cs_t, &xs_t, &xz_t };
+        pe::Forward(prep.context, ptrs.data(), y_t, 0, 1, spert::SharedBufferView{}, ws.data());
+
+        x_pit.ExpectGuardsIntact();
+        for (int64_t tok = 0; tok < 2; ++tok) {
+            for (int64_t o = 0; o < kOc; ++o) {
+                const int64_t kh  = o / kIc;
+                const int64_t ch  = o % kIc;
+                const size_t  idx = static_cast<size_t>((kh * kW + tok) * kIc + ch);
+                const float   exp = static_cast<float>(static_cast<int32_t>(expected_q[idx]) - kXz) + 0.25f;
+                EXPECT_FLOAT_EQ(y_buf[static_cast<size_t>(tok * kOc + o)], exp)
+                    << "spe_quantize_2d parity failed at tok=" << tok << " o=" << o;
+            }
+        }
+
+        // Next verify ties-to-even invariance under FE_UPWARD with exact scale=1.0 on pitched scalar path.
+        std::vector<float> half_ties{
+            0.5f,  1.5f, -0.5f, -1.5f, 2.5f,  -2.5f, 3.5f, -3.5f, 0.0f,
+            -0.0f, 4.5f, -4.5f, 5.5f,  -5.5f, 6.5f,  7.5f, 8.5f,  9.5f,
+        };
+        std::vector<int8_t> expected_ties(half_ties.size(), 0);
+        sk_ext::spe_quantize_2d<float, int8_t>(half_ties.data(), 0, static_cast<int64_t>(half_ties.size()),
+                                               expected_ties.data(), 0, static_cast<int64_t>(half_ties.size()), 1,
+                                               static_cast<int64_t>(half_ties.size()), 1.0f, kXz);
+        xs_v = 1.0f;
+        std::vector<double> half_d(half_ties.begin(), half_ties.end());
+        x_pit.Fill(half_d);
+        std::fill(y_buf.begin(), y_buf.end(), 0.0f);
+        const int saved_rm = std::fegetround();
+        ASSERT_EQ(std::fesetround(FE_UPWARD), 0);
+        pe::Forward(prep.context, ptrs.data(), y_t, 0, 1, spert::SharedBufferView{}, ws.data());
+        std::fesetround(saved_rm);
+        for (int64_t tok = 0; tok < 2; ++tok) {
+            for (int64_t o = 0; o < kOc; ++o) {
+                const int64_t kh  = o / kIc;
+                const int64_t ch  = o % kIc;
+                const size_t  idx = static_cast<size_t>((kh * kW + tok) * kIc + ch);
+                const float   exp = static_cast<float>(static_cast<int32_t>(expected_ties[idx]) - kXz);
+                EXPECT_FLOAT_EQ(y_buf[static_cast<size_t>(tok * kOc + o)], exp)
+                    << "FE_UPWARD ties-to-even mismatch at tok=" << tok << " o=" << o;
+            }
+        }
+    }
+
+    // 3. PIR vs BindPlan/Select ABI alignment:
+    //    - 0-D channel vector rejected by ValidatePatchEmbedMmt4d.
+    //    - Float precision with quantized epilogue rejected by both ValidatePatchEmbedMmt4d and Select.
+    {
+        auto * ctx    = pir::IrContext::Instance();
+        auto   f32    = pir::Float32Type::get(ctx);
+        auto   i8     = pir::Int8Type::get(ctx);
+        auto   i32    = pir::Int32Type::get(ctx);
+        auto   make_t = [&](pir::Type dt, const std::vector<int64_t> & d) -> pir::Type {
+            return pir::DenseTensorType::get(ctx, dt, ::common::make_ddim(d));
+        };
+        auto mk_arr = [&](const std::vector<int64_t> & vals) {
+            std::vector<pir::Attribute> elems;
+            for (int64_t v : vals) {
+                elems.push_back(pir::Int64Attribute::get(ctx, v));
+            }
+            return pir::ArrayAttribute::get(ctx, elems);
+        };
+
+        pir::AttributeMap float_bad_ep{
+            { "logical_weight_shape", mk_arr({ 1, 3, 2, 2 }) },
+            { "merge_factors", mk_arr({}) },
+            { "data_format", pir::StrAttribute::get(ctx, "NHWC") },
+            { "output_format", pir::StrAttribute::get(ctx, "NLC") },
+            { "mb", pir::Int64Attribute::get(ctx, 8) },
+            { "nb", pir::Int64Attribute::get(ctx, 8) },
+            { "kb", pir::Int64Attribute::get(ctx, 8) },
+            { "perm_inner", pir::BoolAttribute::get(ctx, false) },
+            { "epilogue", pir::Int64Attribute::get(ctx, int64_t(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)) },
+            { "precision", pir::StrAttribute::get(ctx, "float") },
+            { "has_lut", pir::BoolAttribute::get(ctx, false) },
+            { "has_residual", pir::BoolAttribute::get(ctx, false) },
+        };
+        std::vector<pir::Type> float_ins(11);
+        float_ins[0] = make_t(f32, { 1, 2, 2, 3 });
+        float_ins[1] = make_t(f32, { 1, 1, 2, 8, 8 });
+        float_ins[2] = make_t(f32, { 1 });
+        float_ins[3] = make_t(f32, { 16 });
+        EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(float_ins, float_bad_ep, true), std::exception);
+
+        pe::Attributes bad_sel_attrs{};
+        bad_sel_attrs.ph       = 2;
+        bad_sel_attrs.pw       = 2;
+        bad_sel_attrs.ic       = 3;
+        bad_sel_attrs.oc       = 1;
+        bad_sel_attrs.mb       = 8;
+        bad_sel_attrs.nb       = 8;
+        bad_sel_attrs.kb       = 8;
+        bad_sel_attrs.epilogue = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        pe::Selection bad_sel{};
+        EXPECT_NE(pe::Select(bad_sel_attrs, kF32, kF32, arch, &bad_sel), nullptr);
+
+        pir::AttributeMap int8_0d_attrs{
+            { "logical_weight_shape", mk_arr({ 1, 3, 2, 2 }) },
+            { "merge_factors", mk_arr({}) },
+            { "data_format", pir::StrAttribute::get(ctx, "NHWC") },
+            { "output_format", pir::StrAttribute::get(ctx, "NLC") },
+            { "mb", pir::Int64Attribute::get(ctx, 8) },
+            { "nb", pir::Int64Attribute::get(ctx, 8) },
+            { "kb", pir::Int64Attribute::get(ctx, 8) },
+            { "perm_inner", pir::BoolAttribute::get(ctx, false) },
+            { "epilogue", pir::Int64Attribute::get(ctx, int64_t(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT)) },
+            { "precision", pir::StrAttribute::get(ctx, "int8") },
+            { "has_lut", pir::BoolAttribute::get(ctx, false) },
+            { "has_residual", pir::BoolAttribute::get(ctx, false) },
+        };
+        std::vector<pir::Type> int8_ins(11);
+        int8_ins[0] = make_t(i8, { 1, 2, 2, 3 });
+        int8_ins[1] = make_t(i8, { 1, 1, 2, 8, 8 });
+        int8_ins[2] = make_t(f32, {});  // 0-D scalar bias!
+        int8_ins[3] = make_t(i8, { 16 });
+        int8_ins[6] = make_t(f32, { 1 });
+        int8_ins[7] = make_t(i32, { 1 });
+        EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(int8_ins, int8_0d_attrs, true), std::exception);
     }
 }
 

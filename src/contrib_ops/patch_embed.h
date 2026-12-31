@@ -14,6 +14,12 @@ namespace mlir::speir::speoperator::patch_embed_detail {
 
 inline constexpr int64_t kMaxMergeDepth = 8;
 
+enum class PackMode : uint8_t {
+    kGeneric                = 0,
+    kDirectNchwF32ToI8Line  = 1,  // pw == kb
+    kDirectNchwF32ToI8Plane = 2,  // ph * pw == kb && pw == 4
+};
+
 struct Attributes {
     int64_t ph{ 0 };
     int64_t pw{ 0 };
@@ -76,6 +82,7 @@ struct Context {
     bool           fused_input_quant{ false };
     bool           use_hw_tcm{ false };
     bool           compact_io{ true };
+    PackMode       pack_mode{ PackMode::kGeneric };
     int64_t        compute_bytes{ 0 };
     int64_t        out_bytes{ 0 };
     int64_t        bias_bytes_per_elem{ 4 };
