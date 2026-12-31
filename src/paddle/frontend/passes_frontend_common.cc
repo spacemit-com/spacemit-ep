@@ -64,7 +64,9 @@ FrontendPassOptions DefaultFrontendOptions(int64_t dense_accuracy_level) {
 }
 
 FrontendPassOptions TileFrontendOptions(int64_t dense_accuracy_level) {
-    return {FrontendPassOptions::Inference::kDeferred, dense_accuracy_level == 1, {}};
+    FrontendPassOptions options{ FrontendPassOptions::Inference::kDeferred, dense_accuracy_level == 1, {} };
+    options.fuse_patch_embed = true;
+    return options;
 }
 
 static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & graph,

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "contrib_ops/attention.h"
 #include "contrib_ops/grid_sample.h"
+#include "contrib_ops/patch_embed.h"
 #include "contrib_ops/permute_expand_single_axis.h"
 #include "contrib_ops/rotary_embedding.h"
 #include "contrib_ops/whole_operator_workspace.h"
@@ -1324,6 +1325,79 @@ TEST(SharedAttentionWorkspace, EpcFlashAttentionSingleWorkerTcmIsolationAndRebin
         }
         for (size_t i = 0; i < sy_flash.size(); ++i) {
             EXPECT_NEAR(float(sy_flash[i]), float(sy_packed[i]), 0.002f) << "swin idx=" << i;
+        }
+    }
+}
+
+TEST(SharedContribWorkspace, PatchEmbedWholeOperatorPrepareBindAndForward) {
+    using ::spacemit::core::MakeTensor;
+    constexpr int64_t kN = 1, kIc = 3, kH = 8, kW = 8, kP = 4, kOc = 16;
+    constexpr int64_t kMb = 8, kNb = 16, kKb = 8;
+    constexpr int64_t kK  = kIc * kP * kP;
+    constexpr int64_t kNc = (kOc + kNb - 1) / kNb;
+    constexpr int64_t kKc = (kK + kKb - 1) / kKb;
+
+    int64_t x_shape[]{ kN, kIc, kH, kW };
+    int64_t w_shape[]{ kNc, kKc, kKb, kNb };
+    int64_t oc_shape[]{ kOc };
+    int64_t p_shape[]{ kKc * kKb };
+    int64_t y_shape[]{ kN, 4, kOc };
+
+    DLTensor meta_in[]{
+        MakeTensor(nullptr, Dtype<float>(), 4, x_shape),
+        MakeTensor(nullptr, Dtype<float>(), 4, w_shape),
+        MakeTensor(nullptr, Dtype<float>(), 1, oc_shape),
+        MakeTensor(nullptr, Dtype<float>(), 1, p_shape),
+    };
+    DLTensor meta_out = MakeTensor(nullptr, Dtype<float>(), 3, y_shape);
+
+    const std::string ep_str = std::to_string(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    const std::string valid_attrs =
+        "data_format=NCHW;epilogue=" + ep_str +
+        ";has_lut=false;has_residual=false;kb=8;logical_weight_shape=16,3,4,4;mb=8;"
+        "merge_factors=;nb=16;out_dtype=undefined;output_format=NLC;perm_inner=true;precision=float";
+    const std::string bad_prec_attrs = "data_format=NCHW;epilogue=" + ep_str +
+                                       ";has_lut=false;has_residual=false;kb=8;logical_weight_shape=16,3,4,4;mb=8;"
+                                       "merge_factors=;nb=16;output_format=NLC;perm_inner=true;precision=int8";
+
+    Owner owner(2);
+    // Reject unknown attribute and mismatched precision.
+    EXPECT_EQ(whole::PatchEmbedPrepare(&owner.runtime, 0, meta_in, 4, &meta_out, 1, "unknown=1"), -1);
+    EXPECT_EQ(whole::PatchEmbedPrepare(&owner.runtime, 0, meta_in, 4, &meta_out, 1, bad_prec_attrs.c_str()), -1);
+
+    ASSERT_EQ(whole::PatchEmbedPrepare(&owner.runtime, 0, meta_in, 4, &meta_out, 1, valid_attrs.c_str()), 0);
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+
+    std::vector<float> x(kN * kIc * kH * kW, 1.0f);
+    std::vector<float> w(kNc * kKc * kNb * kKb, 0.0f);
+    for (int64_t o = 0; o < kOc; ++o) {
+        for (int64_t kk = 0; kk < kK; ++kk) {
+            w[static_cast<size_t>((((o / kNb) * kKc + (kk / kKb)) * kKb + (kk % kKb)) * kNb + (o % kNb))] =
+                0.25f * static_cast<float>(o + 1);
+        }
+    }
+    std::vector<float> bias(kOc, 0.5f);
+    std::vector<float> pad(kKc * kKb, 0.0f);
+    std::vector<float> y(kN * 4 * kOc, -99.0f);
+
+    DLTensor live_in[]{
+        MakeTensor(x.data(), Dtype<float>(), 4, x_shape),
+        MakeTensor(w.data(), Dtype<float>(), 4, w_shape),
+        MakeTensor(bias.data(), Dtype<float>(), 1, oc_shape),
+        MakeTensor(pad.data(), Dtype<float>(), 1, p_shape),
+    };
+    DLTensor live_out = MakeTensor(y.data(), Dtype<float>(), 3, y_shape);
+
+    spert::Stream stream(spert::default_backend(), 2);
+    ASSERT_TRUE(stream.valid());
+    ASSERT_TRUE(LaunchWorkers(stream, 2, [&](spert::Context * worker) {
+        whole::PatchEmbedForward(worker, owner.slot, live_in, 4, &live_out, 1);
+    }));
+
+    for (int64_t tok = 0; tok < 4; ++tok) {
+        for (int64_t o = 0; o < kOc; ++o) {
+            const float expected = static_cast<float>(kK) * 0.25f * static_cast<float>(o + 1) + 0.5f;
+            EXPECT_NEAR(y[static_cast<size_t>(tok * kOc + o)], expected, 1e-4f) << "tok=" << tok << " o=" << o;
         }
     }
 }

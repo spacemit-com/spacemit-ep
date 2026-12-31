@@ -50,15 +50,15 @@ struct Kernels {
 };
 
 struct Selection {
-    Attributes attributes{};
-    DLDataType compute_dtype{};
-    DLDataType out_dtype{};
-    bool       is_int8{ false };
-    bool       is_hp{ false };
-    bool       is_dequant{ false };
-    bool       hp_bias{ false };
-    bool       use_hw_tcm{ false };
-    Kernels    kernels{};
+    Attributes      attributes{};
+    DLDataType      compute_dtype{};
+    DLDataType      out_dtype{};
+    bool            is_int8{ false };
+    bool            is_hp{ false };
+    bool            is_dequant{ false };
+    bool            hp_bias{ false };
+    bool            use_hw_tcm{ false };
+    const Kernels * kernels{ nullptr };
 };
 
 struct TensorViewMeta {
@@ -70,63 +70,64 @@ struct TensorViewMeta {
 };
 
 struct Context {
-    Attributes     attributes{};
-    Kernels        kernels{};
-    DLDataType     x_dtype{};
-    DLDataType     compute_dtype{};
-    DLDataType     out_dtype{};
-    bool           is_int8{ false };
-    bool           is_hp{ false };
-    bool           is_dequant{ false };
-    bool           hp_bias{ false };
-    bool           fused_input_quant{ false };
-    bool           use_hw_tcm{ false };
-    bool           compact_io{ true };
-    PackMode       pack_mode{ PackMode::kGeneric };
-    int64_t        compute_bytes{ 0 };
-    int64_t        out_bytes{ 0 };
-    int64_t        bias_bytes_per_elem{ 4 };
-    int64_t        scale_bytes_per_elem{ 4 };
-    int64_t        bias_input_elems{ 0 };
-    int64_t        scale_input_elems{ 0 };
-    int64_t        corr_input_elems{ 0 };
-    int64_t        batch{ 0 };
-    int64_t        height{ 0 };
-    int64_t        width{ 0 };
-    int64_t        hp{ 0 };
-    int64_t        wp{ 0 };
-    int64_t        hb{ 0 };
-    int64_t        wb{ 0 };
-    int64_t        block_area{ 1 };
-    int64_t        tokens_per_image{ 0 };
-    int64_t        total_tokens{ 0 };
-    int64_t        k{ 0 };
-    int64_t        kc{ 0 };
-    int64_t        nc{ 0 };
-    int64_t        lut_rows{ 0 };
-    int64_t        lut_slot{ -1 };
-    int64_t        residual_slot{ -1 };
-    int64_t        quant_scale_slot{ -1 };
-    int64_t        quant_corr_slot{ -1 };
-    int64_t        quant_out_zp_slot{ -1 };
-    int64_t        x_scale_slot{ -1 };
-    int64_t        x_zp_slot{ -1 };
-    int64_t        x_strides_bytes[4]{};
-    TensorViewMeta out_view{};
-    TensorViewMeta res_view{};
-    int64_t        a_row_bytes{ 0 };
-    int64_t        a_block_bytes{ 0 };
-    int64_t        b_row_bytes{ 0 };
-    int64_t        b_block_bytes{ 0 };
-    int64_t        m_blocks{ 0 };
-    int64_t        m_threads{ 1 };
-    int64_t        n_threads{ 1 };
-    int64_t        m_tile_blocks{ 1 };
-    int64_t        n_tile_blocks{ 1 };
-    bool           loop_nm{ false };
-    bool           stage_b_in_tcm{ false };
-    bool           stage_a_in_tcm{ false };
-    bool           use_a_cache{ false };
+    Attributes      attributes{};
+    const Kernels * kernels{ nullptr };
+    DLDataType      x_dtype{};
+    DLDataType      compute_dtype{};
+    DLDataType      out_dtype{};
+    bool            is_int8{ false };
+    bool            is_hp{ false };
+    bool            is_dequant{ false };
+    bool            hp_bias{ false };
+    bool            fused_input_quant{ false };
+    bool            use_hw_tcm{ false };
+    bool            compact_io{ true };
+    PackMode        pack_mode{ PackMode::kGeneric };
+    int64_t         compute_bytes{ 0 };
+    int64_t         out_bytes{ 0 };
+    int64_t         bias_bytes_per_elem{ 4 };
+    int64_t         scale_bytes_per_elem{ 4 };
+    int64_t         bias_input_elems{ 0 };
+    int64_t         scale_input_elems{ 0 };
+    int64_t         corr_input_elems{ 0 };
+    int64_t         batch{ 0 };
+    int64_t         height{ 0 };
+    int64_t         width{ 0 };
+    int64_t         hp{ 0 };
+    int64_t         wp{ 0 };
+    int64_t         hb{ 0 };
+    int64_t         wb{ 0 };
+    int64_t         block_area{ 1 };
+    int64_t         tokens_per_image{ 0 };
+    int64_t         total_tokens{ 0 };
+    int64_t         k{ 0 };
+    int64_t         kc{ 0 };
+    int64_t         nc{ 0 };
+    int64_t         lut_rows{ 0 };
+    int64_t         expected_input_count{ 0 };
+    int64_t         lut_slot{ -1 };
+    int64_t         residual_slot{ -1 };
+    int64_t         quant_scale_slot{ -1 };
+    int64_t         quant_corr_slot{ -1 };
+    int64_t         quant_out_zp_slot{ -1 };
+    int64_t         x_scale_slot{ -1 };
+    int64_t         x_zp_slot{ -1 };
+    int64_t         x_strides_bytes[4]{};
+    TensorViewMeta  out_view{};
+    TensorViewMeta  res_view{};
+    int64_t         a_row_bytes{ 0 };
+    int64_t         a_block_bytes{ 0 };
+    int64_t         b_row_bytes{ 0 };
+    int64_t         b_block_bytes{ 0 };
+    int64_t         m_blocks{ 0 };
+    int64_t         m_threads{ 1 };
+    int64_t         n_threads{ 1 };
+    int64_t         m_tile_blocks{ 1 };
+    int64_t         n_tile_blocks{ 1 };
+    bool            loop_nm{ false };
+    bool            stage_b_in_tcm{ false };
+    bool            stage_a_in_tcm{ false };
+    bool            use_a_cache{ false };
 
     // Per-worker TCM scratch layout (used when use_hw_tcm && aligned shared >= tcm_bytes).
     size_t tcm_b_offset{ 0 };
@@ -149,6 +150,9 @@ struct Context {
     size_t worker_bytes{ 0 };
 };
 
+static_assert(std::is_standard_layout_v<Context>);
+static_assert(std::is_trivially_copyable_v<Context>);
+
 const char * Select(const Attributes & attributes,
                     DLDataType         compute_dtype,
                     DLDataType         out_dtype,
@@ -169,6 +173,25 @@ void Forward(const Context &          context,
              int64_t                  worker_id,
              int64_t                  worker_num,
              spert::SharedBufferView  shared,
-             void *                   workspace);
+             void *                   worker_workspace);
 
 }  // namespace mlir::speir::speoperator::patch_embed_detail
+
+namespace mlir::speir::speoperator {
+
+int32_t PatchEmbedPrepare(SpineCompilerRuntimeContext * rt_ctx,
+                          int64_t                       site,
+                          const DLTensor *              inputs,
+                          int64_t                       input_size,
+                          const DLTensor *              outputs,
+                          int64_t                       output_size,
+                          const char *                  attributes);
+
+void PatchEmbedForward(spert::Context * ctx,
+                       void *           operator_ctx,
+                       const DLTensor * inputs,
+                       int64_t          input_size,
+                       const DLTensor * outputs,
+                       int64_t          output_size);
+
+}  // namespace mlir::speir::speoperator

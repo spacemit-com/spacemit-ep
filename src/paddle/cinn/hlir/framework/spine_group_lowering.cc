@@ -675,6 +675,7 @@ void VerifyWholeOperatorBoundary(const SpineGroupBufferInterface & interface,
             require(!saw_compute, "whole-operator compute appears more than once");
             saw_compute = true;
             for (auto input : compute.operands_source()) {
+                if (!input) continue;
                 require(captures.count(input) != 0, "whole-operator input must use a preceding full-view extract");
             }
         } else if (auto extract = marker.dyn_cast<paddle::dialect::ExtractTensorOp>()) {
@@ -730,7 +731,9 @@ SpineGroupLoweringResult LowerWholeOperatorGroup(const SpineGroupBufferInterface
     PADDLE_ENFORCE_EQ(buffers.Copies(op).empty(), true,
                       ::common::errors::InvalidArgument("whole-operator group has unexpected materialization copies"));
     std::vector<const SpineBufferView *> inputs, outputs;
-    for (auto value : op->operands_source()) inputs.push_back(&buffers.View(buffers.ViewId(value)));
+    for (auto value : op->operands_source()) {
+        if (value) inputs.push_back(&buffers.View(buffers.ViewId(value)));
+    }
     for (auto value : op->results()) outputs.push_back(&buffers.View(buffers.ViewId(value)));
     VerifyWholeOperatorStorage(inputs, outputs);
     const std::string prefix = "operator_group_" + std::to_string(group_index);

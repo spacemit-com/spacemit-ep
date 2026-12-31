@@ -1,7 +1,7 @@
 # 整体算子调用
 
 TileCompiler 在同一执行区域内支持普通分块内核和独立的整体算子。
-后者由 `framework/operator_call.{h,cc}` 中的 `OperatorCallSpec` 注册，目前包括 `pd_op.attention`、`pd_op.swin_attention`、`pd_op.rotary_embedding`、`pd_op.grid_sample`、`pd_op.yolo_decode` 和 `pd_op.permute_expand_single_axis`。
+后者由 `framework/operator_call.{h,cc}` 中的 `OperatorCallSpec` 注册，目前包括 `pd_op.attention`、`pd_op.swin_attention`、`pd_op.rotary_embedding`、`pd_op.grid_sample`、`pd_op.yolo_decode`、`pd_op.permute_expand_single_axis` 和 `pd_op.patch_embed_mmt4d`。
 整体算子不经过 `LowerOpMulti` 或 SPE 内核选择器。
 新增复杂算子时须分别注册其 PIR 校验和算子实现，不能仅凭名称绕过存储及调用契约。
 
@@ -398,7 +398,7 @@ perm 恰为 `[0,3,1,2]`，reshape 恰好将 `[N,H,W,C]` 折为 `[N,C,H*W]`，全
 
 宿主、`spacemit_core` 和 EmitC 生成源通过 `spacemit_ep_core.h`
 引用同一份 DLPack 定义。RotaryEmbedding、Attention、SwinAttention、
-GridSample、YoloDecode 和 PermuteExpandSingleAxis 共用以下签名。
+GridSample、YoloDecode、PermuteExpandSingleAxis 和 PatchEmbed 共用以下签名。
 
 ```cpp
 int32_t OpPrepare(SpineCompilerRuntimeContext * runtime, int64_t site,

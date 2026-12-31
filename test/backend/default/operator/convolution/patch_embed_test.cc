@@ -678,7 +678,8 @@ TEST(OperatorPatchEmbed, PitchedNonCompactViewsAndGuardsIntact) {
     std::vector<std::thread>        threads;
     for (int64_t wid = 0; wid < 2; ++wid) {
         threads.emplace_back([&, wid]() {
-            pe::Forward(prep.context, in_ptrs.data(), out_buf.view, wid, 2, spert::SharedBufferView{}, ws.data());
+            pe::Forward(prep.context, in_ptrs.data(), out_buf.view, wid, 2, spert::SharedBufferView{},
+                        ws.data() + static_cast<size_t>(wid) * prep.worker_bytes);
         });
     }
     for (auto & th : threads) {
@@ -1267,7 +1268,8 @@ TEST(OperatorPatchEmbed, Int8DirectInputF16QuantPitchedAndNegativeRuntimeContrac
     std::vector<uint8_t>            ws(prep.worker_bytes * 2, 0);
     const std::array<DLTensor *, 7> in_ptrs{ &x_buf.view, &w_t, &b_t, &pad_t, &qs_t, &cs_t, &oz_t };
     for (int64_t wid = 0; wid < 2; ++wid) {
-        pe::Forward(prep.context, in_ptrs.data(), out_buf.view, wid, 2, spert::SharedBufferView{}, ws.data());
+        pe::Forward(prep.context, in_ptrs.data(), out_buf.view, wid, 2, spert::SharedBufferView{},
+                    ws.data() + static_cast<size_t>(wid) * prep.worker_bytes);
     }
     x_buf.ExpectGuardsIntact();
     out_buf.ExpectGuardsIntact();
@@ -1527,7 +1529,8 @@ TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts
                 for (int64_t wid = 0; wid < workers; ++wid) {
                     spert::SharedBufferView sv = tcm_sz ? spert::SharedBufferView{ fake_tcm.data(), fake_tcm.size() } :
                                                           spert::SharedBufferView{};
-                    pe::Forward(dir_prep.context, dir_ptrs.data(), y_t, wid, workers, sv, dir_ws.data());
+                    pe::Forward(dir_prep.context, dir_ptrs.data(), y_t, wid, workers, sv,
+                                dir_ws.data() + static_cast<size_t>(wid) * dir_prep.worker_bytes);
                 }
                 ASSERT_EQ(y_dir.size(), gen_out.size());
                 for (size_t i = 0; i < y_dir.size(); ++i) {
@@ -1750,6 +1753,134 @@ TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts
         int8_ins[7] = make_t(i32, { 1 });
         EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(int8_ins, int8_0d_attrs, true), std::exception);
     }
+}
+
+TEST(OperatorPatchEmbed, ReducedTcmRuntimeFallbackAndFullWorkerAPin) {
+    namespace pe      = mlir::speir::speoperator::patch_embed_detail;
+    namespace ws_det  = mlir::speir::speoperator::workspace_detail;
+    constexpr auto kF = ::spacemit::core::dtype::kFloat32;
+
+    SpineArchInfoDef k3_arch{};
+    SpineCoreInfo::GetSpineCoreArchInfo(k3_arch, SpineCoreArchID::CoreArchA100);
+    // Select on host/target default arch for execution, and test TCM planning on a TCM-enabled selection.
+    const auto       backend = spert::backend_info(spert::default_backend());
+    SpineArchInfoDef run_arch{};
+    SpineCoreInfo::GetSpineCoreArchInfo(run_arch, static_cast<SpineCoreArchID>(backend.core_arch_id));
+
+    constexpr int64_t kH = 32, kW = 32, kIc = 3, kP = 4, kOc = 48;
+    constexpr int64_t kMb = 8, kNb = 16, kKb = 8;
+    constexpr int64_t kK  = kIc * kP * kP;
+    constexpr int64_t kNc = kOc / kNb;
+    constexpr int64_t kKc = (kK + kKb - 1) / kKb;
+
+    pe::Attributes attrs{};
+    attrs.ph          = kP;
+    attrs.pw          = kP;
+    attrs.ic          = kIc;
+    attrs.oc          = kOc;
+    attrs.mb          = kMb;
+    attrs.nb          = kNb;
+    attrs.kb          = kKb;
+    attrs.perm_inner  = true;
+    attrs.nhwc        = false;
+    attrs.output_kind = 0;
+    attrs.epilogue    = EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+
+    pe::Selection sel{};
+    ASSERT_EQ(pe::Select(attrs, kF, kF, run_arch.value, &sel), nullptr);
+    sel.use_hw_tcm = true;  // Exercise TCM layout & runtime shrinking deterministically on x86 and K3.
+
+    std::vector<float> x(static_cast<size_t>(kIc * kH * kW));
+    for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.125f;
+    }
+    std::vector<float> w_packed(static_cast<size_t>(kNc * kKc * kKb * kNb));
+    for (size_t i = 0; i < w_packed.size(); ++i) {
+        w_packed[i] = static_cast<float>(static_cast<int>((i * 7) % 13) - 6) * 0.0625f;
+    }
+    std::vector<float> bias(kOc, 0.25f);
+    std::vector<float> pad(kK, 0.0f);
+    std::vector<float> y_ref(static_cast<size_t>((kH / kP) * (kW / kP) * kOc), 0.0f);
+
+    int64_t  x_shape[4] = { 1, kIc, kH, kW };
+    int64_t  w_shape[4] = { kNc, kKc, kKb, kNb };
+    int64_t  b_shape[1] = { kOc };
+    int64_t  p_shape[1] = { kK };
+    int64_t  y_shape[3] = { 1, (kH / kP) * (kW / kP), kOc };
+    DLTensor ins[4]     = {
+        DLTensor{ x.data(),        DLDevice{ kDLCPU, 0 }, 4, kF, x_shape, nullptr, 0 },
+        DLTensor{ w_packed.data(), DLDevice{ kDLCPU, 0 }, 4, kF, w_shape, nullptr, 0 },
+        DLTensor{ bias.data(),     DLDevice{ kDLCPU, 0 }, 1, kF, b_shape, nullptr, 0 },
+        DLTensor{ pad.data(),      DLDevice{ kDLCPU, 0 }, 1, kF, p_shape, nullptr, 0 },
+    };
+    const DLTensor * ins_p[4] = { &ins[0], &ins[1], &ins[2], &ins[3] };
+    DLTensor         out_ref{
+        y_ref.data(), DLDevice{ kDLCPU, 0 },
+         3, kF, y_shape, nullptr, 0
+    };
+
+    // 1. Reference DDR-only plan.
+    ws_det::Prepared<pe::Context> ddr_prep{};
+    ASSERT_EQ(pe::BindPlan(sel, ins, 4, out_ref, /*workers=*/2, &ddr_prep, /*shared_mem_bytes=*/0), nullptr);
+    std::vector<uint8_t> ddr_ws(2U * ddr_prep.worker_bytes, 0);
+    for (int64_t tid = 0; tid < 2; ++tid) {
+        pe::Forward(ddr_prep.context, ins_p, out_ref, tid, 2, { nullptr, 0 },
+                    ddr_ws.data() + static_cast<size_t>(tid) * ddr_prep.worker_bytes);
+    }
+
+    // 2. Plan with full TCM (stages fixed + A + >=2 B blocks), then execute under reduced runtime shared buffers:
+    //    (a) full TCM, (b) shrunk to 1 B block, (c) shrunk to fixed + A only (B streamed from DDR).
+    ws_det::Prepared<pe::Context> full_prep{};
+    ASSERT_EQ(pe::BindPlan(sel, ins, 4, out_ref, /*workers=*/2, &full_prep, /*shared_mem_bytes=*/128U * 1024U),
+              nullptr);
+    ASSERT_TRUE(full_prep.context.stage_a_in_tcm);
+    ASSERT_TRUE(full_prep.context.stage_b_in_tcm);
+    ASSERT_GT(full_prep.context.tcm_b_offset, 0U);
+    ASSERT_GT(full_prep.context.n_tile_blocks, 1);
+
+    const size_t tcm_sizes[3] = {
+        full_prep.context.tcm_bytes + 64U,
+        full_prep.context.tcm_b_offset + static_cast<size_t>(full_prep.context.b_row_bytes) + 64U,
+        full_prep.context.tcm_b_offset + 64U,
+    };
+    for (size_t sz : tcm_sizes) {
+        std::vector<float> y_got(y_ref.size(), -99.0f);
+        DLTensor           out_got{
+            y_got.data(), DLDevice{ kDLCPU, 0 },
+             3, kF, y_shape, nullptr, 0
+        };
+        std::vector<uint8_t> ws(2U * full_prep.worker_bytes, 0);
+        std::vector<uint8_t> tcm(sz, 0);
+        for (int64_t tid = 0; tid < 2; ++tid) {
+            pe::Forward(full_prep.context, ins_p, out_got, tid, 2, { tcm.data(), tcm.size() },
+                        ws.data() + static_cast<size_t>(tid) * full_prep.worker_bytes);
+        }
+        EXPECT_EQ(y_got, y_ref);
+    }
+
+    // 3. Budget where full worker A fits in TCM but full worker A + 2 B blocks does not -> pins A, streams B.
+    const size_t                  fixed_and_a = full_prep.context.tcm_b_offset;
+    const size_t                  a_only_cap  = fixed_and_a + static_cast<size_t>(full_prep.context.b_row_bytes) + 128U;
+    ws_det::Prepared<pe::Context> pin_a_prep{};
+    ASSERT_EQ(pe::BindPlan(sel, ins, 4, out_ref, /*workers=*/2, &pin_a_prep, a_only_cap), nullptr);
+    EXPECT_TRUE(pin_a_prep.context.stage_a_in_tcm);
+    EXPECT_FALSE(pin_a_prep.context.stage_b_in_tcm);
+    EXPECT_FALSE(pin_a_prep.context.use_a_cache);
+    EXPECT_EQ(pin_a_prep.context.m_tile_blocks, 4);
+    EXPECT_EQ(pin_a_prep.context.n_tile_blocks, kNc);
+
+    std::vector<float> y_pin_a(y_ref.size(), -99.0f);
+    DLTensor           out_pin_a{
+        y_pin_a.data(), DLDevice{ kDLCPU, 0 },
+         3, kF, y_shape, nullptr, 0
+    };
+    std::vector<uint8_t> ws_pin_a(2U * pin_a_prep.worker_bytes, 0);
+    std::vector<uint8_t> tcm_pin_a(pin_a_prep.context.tcm_bytes + 64U, 0);
+    for (int64_t tid = 0; tid < 2; ++tid) {
+        pe::Forward(pin_a_prep.context, ins_p, out_pin_a, tid, 2, { tcm_pin_a.data(), tcm_pin_a.size() },
+                    ws_pin_a.data() + static_cast<size_t>(tid) * pin_a_prep.worker_bytes);
+    }
+    EXPECT_EQ(y_pin_a, y_ref);
 }
 
 }  // namespace spacemit::test

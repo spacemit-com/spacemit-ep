@@ -7,8 +7,15 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <string_view>
+#include <tuple>
 #include <typeindex>
 
 #if defined(__riscv_v_intrinsic)
@@ -1088,8 +1095,9 @@ void GatherAndPackMacroTile(const Context &          ctx,
     for (int64_t off = 0, panel = 0; off < rows; off += a.mb, ++panel) {
         const int64_t blk_rows = std::min(a.mb, rows - off);
         GatherPatchTile(ctx, x_base, lut_ptr, qp, m0 + off, blk_rows, a_raw);
-        ctx.kernels.pack_a(a_raw, 0, { row_stride, ctx.compute_bytes }, a_packed + panel * ctx.a_row_bytes, 0,
-                           { ctx.a_row_bytes, ctx.a_block_bytes }, { blk_rows, ctx.k }, { 1, ctx.kc, a.mb, a.kb }, pad);
+        ctx.kernels->pack_a(a_raw, 0, { row_stride, ctx.compute_bytes }, a_packed + panel * ctx.a_row_bytes, 0,
+                            { ctx.a_row_bytes, ctx.a_block_bytes }, { blk_rows, ctx.k }, { 1, ctx.kc, a.mb, a.kb },
+                            pad);
     }
 }
 
@@ -1173,25 +1181,72 @@ const char * Select(const Attributes & attributes,
         return "float patch_embed must not carry quantized or HP epilogue flags";
     }
 
-    Kernels kernels{};
-    kernels.pack_a = ResolvePackA(arch, compute_dtype, attributes.mb, attributes.kb);
-    if (!kernels.pack_a) {
-        return "missing patch_embed pack_a kernel";
-    }
-    if (attributes.has_residual) {
-        kernels.matrix_add = ResolveMmt4dAdd(arch, compute_dtype, out_dtype, attributes.mb, attributes.nb,
-                                             attributes.kb, attributes.perm_inner, attributes.epilogue);
-        if (!kernels.matrix_add) {
-            return "missing patch_embed mmt4d_add kernel";
+    struct KernelCacheKey {
+        uint64_t arch;
+        uint32_t compute_key;
+        uint32_t out_key;
+        int64_t  mb, nb, kb;
+        bool     perm_inner;
+        size_t   epilogue;
+        bool     has_residual;
+
+        bool operator<(const KernelCacheKey & o) const noexcept {
+            return std::tie(arch, compute_key, out_key, mb, nb, kb, perm_inner, epilogue, has_residual) <
+                   std::tie(o.arch, o.compute_key, o.out_key, o.mb, o.nb, o.kb, o.perm_inner, o.epilogue,
+                            o.has_residual);
         }
-    } else {
-        kernels.matrix = ResolveMmt4d(arch, compute_dtype, out_dtype, attributes.mb, attributes.nb, attributes.kb,
-                                      attributes.perm_inner, attributes.epilogue);
-        if (!kernels.matrix) {
-            return "missing patch_embed mmt4d kernel";
+    };
+
+    const KernelCacheKey key{
+        arch,
+        ::spacemit::core::DTypeKey(compute_dtype),
+        ::spacemit::core::DTypeKey(out_dtype),
+        attributes.mb,
+        attributes.nb,
+        attributes.kb,
+        attributes.perm_inner,
+        attributes.epilogue,
+        attributes.has_residual,
+    };
+    static std::mutex                          kCacheMu;
+    static std::deque<Kernels>                 kCacheStorage;
+    static std::map<KernelCacheKey, Kernels *> kCacheMap;
+
+    const Kernels * cached = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(kCacheMu);
+        if (const auto it = kCacheMap.find(key); it != kCacheMap.end()) {
+            cached = it->second;
         }
     }
-    kernels.copy = sk::get_spe_memcpy_function(arch);
+    if (!cached) {
+        Kernels kernels{};
+        kernels.pack_a = ResolvePackA(arch, compute_dtype, attributes.mb, attributes.kb);
+        if (!kernels.pack_a) {
+            return "missing patch_embed pack_a kernel";
+        }
+        if (attributes.has_residual) {
+            kernels.matrix_add = ResolveMmt4dAdd(arch, compute_dtype, out_dtype, attributes.mb, attributes.nb,
+                                                 attributes.kb, attributes.perm_inner, attributes.epilogue);
+            if (!kernels.matrix_add) {
+                return "missing patch_embed mmt4d_add kernel";
+            }
+        } else {
+            kernels.matrix = ResolveMmt4d(arch, compute_dtype, out_dtype, attributes.mb, attributes.nb, attributes.kb,
+                                          attributes.perm_inner, attributes.epilogue);
+            if (!kernels.matrix) {
+                return "missing patch_embed mmt4d kernel";
+            }
+        }
+        kernels.copy = sk::get_spe_memcpy_function(arch);
+        std::lock_guard<std::mutex> lock(kCacheMu);
+        auto &                      slot = kCacheMap[key];
+        if (!slot) {
+            kCacheStorage.push_back(std::move(kernels));
+            slot = &kCacheStorage.back();
+        }
+        cached = slot;
+    }
 
     const auto core_arch = SpineArchInfoDef{ arch }.fields.core_arch_id;
     out->attributes      = attributes;
@@ -1202,7 +1257,7 @@ const char * Select(const Attributes & attributes,
     out->is_dequant      = is_deq;
     out->hp_bias         = hp_bias;
     out->use_hw_tcm      = ::spacemit::core::GetTargetHardwareProfile(core_arch).has_hardware_tcm;
-    out->kernels         = kernels;
+    out->kernels         = cached;
     return nullptr;
 }
 
@@ -1213,7 +1268,7 @@ const char * BindPlan(const Selection &                     selection,
                       int64_t                               workers,
                       workspace_detail::Prepared<Context> * result,
                       size_t                                shared_mem_bytes) {
-    if (!inputs || !result || workers <= 0 || input_size < 4) {
+    if (!inputs || !result || !selection.kernels || workers <= 0 || input_size < 4) {
         return "invalid patch_embed bind arguments";
     }
     const auto &     a = selection.attributes;
@@ -1358,7 +1413,8 @@ const char * BindPlan(const Selection &                     selection,
         return "patch_embed NHWC output shape mismatch";
     }
 
-    int64_t slot = 4;
+    ctx.expected_input_count = input_size;
+    int64_t slot             = 4;
     if (a.has_lut) {
         if (x.dtype != ::spacemit::core::dtype::kUInt8) {
             return "patch_embed has_lut requires UINT8 x";
@@ -1545,6 +1601,14 @@ const char * BindPlan(const Selection &                     selection,
             workspace_detail::Align(full_worker_m_bytes, &aligned_a);
             const size_t rem_b = (ab_cap > aligned_a) ? (ab_cap - aligned_a) : 0U;
             ctx.n_tile_blocks  = std::clamp<int64_t>(static_cast<int64_t>(rem_b / b_row_sz), 1, max_worker_n_blks);
+        } else if (m_mul_ok && full_worker_m_bytes <= ab_cap && max_worker_m_blks <= kMaxMTileBlocks) {
+            // Entire worker A fits in TCM, while B rows are too large for >=2-block staging
+            // (e.g. ViT-FP32: 168KB A + 96KB/B-row): pin all worker A in TCM and stream B in a
+            // single full-N mmt4d call without copying B across cores or spilling A to DDR cache.
+            ctx.stage_a_in_tcm = true;
+            ctx.stage_b_in_tcm = false;
+            ctx.m_tile_blocks  = max_worker_m_blks;
+            ctx.n_tile_blocks  = max_worker_n_blks;
         } else if (a_row_sz + b_row_sz <= ab_cap) {
             // General large M & large N (MiniCPM, Qwen, ViT-FP32): ~1/3 A + ~2/3 B in TCM.
             ctx.stage_a_in_tcm    = true;
@@ -1608,13 +1672,10 @@ const char * BindPlan(const Selection &                     selection,
         return "patch_embed macro tile size overflow";
     }
     if (ctx.stage_b_in_tcm || ctx.stage_a_in_tcm) {
+        // Place fixed scratch and A before B so a smaller runtime shared buffer
+        // can shrink effective B staging (or stream B from DDR) without moving
+        // any fixed/A offsets.
         size_t tcm_cursor = 0;
-        if (ctx.stage_b_in_tcm && !CheckedAdvance(&tcm_cursor, b_tile_bytes, &ctx.tcm_b_offset)) {
-            return "patch_embed tcm b scratch overflow";
-        }
-        if (ctx.stage_a_in_tcm && !CheckedAdvance(&tcm_cursor, a_tile_bytes, &ctx.tcm_a_offset)) {
-            return "patch_embed tcm a scratch overflow";
-        }
         if (!CheckedAdvance(&tcm_cursor, a_raw_bytes, &ctx.tcm_a_raw_offset) ||
             !CheckedAdvance(&tcm_cursor, bias_bytes, &ctx.tcm_bias_offset)) {
             return "patch_embed tcm fixed scratch overflow";
@@ -1627,6 +1688,12 @@ const char * BindPlan(const Selection &                     selection,
         }
         if (a.has_lut && !CheckedAdvance(&tcm_cursor, lut_bytes, &ctx.tcm_lut_offset)) {
             return "patch_embed tcm lut scratch overflow";
+        }
+        if (ctx.stage_a_in_tcm && !CheckedAdvance(&tcm_cursor, a_tile_bytes, &ctx.tcm_a_offset)) {
+            return "patch_embed tcm a scratch overflow";
+        }
+        if (ctx.stage_b_in_tcm && !CheckedAdvance(&tcm_cursor, b_tile_bytes, &ctx.tcm_b_offset)) {
+            return "patch_embed tcm b scratch overflow";
         }
         if (tcm_cursor <= tcm_cap) {
             ctx.tcm_bytes = tcm_cursor;
@@ -1669,7 +1736,7 @@ void Forward(const Context &          ctx,
              int64_t                  worker_id,
              int64_t                  worker_num,
              spert::SharedBufferView  shared,
-             void *                   workspace) {
+             void *                   worker_workspace) {
     if (ctx.m_blocks == 0 || worker_id >= ctx.m_threads * ctx.n_threads) {
         return;
     }
@@ -1682,18 +1749,33 @@ void Forward(const Context &          ctx,
         return;
     }
 
-    const auto local   = workspace_detail::AlignView(shared);
-    const bool has_tcm = ctx.use_hw_tcm && ctx.tcm_bytes > 0 && local.data != nullptr && local.size >= ctx.tcm_bytes;
-    auto *     tcm     = has_tcm ? static_cast<uint8_t *>(local.data) : nullptr;
-    auto *     ddr =
-        workspace ? static_cast<uint8_t *>(workspace) + static_cast<size_t>(worker_id) * ctx.worker_bytes : nullptr;
+    const auto local             = workspace_detail::AlignView(shared);
+    bool       has_tcm           = false;
+    bool       use_b_tcm         = false;
+    int64_t    eff_n_tile_blocks = ctx.n_tile_blocks;
+    if (ctx.use_hw_tcm && ctx.tcm_bytes > 0 && local.data != nullptr) {
+        if (local.size >= ctx.tcm_bytes) {
+            has_tcm   = true;
+            use_b_tcm = ctx.stage_b_in_tcm;
+        } else if (ctx.stage_b_in_tcm && local.size >= ctx.tcm_b_offset) {
+            has_tcm             = true;
+            const size_t  rem_b = local.size - ctx.tcm_b_offset;
+            const int64_t fit_b = static_cast<int64_t>(rem_b / static_cast<size_t>(ctx.b_row_bytes));
+            if (fit_b >= 1) {
+                use_b_tcm         = true;
+                eff_n_tile_blocks = std::min(ctx.n_tile_blocks, fit_b);
+            }
+        }
+    }
+    auto * tcm = has_tcm ? static_cast<uint8_t *>(local.data) : nullptr;
+    auto * ddr = static_cast<uint8_t *>(worker_workspace);
 
     // Fallback: if workspace is nullptr (e.g. caller provided aligned shared
     // buffer only and no DDR cache), serve all buffers from aligned shared.
     uint8_t * base_scratch = ddr ? ddr : static_cast<uint8_t *>(local.data);
     uint8_t * a_raw        = has_tcm ? (tcm + ctx.tcm_a_raw_offset) : (base_scratch + ctx.ddr_a_raw_offset);
     uint8_t * a_packed = (has_tcm && ctx.stage_a_in_tcm) ? (tcm + ctx.tcm_a_offset) : (base_scratch + ctx.ddr_a_offset);
-    uint8_t * b_tcm    = (has_tcm && ctx.stage_b_in_tcm) ? (tcm + ctx.tcm_b_offset) : nullptr;
+    uint8_t * b_tcm    = use_b_tcm ? (tcm + ctx.tcm_b_offset) : nullptr;
     uint8_t * a_cache  = (ctx.use_a_cache && ddr) ? (ddr + ctx.ddr_a_cache_offset) : nullptr;
 
     const auto &    a       = ctx.attributes;
@@ -1713,7 +1795,7 @@ void Forward(const Context &          ctx,
         }
         uint8_t *    dst = has_tcm ? (tcm + tcm_off) : (base_scratch + ddr_off);
         const size_t copy_bytes = static_cast<size_t>(std::min(src_elems, padded_oc)) * static_cast<size_t>(elem_bytes);
-        FastCopy(ctx.kernels, dst, src, copy_bytes);
+        FastCopy(*ctx.kernels, dst, src, copy_bytes);
         if (src_elems < padded_oc) {
             std::memset(dst + copy_bytes, 0,
                                  static_cast<size_t>(padded_oc - src_elems) * static_cast<size_t>(elem_bytes));
@@ -1748,7 +1830,7 @@ void Forward(const Context &          ctx,
 
     if (a.has_lut && lut_ptr) {
         void * local_lut = has_tcm ? (tcm + ctx.tcm_lut_offset) : (base_scratch + ctx.ddr_lut_offset);
-        FastCopy(ctx.kernels, local_lut, lut_ptr,
+        FastCopy(*ctx.kernels, local_lut, lut_ptr,
                  static_cast<size_t>(ctx.lut_rows) * 256U * static_cast<size_t>(ctx.compute_bytes));
         lut_ptr = local_lut;
     }
@@ -1765,7 +1847,7 @@ void Forward(const Context &          ctx,
         const int64_t m_blks = std::min(ctx.m_tile_blocks, m_rng.end - m_blk);
         const int64_t m0     = m_blk * a.mb;
         const int64_t rows   = std::min(m_blks * a.mb, ctx.total_tokens - m0);
-        const int64_t n_blks = std::min(ctx.n_tile_blocks, n_rng.end - n_blk);
+        const int64_t n_blks = std::min(eff_n_tile_blocks, n_rng.end - n_blk);
         const int64_t n0     = n_blk * a.nb;
         const int64_t cols   = std::min(n_blks * a.nb, a.oc - n0);
 
@@ -1777,7 +1859,7 @@ void Forward(const Context &          ctx,
                 uint8_t * src_cache =
                     a_cache + static_cast<size_t>(m_blk - m_rng.begin) * static_cast<size_t>(ctx.a_row_bytes);
                 if (has_tcm && ctx.stage_a_in_tcm) {
-                    FastCopy(ctx.kernels, a_packed, src_cache, tile_a_bytes);
+                    FastCopy(*ctx.kernels, a_packed, src_cache, tile_a_bytes);
                 } else {
                     a_call_base = src_cache;
                 }
@@ -1788,15 +1870,15 @@ void Forward(const Context &          ctx,
                     GatherPatchTile(ctx, x_base, lut_ptr, qp, m0, rows, a_raw);
                     cached_raw_m_blk = m_blk;
                 }
-                ctx.kernels.pack_a(a_raw, 0, { raw_row_stride, ctx.compute_bytes }, a_packed, 0,
-                                   { ctx.a_row_bytes, ctx.a_block_bytes }, { rows, ctx.k }, { 1, ctx.kc, a.mb, a.kb },
-                                   pad);
+                ctx.kernels->pack_a(a_raw, 0, { raw_row_stride, ctx.compute_bytes }, a_packed, 0,
+                                    { ctx.a_row_bytes, ctx.a_block_bytes }, { rows, ctx.k }, { 1, ctx.kc, a.mb, a.kb },
+                                    pad);
             } else {
                 GatherAndPackMacroTile(ctx, x_base, lut_ptr, qp, pad, m0, rows, a_raw, a_packed);
                 if (store_to_cache && a_cache) {
                     uint8_t * dst_cache =
                         a_cache + static_cast<size_t>(m_blk - m_rng.begin) * static_cast<size_t>(ctx.a_row_bytes);
-                    FastCopy(ctx.kernels, dst_cache, a_packed, tile_a_bytes);
+                    FastCopy(*ctx.kernels, dst_cache, a_packed, tile_a_bytes);
                 }
             }
             cached_packed_m_blk = m_blk;
@@ -1807,7 +1889,7 @@ void Forward(const Context &          ctx,
         uint8_t * b_chunk = b_base + n_blk * ctx.b_row_bytes;
         if (b_tcm) {
             if (n_blk != cached_b_n_blk) {
-                FastCopy(ctx.kernels, b_tcm, b_chunk,
+                FastCopy(*ctx.kernels, b_tcm, b_chunk,
                          static_cast<size_t>(n_blks) * static_cast<size_t>(ctx.b_row_bytes));
                 cached_b_n_blk = n_blk;
             }
@@ -1846,30 +1928,30 @@ void Forward(const Context &          ctx,
             if (cur != m0 || run != rows) {
                 // Non-uniform pitch split across a batch/height boundary: re-pack
                 // sub-run from cached `a_raw` (keeps cached_raw_m_blk intact!).
-                ctx.kernels.pack_a(a_raw, (cur - m0) * raw_row_stride, { raw_row_stride, ctx.compute_bytes }, a_packed,
-                                   0, { ctx.a_row_bytes, ctx.a_block_bytes }, { run, ctx.k },
-                                   { CeilDiv(run, a.mb), ctx.kc, a.mb, a.kb }, pad);
+                ctx.kernels->pack_a(a_raw, (cur - m0) * raw_row_stride, { raw_row_stride, ctx.compute_bytes }, a_packed,
+                                    0, { ctx.a_row_bytes, ctx.a_block_bytes }, { run, ctx.k },
+                                    { CeilDiv(run, a.mb), ctx.kc, a.mb, a.kb }, pad);
                 a_call              = a_packed;
                 cached_packed_m_blk = -1;
             }
             const int64_t y_off = ViewRowOffset(ctx.out_view, cur, n0, ctx.out_bytes);
             if (a.has_residual) {
                 const int64_t r_off = ViewRowOffset(ctx.res_view, cur, n0, ctx.out_bytes);
-                ctx.kernels.matrix_add(a_call, 0, { ctx.a_row_bytes, ctx.a_block_bytes }, b_chunk, 0,
-                                       { ctx.b_row_bytes, ctx.b_block_bytes }, res_ptr, r_off,
-                                       { a.mb * res_row_stride, res_row_stride }, out_ptr, y_off,
-                                       { a.mb * out_row_stride, out_row_stride }, run, cols, ctx.k, 0, 0, &ep);
+                ctx.kernels->matrix_add(a_call, 0, { ctx.a_row_bytes, ctx.a_block_bytes }, b_chunk, 0,
+                                        { ctx.b_row_bytes, ctx.b_block_bytes }, res_ptr, r_off,
+                                        { a.mb * res_row_stride, res_row_stride }, out_ptr, y_off,
+                                        { a.mb * out_row_stride, out_row_stride }, run, cols, ctx.k, 0, 0, &ep);
             } else {
-                ctx.kernels.matrix(a_call, 0, { ctx.a_row_bytes, ctx.a_block_bytes }, b_chunk, 0,
-                                   { ctx.b_row_bytes, ctx.b_block_bytes }, out_ptr, y_off,
-                                   { a.mb * out_row_stride, out_row_stride }, run, cols, ctx.k, 0, 0, &ep);
+                ctx.kernels->matrix(a_call, 0, { ctx.a_row_bytes, ctx.a_block_bytes }, b_chunk, 0,
+                                    { ctx.b_row_bytes, ctx.b_block_bytes }, out_ptr, y_off,
+                                    { a.mb * out_row_stride, out_row_stride }, run, cols, ctx.k, 0, 0, &ep);
             }
             cur += run;
         }
     };
 
     if (ctx.loop_nm) {
-        for (int64_t n_blk = n_rng.begin; n_blk < n_rng.end; n_blk += ctx.n_tile_blocks) {
+        for (int64_t n_blk = n_rng.begin; n_blk < n_rng.end; n_blk += eff_n_tile_blocks) {
             const bool first_n = (n_blk == n_rng.begin);
             for (int64_t m_blk = m_rng.begin; m_blk < m_rng.end; m_blk += ctx.m_tile_blocks) {
                 run_tile(m_blk, n_blk, /*load_from_cache=*/!first_n && (a_cache != nullptr),
@@ -1878,7 +1960,7 @@ void Forward(const Context &          ctx,
         }
     } else {
         for (int64_t m_blk = m_rng.begin; m_blk < m_rng.end; m_blk += ctx.m_tile_blocks) {
-            for (int64_t n_blk = n_rng.begin; n_blk < n_rng.end; n_blk += ctx.n_tile_blocks) {
+            for (int64_t n_blk = n_rng.begin; n_blk < n_rng.end; n_blk += eff_n_tile_blocks) {
                 run_tile(m_blk, n_blk, /*load_from_cache=*/false, /*store_to_cache=*/false);
             }
         }
@@ -1886,3 +1968,415 @@ void Forward(const Context &          ctx,
 }
 
 }  // namespace mlir::speir::speoperator::patch_embed_detail
+
+namespace mlir::speir::speoperator {
+namespace {
+
+[[noreturn]] void PatchEmbedFail(const char * reason) {
+    std::fprintf(stderr, "PatchEmbedForward: %s\n", reason);
+    std::abort();
+}
+
+bool ParseInt64Exact(std::string_view text, int64_t * out) {
+    if (text.empty()) {
+        return false;
+    }
+    size_t pos = 0;
+    bool   neg = false;
+    if (text[0] == '-') {
+        neg = true;
+        pos = 1;
+    } else if (text[0] == '+') {
+        pos = 1;
+    }
+    if (pos >= text.size()) {
+        return false;
+    }
+    uint64_t       acc   = 0;
+    const uint64_t limit = neg ? (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) :
+                                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    for (; pos < text.size(); ++pos) {
+        const char ch = text[pos];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const uint64_t d = static_cast<uint64_t>(ch - '0');
+        if (acc > (limit - d) / 10ULL) {
+            return false;
+        }
+        acc = acc * 10ULL + d;
+    }
+    if (neg) {
+        *out = acc == (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) ?
+                   std::numeric_limits<int64_t>::min() :
+                   -static_cast<int64_t>(acc);
+    } else {
+        *out = static_cast<int64_t>(acc);
+    }
+    return true;
+}
+
+bool ParseBoolExact(std::string_view text, bool * out) {
+    if (text == "true") {
+        *out = true;
+        return true;
+    }
+    if (text == "false") {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+bool ParseInt64List(std::string_view text, int64_t * dst, size_t max_elems, size_t * count_out) {
+    *count_out = 0;
+    if (text.empty()) {
+        return true;
+    }
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t           comma = text.find(',', start);
+        const std::string_view token =
+            comma == std::string_view::npos ? text.substr(start) : text.substr(start, comma - start);
+        if (*count_out >= max_elems || !ParseInt64Exact(token, &dst[*count_out])) {
+            return false;
+        }
+        ++(*count_out);
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return true;
+}
+
+struct ParsedPatchEmbedAttrs {
+    patch_embed_detail::Attributes attrs{};
+    bool                           is_int8{ false };
+    bool                           has_out_dtype{ false };
+    DLDataType                     out_dtype{};
+};
+
+const char * ParsePatchEmbedAttributes(const char * text, ParsedPatchEmbedAttrs * parsed) {
+    if (!text || !parsed) {
+        return "missing patch_embed attributes";
+    }
+    auto & a              = parsed->attrs;
+    a.nhwc                = true;
+    a.output_kind         = 0;
+    a.mh                  = 1;
+    a.mw                  = 1;
+    a.epilogue            = 0;
+    parsed->is_int8       = false;
+    parsed->has_out_dtype = false;
+
+    bool             saw_lws = false, saw_mb = false, saw_nb = false, saw_kb = false;
+    std::string_view view(text);
+    size_t           pos = 0;
+    while (pos < view.size()) {
+        const size_t           semi  = view.find(';', pos);
+        const std::string_view entry = semi == std::string_view::npos ? view.substr(pos) : view.substr(pos, semi - pos);
+        const size_t           eq    = entry.find('=');
+        if (eq == std::string_view::npos || eq == 0) {
+            return "malformed patch_embed attribute entry";
+        }
+        const std::string_view key = entry.substr(0, eq);
+        const std::string_view val = entry.substr(eq + 1);
+
+        if (key == "logical_weight_shape") {
+            int64_t lws[4]{};
+            size_t  cnt = 0;
+            if (!ParseInt64List(val, lws, 4, &cnt) || cnt != 4) {
+                return "invalid logical_weight_shape attribute";
+            }
+            a.oc    = lws[0];
+            a.ic    = lws[1];
+            a.ph    = lws[2];
+            a.pw    = lws[3];
+            saw_lws = true;
+        } else if (key == "merge_factors") {
+            int64_t mf[patch_embed_detail::kMaxMergeDepth * 2]{};
+            size_t  cnt = 0;
+            if (!ParseInt64List(val, mf, patch_embed_detail::kMaxMergeDepth * 2, &cnt) || (cnt % 2U) != 0U) {
+                return "invalid merge_factors attribute";
+            }
+            a.merge_depth = static_cast<int64_t>(cnt / 2U);
+            a.mh          = 1;
+            a.mw          = 1;
+            for (int64_t d = 0; d < a.merge_depth; ++d) {
+                const int64_t fh = mf[static_cast<size_t>(2 * d)];
+                const int64_t fw = mf[static_cast<size_t>(2 * d + 1)];
+                if (fh <= 0 || fw <= 0 || a.mh > std::numeric_limits<int64_t>::max() / fh ||
+                    a.mw > std::numeric_limits<int64_t>::max() / fw) {
+                    return "invalid merge_factors extent";
+                }
+                a.merge_h[d] = fh;
+                a.merge_w[d] = fw;
+                a.mh *= fh;
+                a.mw *= fw;
+            }
+        } else if (key == "data_format") {
+            if (val == "NHWC") {
+                a.nhwc = true;
+            } else if (val == "NCHW") {
+                a.nhwc = false;
+            } else {
+                return "unsupported data_format attribute";
+            }
+        } else if (key == "output_format") {
+            if (val == "NLC") {
+                a.output_kind = 0;
+            } else if (val == "LC") {
+                a.output_kind = 1;
+            } else if (val == "NHWC") {
+                a.output_kind = 2;
+            } else {
+                return "unsupported output_format attribute";
+            }
+        } else if (key == "mb") {
+            if (!ParseInt64Exact(val, &a.mb)) {
+                return "invalid mb attribute";
+            }
+            saw_mb = true;
+        } else if (key == "nb") {
+            if (!ParseInt64Exact(val, &a.nb)) {
+                return "invalid nb attribute";
+            }
+            saw_nb = true;
+        } else if (key == "kb") {
+            if (!ParseInt64Exact(val, &a.kb)) {
+                return "invalid kb attribute";
+            }
+            saw_kb = true;
+        } else if (key == "perm_inner") {
+            if (!ParseBoolExact(val, &a.perm_inner)) {
+                return "invalid perm_inner attribute";
+            }
+        } else if (key == "epilogue") {
+            int64_t ep = 0;
+            if (!ParseInt64Exact(val, &ep) || ep < 0) {
+                return "invalid epilogue attribute";
+            }
+            a.epilogue = static_cast<size_t>(ep);
+        } else if (key == "precision") {
+            if (val == "float") {
+                parsed->is_int8 = false;
+            } else if (val == "int8") {
+                parsed->is_int8 = true;
+            } else {
+                return "unsupported precision attribute";
+            }
+        } else if (key == "has_lut") {
+            if (!ParseBoolExact(val, &a.has_lut)) {
+                return "invalid has_lut attribute";
+            }
+        } else if (key == "has_residual") {
+            if (!ParseBoolExact(val, &a.has_residual)) {
+                return "invalid has_residual attribute";
+            }
+        } else if (key == "out_dtype") {
+            if (val == "undefined" || val == "UNDEFINED" || val == "Undefined") {
+                parsed->has_out_dtype = false;
+            } else if (val == "float32" || val == "FLOAT32") {
+                parsed->has_out_dtype = true;
+                parsed->out_dtype     = ::spacemit::core::dtype::kFloat32;
+            } else if (val == "float16" || val == "FLOAT16") {
+                parsed->has_out_dtype = true;
+                parsed->out_dtype     = ::spacemit::core::dtype::kFloat16;
+            } else if (val == "int8" || val == "INT8") {
+                parsed->has_out_dtype = true;
+                parsed->out_dtype     = ::spacemit::core::dtype::kInt8;
+            } else {
+                return "unsupported out_dtype attribute";
+            }
+        } else if (key == "source_name" || key == "source_domain" || key == "source_opset") {
+            // Diagnostic provenance metadata only.
+        } else {
+            return "unknown patch_embed attribute";
+        }
+
+        if (semi == std::string_view::npos) {
+            break;
+        }
+        pos = semi + 1;
+    }
+    if (!saw_lws || !saw_mb || !saw_nb || !saw_kb) {
+        return "missing required patch_embed geometry attributes";
+    }
+    return nullptr;
+}
+
+bool StridesBytesMatch(const DLTensor & t, const int64_t * expected_bytes, int32_t rank, int64_t elem_bytes) {
+    if (t.ndim != rank || !t.shape) {
+        return false;
+    }
+    int64_t expected_compact = elem_bytes;
+    for (int32_t i = rank - 1; i >= 0; --i) {
+        const int64_t actual = t.strides ? (t.strides[i] * elem_bytes) : expected_compact;
+        if (t.shape[i] > 1 && actual != expected_bytes[i]) {
+            return false;
+        }
+        expected_compact *= t.shape[i];
+    }
+    return true;
+}
+
+bool MatchesViewMeta(const DLTensor & t, const patch_embed_detail::TensorViewMeta & meta, int64_t elem_bytes) {
+    if (t.ndim != meta.rank || !t.shape) {
+        return false;
+    }
+    for (int64_t i = 0; i < meta.rank; ++i) {
+        if (t.shape[i] != meta.dims[i]) {
+            return false;
+        }
+    }
+    return StridesBytesMatch(t, meta.strides_bytes, static_cast<int32_t>(meta.rank), elem_bytes);
+}
+
+bool IsCompactDescriptor(const DLTensor & t) {
+    if (t.ndim < 0 || (t.ndim > 0 && !t.shape)) {
+        return false;
+    }
+    if (!t.strides) {
+        return true;
+    }
+    int64_t expected = 1;
+    for (int32_t i = t.ndim - 1; i >= 0; --i) {
+        if (t.shape[i] > 1 && t.strides[i] != expected) {
+            return false;
+        }
+        expected *= t.shape[i];
+    }
+    return true;
+}
+
+}  // namespace
+
+int32_t PatchEmbedPrepare(SpineCompilerRuntimeContext * rt_ctx,
+                          int64_t                       site,
+                          const DLTensor *              inputs,
+                          int64_t                       input_size,
+                          const DLTensor *              outputs,
+                          int64_t                       output_size,
+                          const char *                  attributes) {
+    if (!workspace_detail::ValidSiteSlot(rt_ctx, site) || !inputs || !outputs || output_size != 1 || input_size < 4 ||
+        input_size > 11) {
+        std::fprintf(stderr, "PatchEmbedPrepare: invalid runtime slot or descriptor count\n");
+        return -1;
+    }
+    for (int64_t i = 0; i < input_size; ++i) {
+        if (inputs[i].data != nullptr) {
+            std::fprintf(stderr, "PatchEmbedPrepare: expected metadata-only input descriptors\n");
+            return -1;
+        }
+    }
+    if (outputs[0].data != nullptr) {
+        std::fprintf(stderr, "PatchEmbedPrepare: expected metadata-only output descriptor\n");
+        return -1;
+    }
+
+    ParsedPatchEmbedAttrs parsed{};
+    if (const char * reason = ParsePatchEmbedAttributes(attributes, &parsed)) {
+        std::fprintf(stderr, "PatchEmbedPrepare: %s\n", reason);
+        return -1;
+    }
+    const DLDataType compute_dtype = inputs[1].dtype;
+    const DLDataType out_dtype     = outputs[0].dtype;
+    if (parsed.is_int8 != (compute_dtype == ::spacemit::core::dtype::kInt8)) {
+        std::fprintf(stderr, "PatchEmbedPrepare: precision attribute disagrees with packed_weight dtype\n");
+        return -1;
+    }
+    if (parsed.has_out_dtype && parsed.out_dtype != out_dtype) {
+        std::fprintf(stderr, "PatchEmbedPrepare: out_dtype attribute disagrees with output descriptor\n");
+        return -1;
+    }
+
+    for (int64_t i = 1; i < input_size; ++i) {
+        const bool is_residual = parsed.attrs.has_residual && (i == (parsed.attrs.has_lut ? 5 : 4));
+        if (!is_residual && !IsCompactDescriptor(inputs[i])) {
+            std::fprintf(stderr, "PatchEmbedPrepare: constant operand must be compact\n");
+            return -1;
+        }
+    }
+
+    patch_embed_detail::Selection selection{};
+    if (const char * reason = patch_embed_detail::Select(parsed.attrs, compute_dtype, out_dtype,
+                                                         workspace_detail::DefaultBackendArch(), &selection)) {
+        std::fprintf(stderr, "PatchEmbedPrepare: %s\n", reason);
+        return -1;
+    }
+
+    const int64_t workers          = rt_ctx->num_threads > 0 ? static_cast<int64_t>(rt_ctx->num_threads) : 1;
+    const size_t  shared_mem_bytes = spert::backend_info().shared_mem_size;
+    workspace_detail::Prepared<patch_embed_detail::Context> prepared{};
+    if (const char * reason = patch_embed_detail::BindPlan(selection, inputs, input_size, outputs[0], workers,
+                                                           &prepared, shared_mem_bytes)) {
+        std::fprintf(stderr, "PatchEmbedPrepare: %s\n", reason);
+        return -1;
+    }
+    return workspace_detail::Prepare(rt_ctx, site, prepared.context, prepared.worker_bytes);
+}
+
+void PatchEmbedForward(spert::Context * ctx,
+                       void *           operator_ctx,
+                       const DLTensor * inputs,
+                       int64_t          input_size,
+                       const DLTensor * outputs,
+                       int64_t          output_size) {
+    const workspace_detail::Site<patch_embed_detail::Context> * site = nullptr;
+    int64_t                                                     id = 0, workers = 0;
+    if (const char * error = workspace_detail::ValidateSiteForward(ctx, operator_ctx, &site, &id, &workers)) {
+        PatchEmbedFail(error);
+    }
+    const auto & c = site->context;
+    if (!c.kernels || !inputs || !outputs || output_size != 1 || input_size != c.expected_input_count ||
+        input_size < 4 || input_size > 11) {
+        PatchEmbedFail("invalid prepared context or live descriptor count mismatch");
+    }
+    for (int64_t i = 0; i < input_size; ++i) {
+        if (!inputs[i].data) {
+            PatchEmbedFail("null live input tensor data");
+        }
+    }
+    if (!outputs[0].data) {
+        PatchEmbedFail("null live output tensor data");
+    }
+    if (inputs[0].dtype != c.x_dtype || inputs[1].dtype != c.compute_dtype || outputs[0].dtype != c.out_dtype) {
+        PatchEmbedFail("live descriptor dtype mismatch");
+    }
+    const int64_t x_elem_bytes = static_cast<int64_t>(::spacemit::core::DTypeByteSize(c.x_dtype));
+    const int64_t exp_x_dims[4]{
+        c.batch,
+        c.attributes.nhwc ? c.height : c.attributes.ic,
+        c.attributes.nhwc ? c.width : c.height,
+        c.attributes.nhwc ? c.attributes.ic : c.width,
+    };
+    if (inputs[0].ndim != 4 || !inputs[0].shape || inputs[0].shape[0] != exp_x_dims[0] ||
+        inputs[0].shape[1] != exp_x_dims[1] || inputs[0].shape[2] != exp_x_dims[2] ||
+        inputs[0].shape[3] != exp_x_dims[3] || !StridesBytesMatch(inputs[0], c.x_strides_bytes, 4, x_elem_bytes)) {
+        PatchEmbedFail("live input x geometry mismatch");
+    }
+    if (!MatchesViewMeta(outputs[0], c.out_view, c.out_bytes)) {
+        PatchEmbedFail("live output geometry mismatch");
+    }
+    if (c.attributes.has_residual && (inputs[c.residual_slot].dtype != c.out_dtype ||
+                                      !MatchesViewMeta(inputs[c.residual_slot], c.res_view, c.out_bytes))) {
+        PatchEmbedFail("live residual geometry mismatch");
+    }
+    if (c.fused_input_quant) {
+        const float x_scale = *static_cast<const float *>(inputs[c.x_scale_slot].data);
+        const float inv     = static_cast<float>(1.0 / static_cast<double>(x_scale));
+        if (!std::isfinite(x_scale) || x_scale <= 0.0f || !std::isfinite(inv)) {
+            PatchEmbedFail("fused input quantization scale must be positive and finite");
+        }
+    }
+
+    const DLTensor * ptrs[11]{};
+    for (int64_t i = 0; i < input_size; ++i) {
+        ptrs[i] = &inputs[i];
+    }
+    const auto worker_ws = workspace_detail::Worker(*site, id);
+    patch_embed_detail::Forward(c, ptrs, outputs[0], id, workers, ctx->shared_buffer(), worker_ws.data);
+}
+
+}  // namespace mlir::speir::speoperator

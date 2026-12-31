@@ -32,18 +32,14 @@ void ValidateOperationContracts(const ::pir::Block & block) {
     for (const auto & op : block) {
         if (FindOperatorCallSpec(op.name())) ValidateWholeOperator(op, false);
         if (op.name() == "pd_op.gather") ::paddle::dialect::ValidateGatherOperation(op, false);
-        if (op.name() == "pd_op.patch_embed" || op.name() == "pd_op.patch_embed_mmt4d") {
+        if (op.name() == "pd_op.patch_embed") {
             std::vector<::pir::Type> types;
             types.reserve(op.num_operands());
             for (uint32_t i = 0; i < op.num_operands(); ++i) {
                 const auto v = op.operand_source(i);
                 types.push_back(v ? v.type() : ::pir::Type{});
             }
-            if (op.name() == "pd_op.patch_embed") {
-                ::paddle::dialect::ValidatePatchEmbed(types, op.attributes(), false);
-            } else {
-                ::paddle::dialect::ValidatePatchEmbedMmt4d(types, op.attributes(), false);
-            }
+            ::paddle::dialect::ValidatePatchEmbed(types, op.attributes(), false);
         }
         if (op.name() == "pd_op.quantize_linear" || op.name() == "pd_op.dequantize_linear") {
             PADDLE_ENFORCE_EQ(op.num_operands() == 3 && op.num_results() == 1 &&
@@ -169,6 +165,7 @@ TargetSpecializationOptions TileSpecializationOptions(bool disable_float16_epilo
     TargetSpecializationOptions options;
     options.disable_float16_epilogue = disable_float16_epilogue;
     options.enable_conv_add_fusion   = true;
+    options.algorithms.patch_embed   = true;
     options.dump_ir_prefix           = dump_ir_prefix;
     return options;
 }

@@ -1548,7 +1548,7 @@ void RunGroupCluster(::pir::Program *                      program,
             std::unordered_map<Value, Value> captures;
             const auto operands = compute->operands_source();
             for (auto input : operands) {
-                if (captures.count(input)) continue;
+                if (!input || captures.count(input)) continue;
                 builder.SetInsertionPointToBlockEnd(body);
                 const auto shape = GetValueShape(input);
                 auto extract = builder.Build<paddle::dialect::ExtractTensorOp>(
@@ -1556,7 +1556,9 @@ void RunGroupCluster(::pir::Program *                      program,
                 captures.emplace(input, extract.result(0));
             }
             compute->MoveTo(body, body->end());
-            for (size_t i = 0; i < operands.size(); ++i) compute->operand(i).set_source(captures.at(operands[i]));
+            for (size_t i = 0; i < operands.size(); ++i) {
+                if (operands[i]) compute->operand(i).set_source(captures.at(operands[i]));
+            }
             for (size_t i = 0; i < group.outputs.size(); ++i) {
                 group.outputs[i].ReplaceUsesWithIf(pd.result(i), [&](::pir::OpOperand use) {
                     return use.owner() != compute;

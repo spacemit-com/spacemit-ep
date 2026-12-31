@@ -841,6 +841,18 @@ std::optional<std::vector<AxisRole>> ForwardPermuteExpandSingleAxis(Operation * 
     return std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel};
 }
 
+std::optional<std::vector<AxisRole>> ForwardPatchEmbedMmt4d(Operation * op, const RoleAssignments & /*map*/,
+                                                            std::string * /*defer_reason*/) {
+    const auto fmt = op->attribute<::pir::StrAttribute>("output_format");
+    if (fmt && fmt.AsString() == "NHWC") {
+        return std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel};
+    }
+    if (fmt && fmt.AsString() == "LC") {
+        return std::vector<AxisRole>{AxisRole::kSpatial, AxisRole::kChannel};
+    }
+    return std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kChannel};
+}
+
 std::optional<std::vector<AxisRole>> ForwardUnary(Operation * op, const RoleAssignments & map,
                                                   std::string * /*defer_reason*/) {
     return UnaryRoles(op, map);
@@ -1162,6 +1174,8 @@ AxisRoleRuleMap BuildAxisRoleRuleRegistry() {
     add("pd_op.permute_expand_single_axis",
         {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardPermuteExpandSingleAxis, &BackwardAlignedOperand0,
          nullptr});
+    add("pd_op.patch_embed_mmt4d",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardPatchEmbedMmt4d, nullptr, nullptr});
 
     // View and shape-transform ops
     add("pd_op.reshape",

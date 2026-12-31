@@ -235,7 +235,8 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
             }
             if (ctx.fused_input_quant) {
                 const float x_scale = *static_cast<const float *>(compact_inputs[ctx.x_scale_slot]->data);
-                SPINE_EXPECT(std::isfinite(x_scale) && x_scale > 0.0f && std::isfinite(1.0f / x_scale),
+                const float inv     = static_cast<float>(1.0 / static_cast<double>(x_scale));
+                SPINE_EXPECT(std::isfinite(x_scale) && x_scale > 0.0f && std::isfinite(inv),
                              "patch_embed_mmt4d fused input quantization scale must be positive and finite");
             }
         }
@@ -247,7 +248,10 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
             !ctx.use_a_cache && aligned.data != nullptr && aligned.size >= ctx.worker_bytes;
         SPINE_EXPECT(workspace || tcm_sufficient || shared_ddr_sufficient || ctx.worker_bytes == 0,
                      "missing patch_embed_mmt4d workspace");
-        pe::Forward(ctx, compact_inputs.data(), *outputs[0], worker_id, worker_num, shared, workspace);
+        void * worker_ws =
+            workspace ? static_cast<uint8_t *>(workspace) + static_cast<size_t>(worker_id) * prepared_.worker_bytes :
+                        nullptr;
+        pe::Forward(ctx, compact_inputs.data(), *outputs[0], worker_id, worker_num, shared, worker_ws);
     }
 
   private:

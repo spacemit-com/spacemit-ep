@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "optimizer_test_utils.h"
+#include "paddle/cinn/backends/codegen_c_spine_ir.h"
+#include "paddle/cinn/hlir/framework/tile_compiler.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
@@ -239,13 +241,32 @@ TEST(PatchEmbedFusion, Pattern1VitFp16FusesAndSpecializesOnlyForDefault) {
         EXPECT_TRUE(FindOps(*imported.program, "pd_op.reshape").empty());
     }
 
-    // 2. TileFrontendOptions leaves fuse_patch_embed disabled in Stage 1.
+    // 2. TileCompiler full lowering (frontend -> specialization -> whole_operator cluster -> EmitC).
     {
         auto [graph, data] = MakeVitFp16Graph();
         auto imported      = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph, data);
         cinn::tile_compiler::RunPassesFrontendCommon(imported, cinn::tile_compiler::TileFrontendOptions(1));
-        EXPECT_TRUE(FindOps(*imported.program, "pd_op.patch_embed").empty());
-        EXPECT_EQ(FindOps(*imported.program, "pd_op.conv2d").size(), 1U);
+        ASSERT_EQ(FindOps(*imported.program, "pd_op.patch_embed").size(), 1U);
+        EXPECT_TRUE(FindOps(*imported.program, "pd_op.conv2d").empty());
+
+        cinn::hlir::framework::TileCompilerOption tc_opt;
+        tc_opt.target          = DefaultTestTarget();
+        tc_opt.num_threads     = 2;
+        tc_opt.compile_threads = 1;
+        auto lowered           = cinn::hlir::framework::TileCompilerLowerWithMetadata(imported, tc_opt);
+        cinn::backends::SpineEmitCHostConfig cfg;
+        cfg.region_id                     = 0x1;
+        cfg.grid_size                     = 2;
+        cfg.arch                          = spert::backend_info(spert::default_backend()).core_arch_id;
+        cfg.input_tensor_count            = static_cast<int64_t>(imported.inputs.size());
+        cfg.initializer_tensor_count      = static_cast<int64_t>(imported.constant_bindings.sources.size());
+        cfg.output_tensor_count           = static_cast<int64_t>(imported.outputs.size());
+        const auto                    req = cinn::backends::BuildSpineEmitCRequest(lowered, cfg);
+        cinn::backends::CodeGenCSpine codegen(tc_opt.target);
+        const auto                    unit = codegen.CompileSpine(lowered.module, req);
+        EXPECT_NE(unit.forward_source.find("PatchEmbedPrepare"), std::string::npos);
+        EXPECT_NE(unit.forward_source.find("PatchEmbedForward"), std::string::npos);
+        EXPECT_NE(unit.forward_source.find("logical_weight_shape=32,3,16,16"), std::string::npos);
     }
 
     // 3. Full Default optimization specializes to patch_embed_mmt4d with NCHW matmul pack in module_init.
@@ -965,12 +986,31 @@ TEST(PatchEmbedFusion, Int8VitRequantSwinDequantHpAndNegativeControls) {
             EXPECT_FALSE(opt.Prepared("pd_op.col_scale").empty());
         }
 
-        // TileCompiler keeps INT8 Conv unfused.
-        {
-            auto [g, d]   = make_vit_int8(0.01f);
+        // TileCompiler lowers INT8 ViT patch_embed_mmt4d (both HP and ordinary) to whole_operator EmitC.
+        for (float ws : { 0.01f, 0.015f }) {
+            auto [g, d]   = make_vit_int8(ws);
             auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*g, d);
             cinn::tile_compiler::RunPassesFrontendCommon(imported, cinn::tile_compiler::TileFrontendOptions(1));
-            EXPECT_TRUE(FindOps(*imported.program, "pd_op.patch_embed").empty());
+            ASSERT_EQ(FindOps(*imported.program, "pd_op.patch_embed").size(), 1U);
+
+            cinn::hlir::framework::TileCompilerOption tc_opt;
+            tc_opt.target          = DefaultTestTarget();
+            tc_opt.num_threads     = 2;
+            tc_opt.compile_threads = 1;
+            auto lowered           = cinn::hlir::framework::TileCompilerLowerWithMetadata(imported, tc_opt);
+            cinn::backends::SpineEmitCHostConfig cfg;
+            cfg.region_id                     = 0x2;
+            cfg.grid_size                     = 2;
+            cfg.arch                          = spert::backend_info(spert::default_backend()).core_arch_id;
+            cfg.input_tensor_count            = static_cast<int64_t>(imported.inputs.size());
+            cfg.initializer_tensor_count      = static_cast<int64_t>(imported.constant_bindings.sources.size());
+            cfg.output_tensor_count           = static_cast<int64_t>(imported.outputs.size());
+            const auto                    req = cinn::backends::BuildSpineEmitCRequest(lowered, cfg);
+            cinn::backends::CodeGenCSpine codegen(tc_opt.target);
+            const auto                    unit = codegen.CompileSpine(lowered.module, req);
+            EXPECT_NE(unit.forward_source.find("PatchEmbedPrepare"), std::string::npos);
+            EXPECT_NE(unit.forward_source.find("PatchEmbedForward"), std::string::npos);
+            EXPECT_NE(unit.forward_source.find("precision=int8"), std::string::npos);
         }
     }
 
