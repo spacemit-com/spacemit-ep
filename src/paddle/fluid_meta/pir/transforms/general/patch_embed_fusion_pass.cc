@@ -619,6 +619,102 @@ UpstreamPlan PlanUpstream(::pir::Value                      input,
     return res;
 }
 
+struct Int8UpstreamPlan {
+    ::pir::Value                    x;
+    std::string                     data_format;
+    bool                            absorbed_quant{ false };
+    std::vector<::pir::Operation *> ops_to_cleanup;
+};
+
+bool MatchesScalarConstant(::pir::Value              a,
+                           ::pir::Value              b,
+                           const TensorDataContext & constants,
+                           double *                  value_out = nullptr) {
+    if (!a || !b || !constants.IsInitializer(a) || !constants.IsInitializer(b)) {
+        return false;
+    }
+    const auto da = constants.Read(a);
+    const auto db = constants.Read(b);
+    if (da.size() != 1 || db.size() != 1 || da[0] != db[0]) {
+        return false;
+    }
+    if (value_out) {
+        *value_out = da[0];
+    }
+    return true;
+}
+
+Int8UpstreamPlan PlanInt8Upstream(::pir::Value                      input,
+                                  const std::string &               init_format,
+                                  ::pir::Value                      x_scale,
+                                  ::pir::Value                      x_zp,
+                                  ::pir::Block &                    block,
+                                  const std::vector<::pir::Value> * outputs,
+                                  const TensorDataContext &         constants) {
+    Int8UpstreamPlan res;
+    res.x           = input;
+    res.data_format = init_format;
+
+    const auto try_absorb_transpose = [&]() -> bool {
+        if (res.data_format != "NHWC" || !IsSingleInternalUse(res.x, outputs)) {
+            return false;
+        }
+        auto * t = res.x.defining_op();
+        if (!IsNamed(t, "pd_op.transpose") || t->GetParent() != &block || t->num_operands() != 1) {
+            return false;
+        }
+        const auto perm = ReadIntegerArrayAttr(t->attribute("perm"));
+        if (!perm || *perm != std::vector<int64_t>{ 0, 2, 3, 1 } || ValueDims(t->operand_source(0)).size() != 4) {
+            return false;
+        }
+        res.ops_to_cleanup.push_back(t);
+        res.x           = t->operand_source(0);
+        res.data_format = "NCHW";
+        return true;
+    };
+
+    const auto try_absorb_quantize = [&]() -> bool {
+        if (res.absorbed_quant || !IsSingleInternalUse(res.x, outputs)) {
+            return false;
+        }
+        auto * q = res.x.defining_op();
+        if (!IsNamed(q, "pd_op.quantize_linear") || q->GetParent() != &block || q->num_operands() < 3 ||
+            q->num_results() != 1) {
+            return false;
+        }
+        // Only match default F32 reciprocal division with non-blocked saturating quantization,
+        // matching SpineQuantizeDispatch bit-for-bit.
+        if (!ReadStrAttr(q, "quantize_dtype", "").empty() || ReadIntAttr(q, "block_size", 0) != 0 ||
+            ReadIntAttr(q, "saturate", 1) != 1) {
+            return false;
+        }
+        const ::pir::Value q_in = q->operand_source(0);
+        if (!q_in || !IsFloatOrHalf(ValueDtype(q_in)) || ValueDims(q_in).size() != 4) {
+            return false;
+        }
+        double scale_val = 0.0;
+        double zp_val    = 0.0;
+        if (!MatchesScalarConstant(q->operand_source(1), x_scale, constants, &scale_val) ||
+            !MatchesScalarConstant(q->operand_source(2), x_zp, constants, &zp_val)) {
+            return false;
+        }
+        const float scale_f = static_cast<float>(scale_val);
+        if (!std::isfinite(scale_f) || scale_f <= 0.0f || !std::isfinite(1.0f / scale_f)) {
+            return false;
+        }
+        res.ops_to_cleanup.push_back(q);
+        res.x              = q_in;
+        res.absorbed_quant = true;
+        return true;
+    };
+
+    // Handle both Q -> Transpose([0,2,3,1]) -> Conv and Transpose([0,2,3,1]) -> Q -> Conv.
+    try_absorb_transpose();
+    try_absorb_quantize();
+    try_absorb_transpose();
+    return res;
+}
+
 ::pir::Value MaterializeLut(UpstreamPlan & plan, ::pir::Type compute_dtype, ::pir::Block & block, TensorDataContext & constants) {
     if (!plan.has_lut) {
         return {};
@@ -628,24 +724,37 @@ UpstreamPlan PlanUpstream(::pir::Value                      input,
     return constants.RegisterConstant(block, type, std::move(plan.lut_bytes), "patch_embed_norm_lut");
 }
 
-::pir::Operation * BuildPatchEmbedOp(::pir::Operation *            anchor,
-                                     ::pir::Block &                block,
-                                     ::pir::Value                  x,
-                                     ::pir::Value                  weight,
-                                     ::pir::Value                  bias,
-                                     ::pir::Value                  norm_lut,
-                                     const std::vector<int64_t> &  patch_size,
-                                     const std::vector<int64_t> &  merge_factors,
-                                     int64_t                       temporal_repeat,
-                                     const std::string &           data_format,
-                                     const std::string &           weight_format,
-                                     const std::string &           output_format,
-                                     ::pir::Type                   out_dtype) {
+::pir::Operation * BuildPatchEmbedOp(::pir::Operation *           anchor,
+                                     ::pir::Block &               block,
+                                     ::pir::Value                 x,
+                                     ::pir::Value                 weight,
+                                     ::pir::Value                 bias,
+                                     ::pir::Value                 norm_lut,
+                                     const std::vector<int64_t> & patch_size,
+                                     const std::vector<int64_t> & merge_factors,
+                                     int64_t                      temporal_repeat,
+                                     const std::string &          data_format,
+                                     const std::string &          weight_format,
+                                     const std::string &          output_format,
+                                     ::pir::Type                  out_dtype,
+                                     const std::string &          precision = "float",
+                                     ::pir::Value                 x_scale   = {},
+                                     ::pir::Value                 x_zp      = {},
+                                     ::pir::Value                 w_scale   = {},
+                                     ::pir::Value                 w_zp      = {},
+                                     ::pir::Value                 out_scale = {},
+                                     ::pir::Value                 out_zp    = {}) {
     auto * ctx = anchor->ir_context();
     std::vector<::pir::Value> operands(10);
     operands[0] = x;
     operands[1] = weight;
     operands[2] = bias;
+    operands[3] = x_scale;
+    operands[4] = x_zp;
+    operands[5] = w_scale;
+    operands[6] = w_zp;
+    operands[7] = out_scale;
+    operands[8] = out_zp;
     operands[9] = norm_lut;
 
     ::pir::AttributeMap attrs;
@@ -656,7 +765,7 @@ UpstreamPlan PlanUpstream(::pir::Value                      input,
     attrs["data_format"]     = ::pir::StrAttribute::get(ctx, data_format);
     attrs["weight_format"]   = ::pir::StrAttribute::get(ctx, weight_format);
     attrs["output_format"]   = ::pir::StrAttribute::get(ctx, output_format);
-    attrs["precision"]       = ::pir::StrAttribute::get(ctx, "float");
+    attrs["precision"]       = ::pir::StrAttribute::get(ctx, precision);
     attrs["out_dtype"]       = ::paddle::dialect::DataTypeAttribute::get(ctx, ToPhiDataType(out_dtype));
 
     std::vector<::pir::Type> in_types;
@@ -693,7 +802,9 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *                       conv,
     if (!IsNamed(conv, "pd_op.conv2d") || conv->num_operands() < 2 || conv->num_results() != 1) {
         return false;
     }
-    if (ReadStrAttr(conv, "precision", "float") != "float" || HasActiveActivation(conv)) {
+    const std::string precision = ReadStrAttr(conv, "precision", "float");
+    const bool        is_int8   = (precision == "int8");
+    if ((precision != "float" && !is_int8) || HasActiveActivation(conv)) {
         return false;
     }
     const int64_t group = ReadIntAttr(conv, "groups", ReadIntAttr(conv, "group", 1));
@@ -705,8 +816,8 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *                       conv,
         return false;
     }
     // Only match canonical NHWC Conv2d directly (raw NCHW inputs are absorbed
-    // via PlanUpstream through their leading Transpose([0, 2, 3, 1])), ensuring
-    // output layout contracts are never silently altered.
+    // via PlanUpstream / PlanInt8Upstream through their leading Transpose([0, 2, 3, 1])),
+    // ensuring output layout contracts are never silently altered.
     const std::string data_format = ReadStrAttr(conv, "data_format", "NHWC");
     if (data_format != "NHWC") {
         return false;
@@ -719,11 +830,8 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *                       conv,
         return false;
     }
     const ::pir::Type compute_dtype = ValueDtype(w_in);
-    if (!IsFloatOrHalf(compute_dtype) || ValueDtype(x_in) != compute_dtype ||
-        ValueDtype(conv->result(0)) != compute_dtype) {
-        return false;
-    }
-    const auto w_dims = ValueDims(w_in);
+    const ::pir::Type out_dtype     = ValueDtype(conv->result(0));
+    const auto        w_dims        = ValueDims(w_in);
     if (w_dims.size() != 4 || w_dims[0] <= 0 || w_dims[1] <= 0 || w_dims[2] < 1 || w_dims[3] < 1 ||
         (w_dims[2] == 1 && w_dims[3] == 1)) {
         return false;
@@ -733,8 +841,73 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *                       conv,
     const int64_t ph = w_dims[2];
     const int64_t pw = w_dims[3];
 
-    if (bias && (!IsFloatOrHalf(ValueDtype(bias)) || ValueDims(bias) != std::vector<int64_t>{ oc })) {
-        return false;
+    ::pir::Value x_scale, x_zp, w_scale, w_zp, out_scale, out_zp;
+    if (!is_int8) {
+        if (!IsFloatOrHalf(compute_dtype) || ValueDtype(x_in) != compute_dtype || out_dtype != compute_dtype) {
+            return false;
+        }
+        if (bias && (!IsFloatOrHalf(ValueDtype(bias)) || ValueDims(bias) != std::vector<int64_t>{ oc })) {
+            return false;
+        }
+    } else {
+        if (conv->num_operands() != 9U || !compute_dtype.isa<::pir::Int8Type>() ||
+            !ValueDtype(x_in).isa<::pir::Int8Type>() ||
+            (!out_dtype.isa<::pir::Int8Type>() && !IsFloatOrHalf(out_dtype))) {
+            return false;
+        }
+        if (bias && (!ValueDtype(bias).isa<::pir::Float32Type>() || ValueDims(bias) != std::vector<int64_t>{ oc })) {
+            return false;
+        }
+        x_scale   = conv->operand_source(3);
+        x_zp      = conv->operand_source(4);
+        w_scale   = conv->operand_source(5);
+        w_zp      = conv->operand_source(6);
+        out_scale = conv->operand_source(7);
+        out_zp    = conv->operand_source(8);
+
+        const auto valid_qpair = [&](::pir::Value s, ::pir::Value z, bool allow_per_channel, bool require_zero_zp) {
+            if (!s || !z || !constants.IsInitializer(s) || !constants.IsInitializer(z)) {
+                return false;
+            }
+            if (!ValueDtype(s).isa<::pir::Float32Type>() || !ValueDtype(z).isa<::pir::Int8Type>()) {
+                return false;
+            }
+            const auto sd = ValueDims(s);
+            const auto zd = ValueDims(z);
+            const auto dim_ok = [&](const std::vector<int64_t> & d) {
+                if (d.empty() || (d.size() == 1 && d[0] == 1)) {
+                    return true;
+                }
+                return allow_per_channel && d.size() == 1 && d[0] == oc;
+            };
+            if (!dim_ok(sd) || !dim_ok(zd) || sd != zd) {
+                return false;
+            }
+            const auto sv = constants.Read(s);
+            const auto zv = constants.Read(z);
+            if (sv.empty() || sv.size() != zv.size()) {
+                return false;
+            }
+            if (!std::all_of(sv.begin(), sv.end(), [](double v) { return std::isfinite(v) && v > 0.0; })) {
+                return false;
+            }
+            if (require_zero_zp && !std::all_of(zv.begin(), zv.end(), [](double v) { return v == 0.0; })) {
+                return false;
+            }
+            return true;
+        };
+
+        if (!valid_qpair(x_scale, x_zp, /*allow_per_channel=*/false, /*require_zero_zp=*/false) ||
+            !valid_qpair(w_scale, w_zp, /*allow_per_channel=*/true, /*require_zero_zp=*/true)) {
+            return false;
+        }
+        if (out_dtype.isa<::pir::Int8Type>()) {
+            if (!valid_qpair(out_scale, out_zp, /*allow_per_channel=*/false, /*require_zero_zp=*/false)) {
+                return false;
+            }
+        } else if (out_scale || out_zp) {
+            return false;
+        }
     }
 
     const auto strides = ReadIntegerArrayAttr(conv->attribute("strides"));
@@ -864,16 +1037,31 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *                       conv,
 
     // Pure read-only upstream plan + profitability gate before mutating IR or
     // registering constants.
-    const bool has_downstream_flatten = !downstream_ops.empty();
-    auto       up                     = PlanUpstream(x_in, data_format, ic, compute_dtype, block, outputs, constants);
-    const bool absorbed_layout_or_lut = (up.data_format != data_format) || up.has_lut;
-    if (!absorbed_layout_or_lut && !has_downstream_flatten && ic >= 8) {
-        return false;
-    }
+    const bool                      has_downstream_flatten = !downstream_ops.empty();
+    ::pir::Operation *              pe                     = nullptr;
+    std::vector<::pir::Operation *> upstream_cleanup;
 
-    const ::pir::Value norm_lut = MaterializeLut(up, compute_dtype, block, constants);
-    auto * pe = BuildPatchEmbedOp(replace_anchor, block, up.x, w_in, bias, norm_lut, { ph, pw }, {},
-                                  /*temporal_repeat=*/1, up.data_format, "OIHW", output_format, compute_dtype);
+    if (!is_int8) {
+        auto       up                     = PlanUpstream(x_in, data_format, ic, compute_dtype, block, outputs, constants);
+        const bool absorbed_layout_or_lut = (up.data_format != data_format) || up.has_lut;
+        if (!absorbed_layout_or_lut && !has_downstream_flatten && ic >= 8) {
+            return false;
+        }
+        const ::pir::Value norm_lut = MaterializeLut(up, compute_dtype, block, constants);
+        pe = BuildPatchEmbedOp(replace_anchor, block, up.x, w_in, bias, norm_lut, { ph, pw }, {},
+                               /*temporal_repeat=*/1, up.data_format, "OIHW", output_format, out_dtype);
+        upstream_cleanup = std::move(up.ops_to_cleanup);
+    } else {
+        auto       up = PlanInt8Upstream(x_in, data_format, x_scale, x_zp, block, outputs, constants);
+        const bool absorbed_layout_or_quant = (up.data_format != data_format) || up.absorbed_quant;
+        if (!absorbed_layout_or_quant && !has_downstream_flatten && ic >= 8) {
+            return false;
+        }
+        pe = BuildPatchEmbedOp(replace_anchor, block, up.x, w_in, bias, /*norm_lut=*/{}, { ph, pw }, {},
+                               /*temporal_repeat=*/1, up.data_format, "OIHW", output_format, out_dtype, "int8",
+                               x_scale, x_zp, w_scale, w_zp, out_scale, out_zp);
+        upstream_cleanup = std::move(up.ops_to_cleanup);
+    }
     ::pir::Value replacement = pe->result(0);
     if (emit_trailing_trans) {
         auto *              ctx = conv->ir_context();
@@ -890,7 +1078,7 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *                       conv,
         EraseIfDead(dop, outputs);
     }
     EraseIfDead(conv, outputs);
-    for (auto * uop : up.ops_to_cleanup) {
+    for (auto * uop : upstream_cleanup) {
         EraseIfDead(uop, outputs);
     }
     return true;

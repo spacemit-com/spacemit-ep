@@ -312,8 +312,8 @@ bool PatchEmbed(::pir::Operation * op, Context * ctx, const std::string & name) 
     }
     if (name == "pd_op.patch_embed_mmt4d") {
         const auto has_res = op->attribute("has_residual").dyn_cast<::pir::BoolAttribute>();
-        if (has_res && has_res.data() && op->num_operands() >= 5) {
-            const auto res = GetShape(ctx, op->operand_source(op->num_operands() - 1));
+        if (has_res && has_res.data() && op->num_operands() > 5 && op->operand_source(5)) {
+            const auto res = GetShape(ctx, op->operand_source(5));
             if (res.size() == out.size()) {
                 for (size_t i = 0; i < out.size(); ++i) {
                     ctx->AddEqualCstr(out[i], res[i]);

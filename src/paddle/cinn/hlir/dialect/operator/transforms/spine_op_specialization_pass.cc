@@ -754,7 +754,9 @@ class OpSpecializationPass : public ::pir::Pass {
     };
 
     bool ProveInt8HpScaleSafety(::pir::Operation * op) {
-        if (ReadStrOrDefault(op, "precision", "float") != "int8" || op->num_operands() != 9 ||
+        const bool is_patch_embed = op->name() == "pd_op.patch_embed";
+        const size_t expected_ops = is_patch_embed ? 10U : 9U;
+        if (ReadStrOrDefault(op, "precision", "float") != "int8" || op->num_operands() != expected_ops ||
             !::pir::GraphTensors(*this)) { return false; }
         const auto shape = ValueShape(op->operand_source(1));
         auto & context = *::pir::GraphTensors(*this);
@@ -762,7 +764,10 @@ class OpSpecializationPass : public ::pir::Pass {
         const bool dequant = output.isa<::pir::Float32Type>() || output.isa<::pir::Float16Type>();
         if (dequant && (op->operand_source(7) || op->operand_source(8))) return false;
         int64_t logical_k = 1, channels = 0;
-        if (IsConv(op)) {
+        if (IsConv(op) || is_patch_embed) {
+            if (is_patch_embed && (shape.size() != 4 || ReadIntOrDefault(op, "temporal_repeat", 1) != 1)) {
+                return false;
+            }
             if (shape.size() < 3 || shape.size() > 5 || shape[0] <= 0) { return false; }
             channels = shape[0];
             for (size_t axis = 1; axis < shape.size(); ++axis) {
@@ -850,7 +855,9 @@ class OpSpecializationPass : public ::pir::Pass {
         // reselected because the ordinary epilogue also changes blocking.
         const auto candidate = hlir::framework::DecideInnerTileMMT4D(
             caps_, op, algorithm, true, disable_float16_epilogue_);
-        if (candidate.hp_epilogue && ::pir::ValueDtype(op->operand_source(0)).isa<::pir::Int8Type>() &&
+        const ::pir::Value compute_val =
+            op->name() == "pd_op.patch_embed" ? op->operand_source(1) : op->operand_source(0);
+        if (candidate.hp_epilogue && ::pir::ValueDtype(compute_val).isa<::pir::Int8Type>() &&
             !ProveInt8HpScaleSafety(op)) {
             return hlir::framework::DecideInnerTileMMT4D(caps_, op, algorithm, false, disable_float16_epilogue_);
         }
@@ -916,8 +923,9 @@ class OpSpecializationPass : public ::pir::Pass {
                 builder, 0.0, { pad_elements }, op->operand_source(0).type().dyn_cast<DenseTensorType>().dtype());
             return prepared;
         }
-        PADDLE_ENFORCE_EQ(op->num_operands(), 9U,
-                          ::common::errors::InvalidArgument("int8 dense operation requires nine operands"));
+        const bool is_patch_embed = op->name() == "pd_op.patch_embed";
+        PADDLE_ENFORCE_EQ(op->num_operands() == 9U || (is_patch_embed && op->num_operands() == 10U), true,
+                          ::common::errors::InvalidArgument("int8 dense operation requires nine operands (ten for patch_embed)"));
         PADDLE_ENFORCE_EQ(::pir::GraphTensors(*this) != nullptr, true,
                           ::common::errors::InvalidArgument("int8 specialization requires initializer data context"));
         auto &     context = *::pir::GraphTensors(*this);
@@ -956,6 +964,15 @@ class OpSpecializationPass : public ::pir::Pass {
                           ::common::errors::InvalidArgument("int8 specialization requires an initializer weight"));
         for (int slot : { 0, 1, 4, 6, 8 }) {
             if (dequant && slot == 8) continue;
+            if (is_patch_embed && slot == 0) {
+                const auto type = op->operand_source(slot).type().dyn_cast<DenseTensorType>();
+                PADDLE_ENFORCE_EQ(static_cast<bool>(type) &&
+                                      (type.dtype().isa<::pir::Int8Type>() || type.dtype().isa<::pir::Float32Type>() ||
+                                       type.dtype().isa<::pir::Float16Type>()),
+                                  true,
+                                  ::common::errors::InvalidArgument("int8 patch_embed x must have i8, f32 or f16 dtype"));
+                continue;
+            }
             const auto type = op->operand_source(slot).type().dyn_cast<DenseTensorType>();
             PADDLE_ENFORCE_EQ(static_cast<bool>(type) && type.dtype().isa<::pir::Int8Type>(), true,
                               ::common::errors::InvalidArgument("int8 dense data and zero-points must have i8 dtype"));
@@ -1633,8 +1650,9 @@ class OpSpecializationPass : public ::pir::Pass {
         }
         const auto schema = ::paddle::dialect::ValidatePatchEmbed(in_types, op->attributes(), /*require_static=*/false);
         const std::string precision = ReadStrOrDefault(op, "precision", "float");
-        PADDLE_ENFORCE_EQ(precision, std::string("float"),
-                          ::common::errors::Unimplemented("Stage-1 patch_embed specialization supports float only"));
+        const bool        is_int8   = (precision == "int8");
+        PADDLE_ENFORCE_EQ(precision == "float" || is_int8, true,
+                          ::common::errors::Unimplemented("patch_embed specialization supports float and int8 only"));
 
         builder.set_insertion_point(op);
         const ::pir::Value x        = op->operand_source(0);
@@ -1713,9 +1731,10 @@ class OpSpecializationPass : public ::pir::Pass {
                                                  "patch_embed_folded_weight");
         }
 
-        const auto tile = hlir::framework::DecideInnerTileMMT4D(
-            caps_, op, hlir::framework::Mmt4dAlgorithm::kStandard, /*int8_hp_scale_safe=*/false,
-            /*disable_float16_epilogue=*/true);
+        const auto tile = is_int8 ? SelectDenseTile(op, hlir::framework::Mmt4dAlgorithm::kStandard) :
+                                    hlir::framework::DecideInnerTileMMT4D(
+                                        caps_, op, hlir::framework::Mmt4dAlgorithm::kStandard,
+                                        /*int8_hp_scale_safe=*/false, /*disable_float16_epilogue=*/true);
 
         const int64_t kc = (k - 1) / tile.kb + 1;
         ::pir::Value  packed_weight;
@@ -1735,8 +1754,31 @@ class OpSpecializationPass : public ::pir::Pass {
             prepared_bias = ::paddle::dialect::BuildAssignValue(
                 builder, 0.0, { schema.oc }, ::pir::Float32Type::get(ctx));
         }
-        ::pir::Value pad = ::paddle::dialect::BuildAssignValue(
-            builder, 0.0, { kc * tile.kb }, schema.compute_dtype);
+        ::pir::Value pad;
+        ::pir::Value quant_scale;
+        ::pir::Value quant_correction;
+        ::pir::Value quant_out_zp;
+        ::pir::Value x_scale;
+        ::pir::Value x_zp;
+        int64_t      epilogue = DenseEpilogue(/*hp_bias=*/false, "float");
+
+        if (!is_int8) {
+            pad = ::paddle::dialect::BuildAssignValue(builder, 0.0, { kc * tile.kb }, schema.compute_dtype);
+        } else {
+            const auto prepared = PrepareQuantization(
+                builder, op, prepared_bias, {}, /*output_channel_axis=*/0, /*input_channels=*/k, packed_weight,
+                tile.perm_inner ? "nc_kc_kb_nb" : "nc_kc_nb_kb", tile.hp_epilogue);
+            prepared_bias    = prepared.bias;
+            pad              = prepared.pad;
+            quant_scale      = prepared.scale;
+            quant_correction = prepared.correction;
+            quant_out_zp     = prepared.out_zp;
+            epilogue         = DenseEpilogue(tile.hp_epilogue, "int8", schema.out_dtype);
+            if (!::pir::ValueDtype(x).isa<::pir::Int8Type>()) {
+                x_scale = op->operand_source(3);
+                x_zp    = op->operand_source(4);
+            }
+        }
 
         const bool has_lut = static_cast<bool>(norm_lut);
         ::phi::DataType out_phi_dtype = ::phi::DataType::UNDEFINED;
@@ -1746,11 +1788,10 @@ class OpSpecializationPass : public ::pir::Pass {
             }
         }
         auto algorithm = builder.Build<::paddle::dialect::PatchEmbedMmt4dOp>(
-            x, packed_weight, prepared_bias, pad, norm_lut, ::pir::Value{},
-            std::vector<int64_t>{ schema.oc, schema.ic, schema.ph, schema.pw }, merge_factors,
-            schema.data_format, schema.output_format, tile.mb, tile.nb, tile.kb, tile.perm_inner,
-            DenseEpilogue(/*hp_bias=*/false, "float"), std::string("float"), has_lut, /*has_residual=*/false,
-            out_phi_dtype);
+            x, packed_weight, prepared_bias, pad, norm_lut, ::pir::Value{}, quant_scale, quant_correction,
+            quant_out_zp, x_scale, x_zp, std::vector<int64_t>{ schema.oc, schema.ic, schema.ph, schema.pw },
+            merge_factors, schema.data_format, schema.output_format, tile.mb, tile.nb, tile.kb, tile.perm_inner,
+            epilogue, precision, has_lut, /*has_residual=*/false, out_phi_dtype);
         ::pir::CopySourceProvenance(op->result(0), algorithm.result(0));
         ::pir::ReplaceValueAndOutputs(op->result(0), algorithm.result(0), outputs);
         op->Erase();

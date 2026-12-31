@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -29,6 +30,7 @@ constexpr size_t  kMaxWorkerACacheBytes = 2U * 1024U * 1024U;
 constexpr size_t  kNonTcmATargetBytes   = 64U * 1024U;
 constexpr size_t  kNonTcmBTargetBytes   = 192U * 1024U;
 constexpr int64_t kMaxMTileBlocks       = 16;
+constexpr int64_t kMaxPinnedBMTileBlks  = 64;
 
 inline int64_t CeilDiv(int64_t a, int64_t b) {
     return a == 0 ? 0 : (a - 1) / b + 1;
@@ -94,58 +96,157 @@ sk::spe_mmt4d_add_function_def SelectFloatingMmt4dAdd(uint64_t arch, bool perm_i
                                              PackedPtr<T, Tile2D<1, 1>>>(arch, epilogue);
 }
 
+template <typename Out, int MB, int NB, int KB>
+sk::spe_mmt4d_function_def SelectQuantizedMmt4d(uint64_t arch, size_t epilogue) {
+    return sk::get_spe_mmt4d_quantize_function_v2<ConstPackedPtr<int8_t, Tile2D<MB, KB>>,
+                                                  ConstPackedPtr<int8_t, Tile2D<NB, KB>>, PackedPtr<Out, Tile2D<1, 1>>>(
+        arch, epilogue);
+}
+
+template <typename Out, int MB, int NB, int KB>
+sk::spe_mmt4d_add_function_def SelectQuantizedMmt4dAdd(uint64_t arch, size_t epilogue) {
+    return sk::get_spe_mmt4d_add_quantize_function_v2<
+        ConstPackedPtr<int8_t, Tile2D<MB, KB>>, ConstPackedPtr<int8_t, Tile2D<NB, KB>>, PackedPtr<Out, Tile2D<1, 1>>>(
+        arch, epilogue);
+}
+
 template <int MB, int NB, int KB>
-sk::spe_mmt4d_function_def ResolveMmt4dBlock(uint64_t arch, DLDataType dtype, bool perm_inner, size_t epilogue) {
-    if (dtype == ::spacemit::core::dtype::kFloat16) {
+sk::spe_mmt4d_function_def ResolveMmt4dBlock(uint64_t   arch,
+                                             DLDataType compute_dtype,
+                                             DLDataType out_dtype,
+                                             bool       perm_inner,
+                                             size_t     epilogue) {
+    if (compute_dtype == ::spacemit::core::dtype::kInt8 && !perm_inner) {
+        if (out_dtype == ::spacemit::core::dtype::kInt8) {
+            return SelectQuantizedMmt4d<int8_t, MB, NB, KB>(arch, epilogue);
+        }
+        if (out_dtype == ::spacemit::core::dtype::kFloat16) {
+            return SelectQuantizedMmt4d<_spe_fp16_, MB, NB, KB>(arch, epilogue);
+        }
+        if (out_dtype == ::spacemit::core::dtype::kFloat32) {
+            return SelectQuantizedMmt4d<float, MB, NB, KB>(arch, epilogue);
+        }
+        return nullptr;
+    }
+    if (compute_dtype != out_dtype) {
+        return nullptr;
+    }
+    if (compute_dtype == ::spacemit::core::dtype::kFloat16) {
         return SelectFloatingMmt4d<_spe_fp16_, MB, NB, KB>(arch, perm_inner, epilogue);
     }
-    if (dtype == ::spacemit::core::dtype::kFloat32) {
+    if (compute_dtype == ::spacemit::core::dtype::kFloat32) {
         return SelectFloatingMmt4d<float, MB, NB, KB>(arch, perm_inner, epilogue);
     }
     return nullptr;
 }
 
 template <int MB, int NB, int KB>
-sk::spe_mmt4d_add_function_def ResolveMmt4dAddBlock(uint64_t arch, DLDataType dtype, bool perm_inner, size_t epilogue) {
-    if (dtype == ::spacemit::core::dtype::kFloat16) {
+sk::spe_mmt4d_add_function_def ResolveMmt4dAddBlock(uint64_t   arch,
+                                                    DLDataType compute_dtype,
+                                                    DLDataType out_dtype,
+                                                    bool       perm_inner,
+                                                    size_t     epilogue) {
+    if (compute_dtype == ::spacemit::core::dtype::kInt8 && !perm_inner) {
+        if (out_dtype == ::spacemit::core::dtype::kFloat16) {
+            return SelectQuantizedMmt4dAdd<_spe_fp16_, MB, NB, KB>(arch, epilogue);
+        }
+        if (out_dtype == ::spacemit::core::dtype::kFloat32) {
+            return SelectQuantizedMmt4dAdd<float, MB, NB, KB>(arch, epilogue);
+        }
+        return nullptr;
+    }
+    if (compute_dtype != out_dtype) {
+        return nullptr;
+    }
+    if (compute_dtype == ::spacemit::core::dtype::kFloat16) {
         return SelectFloatingMmt4dAdd<_spe_fp16_, MB, NB, KB>(arch, perm_inner, epilogue);
     }
-    if (dtype == ::spacemit::core::dtype::kFloat32) {
+    if (compute_dtype == ::spacemit::core::dtype::kFloat32) {
         return SelectFloatingMmt4dAdd<float, MB, NB, KB>(arch, perm_inner, epilogue);
     }
     return nullptr;
 }
 
-sk::spe_mmt4d_function_def
-ResolveMmt4d(uint64_t arch, DLDataType dtype, int64_t mb, int64_t nb, int64_t kb, bool perm_inner, size_t epilogue) {
+sk::spe_mmt4d_function_def ResolveMmt4d(uint64_t   arch,
+                                        DLDataType compute_dtype,
+                                        DLDataType out_dtype,
+                                        int64_t    mb,
+                                        int64_t    nb,
+                                        int64_t    kb,
+                                        bool       perm_inner,
+                                        size_t     epilogue) {
+    if (mb == 32 && nb == 32 && kb == 16) {
+        return ResolveMmt4dBlock<32, 32, 16>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
+    }
+    if (mb == 16 && nb == 32 && kb == 16) {
+        return ResolveMmt4dBlock<16, 32, 16>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
+    }
     if (mb == 16 && nb == 32 && kb == 8) {
-        return ResolveMmt4dBlock<16, 32, 8>(arch, dtype, perm_inner, epilogue);
+        return ResolveMmt4dBlock<16, 32, 8>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
     }
     if (mb == 8 && nb == 32 && kb == 8) {
-        return ResolveMmt4dBlock<8, 32, 8>(arch, dtype, perm_inner, epilogue);
+        return ResolveMmt4dBlock<8, 32, 8>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
     }
     if (mb == 8 && nb == 16 && kb == 8) {
-        return ResolveMmt4dBlock<8, 16, 8>(arch, dtype, perm_inner, epilogue);
+        return ResolveMmt4dBlock<8, 16, 8>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
+    }
+    if (mb == 32 && nb == 32 && kb == 32) {
+        return ResolveMmt4dBlock<32, 32, 32>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
     }
     return nullptr;
 }
 
-sk::spe_mmt4d_add_function_def
-ResolveMmt4dAdd(uint64_t arch, DLDataType dtype, int64_t mb, int64_t nb, int64_t kb, bool perm_inner, size_t epilogue) {
+sk::spe_mmt4d_add_function_def ResolveMmt4dAdd(uint64_t   arch,
+                                               DLDataType compute_dtype,
+                                               DLDataType out_dtype,
+                                               int64_t    mb,
+                                               int64_t    nb,
+                                               int64_t    kb,
+                                               bool       perm_inner,
+                                               size_t     epilogue) {
+    if (mb == 32 && nb == 32 && kb == 16) {
+        return ResolveMmt4dAddBlock<32, 32, 16>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
+    }
+    if (mb == 16 && nb == 32 && kb == 16) {
+        return ResolveMmt4dAddBlock<16, 32, 16>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
+    }
     if (mb == 16 && nb == 32 && kb == 8) {
-        return ResolveMmt4dAddBlock<16, 32, 8>(arch, dtype, perm_inner, epilogue);
+        return ResolveMmt4dAddBlock<16, 32, 8>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
     }
     if (mb == 8 && nb == 32 && kb == 8) {
-        return ResolveMmt4dAddBlock<8, 32, 8>(arch, dtype, perm_inner, epilogue);
+        return ResolveMmt4dAddBlock<8, 32, 8>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
     }
     if (mb == 8 && nb == 16 && kb == 8) {
-        return ResolveMmt4dAddBlock<8, 16, 8>(arch, dtype, perm_inner, epilogue);
+        return ResolveMmt4dAddBlock<8, 16, 8>(arch, compute_dtype, out_dtype, perm_inner, epilogue);
     }
     return nullptr;
 }
 
 sk::spe_pack_function_def ResolvePackA(uint64_t arch, DLDataType dtype, int64_t mb, int64_t kb) {
     const int64_t bytes = ::spacemit::core::DTypeBytes(dtype);
+    if (bytes == 1) {
+        if (mb == 32 && kb == 16) {
+            return sk::get_spe_pack_function_v2(
+                arch, typeid(sk::spe_pack_storage_t<PackedPtr<uint8_t, Tile2D<32, 16>, RowMajor>>));
+        }
+        if (mb == 16 && kb == 16) {
+            return sk::get_spe_pack_function_v2(
+                arch, typeid(sk::spe_pack_storage_t<PackedPtr<uint8_t, Tile2D<16, 16>, RowMajor>>));
+        }
+        if (mb == 8 && kb == 8) {
+            return sk::get_spe_pack_function_v2(
+                arch, typeid(sk::spe_pack_storage_t<PackedPtr<uint8_t, Tile2D<8, 8>, RowMajor>>));
+        }
+        if (mb == 8 && kb == 16) {
+            return sk::get_spe_pack_function_v2(
+                arch, typeid(sk::spe_pack_storage_t<PackedPtr<uint8_t, Tile2D<8, 16>, RowMajor>>));
+        }
+        if (mb == 16 && kb == 8) {
+            return sk::get_spe_pack_function_v2(
+                arch, typeid(sk::spe_pack_storage_t<PackedPtr<uint8_t, Tile2D<16, 8>, RowMajor>>));
+        }
+        return nullptr;
+    }
     if (kb != 8) {
         return nullptr;
     }
@@ -326,6 +427,72 @@ inline void ConvertF32LineToFp16(const float * src, _spe_fp16_ * dst, int64_t co
 #endif
 }
 
+struct InputQuantParams {
+    float   inv_scale{ 1.0f };
+    float   lower{ -128.0f };
+    float   upper{ 127.0f };
+    int32_t zp{ 0 };
+};
+
+inline int8_t QuantizeScalarToI8(float v, const InputQuantParams & qp) {
+    float normalized = v * qp.inv_scale;
+    if (std::isnan(normalized)) {
+        normalized = 0.0f;
+    }
+    double rounded = static_cast<double>(std::nearbyintf(normalized)) + static_cast<double>(qp.zp);
+    rounded        = std::max(rounded, -128.0);
+    rounded        = std::min(rounded, 127.0);
+    return static_cast<int8_t>(rounded);
+}
+
+inline void ConvertF32LineToI8(const float * src, int8_t * dst, int64_t count, const InputQuantParams & qp) {
+    int64_t i = 0;
+#if defined(__riscv_v_intrinsic)
+    for (; i < count;) {
+        const size_t   vl    = __riscv_vsetvl_e32m4(static_cast<size_t>(count - i));
+        vfloat32m4_t   norm  = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(src + i, vl), qp.inv_scale, vl);
+        const vbool8_t nan   = __riscv_vmfne_vv_f32m4_b8(norm, norm, vl);
+        norm                 = __riscv_vfmerge_vfm_f32m4(norm, 0.0f, nan, vl);
+        norm                 = __riscv_vfmax_vf_f32m4(norm, qp.lower, vl);
+        norm                 = __riscv_vfmin_vf_f32m4(norm, qp.upper, vl);
+        vint32m4_t q32       = __riscv_vfcvt_x_f_v_i32m4_rm(norm, __RISCV_FRM_RNE, vl);
+        q32                  = __riscv_vadd_vx_i32m4(q32, qp.zp, vl);
+        const vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(q32, vl);
+        __riscv_vse8_v_i8m1(dst + i, __riscv_vncvt_x_x_w_i8m1(q16, vl), vl);
+        i += static_cast<int64_t>(vl);
+    }
+#else
+    for (; i < count; ++i) {
+        dst[i] = QuantizeScalarToI8(src[i], qp);
+    }
+#endif
+}
+
+inline void ConvertF16LineToI8(const _spe_fp16_ * src, int8_t * dst, int64_t count, const InputQuantParams & qp) {
+    int64_t i = 0;
+#if defined(__riscv_v_intrinsic) && defined(__riscv_zvfh)
+    const auto * src_f16 = reinterpret_cast<const _Float16 *>(src);
+    for (; i < count;) {
+        const size_t vl      = __riscv_vsetvl_e32m4(static_cast<size_t>(count - i));
+        vfloat32m4_t norm    = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(src_f16 + i, vl), vl);
+        norm                 = __riscv_vfmul_vf_f32m4(norm, qp.inv_scale, vl);
+        const vbool8_t nan   = __riscv_vmfne_vv_f32m4_b8(norm, norm, vl);
+        norm                 = __riscv_vfmerge_vfm_f32m4(norm, 0.0f, nan, vl);
+        norm                 = __riscv_vfmax_vf_f32m4(norm, qp.lower, vl);
+        norm                 = __riscv_vfmin_vf_f32m4(norm, qp.upper, vl);
+        vint32m4_t q32       = __riscv_vfcvt_x_f_v_i32m4_rm(norm, __RISCV_FRM_RNE, vl);
+        q32                  = __riscv_vadd_vx_i32m4(q32, qp.zp, vl);
+        const vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(q32, vl);
+        __riscv_vse8_v_i8m1(dst + i, __riscv_vncvt_x_x_w_i8m1(q16, vl), vl);
+        i += static_cast<int64_t>(vl);
+    }
+#else
+    for (; i < count; ++i) {
+        dst[i] = QuantizeScalarToI8(static_cast<float>(src[i]), qp);
+    }
+#endif
+}
+
 template <typename ComputeT> inline void ConvertU8LineNoLut(const uint8_t * src, ComputeT * dst, int64_t count) {
     for (int64_t i = 0; i < count; ++i) {
         dst[i] = static_cast<ComputeT>(static_cast<float>(src[i]));
@@ -333,13 +500,14 @@ template <typename ComputeT> inline void ConvertU8LineNoLut(const uint8_t * src,
 }
 
 template <typename ComputeT>
-void GatherPatchAtNhwc(const Context & ctx,
-                       const uint8_t * x_base,
-                       const void *    lut_ptr,
-                       int64_t         batch,
-                       int64_t         r,
-                       int64_t         c,
-                       ComputeT *      dst) {
+void GatherPatchAtNhwc(const Context &          ctx,
+                       const uint8_t *          x_base,
+                       const void *             lut_ptr,
+                       const InputQuantParams & qp,
+                       int64_t                  batch,
+                       int64_t                  r,
+                       int64_t                  c,
+                       ComputeT *               dst) {
     const auto &    a        = ctx.attributes;
     const int64_t   sx0      = ctx.x_strides_bytes[0];
     const int64_t   sx1      = ctx.x_strides_bytes[1];
@@ -348,84 +516,127 @@ void GatherPatchAtNhwc(const Context & ctx,
     const uint8_t * patch_p0 = x_base + batch * sx0 + (r * a.ph) * sx1 + (c * a.pw) * sx2;
     const int64_t   line_len = a.pw * a.ic;
 
-    if (ctx.x_dtype == ::spacemit::core::dtype::kUInt8) {
-        const bool contig = (sx3 == 1 && sx2 == a.ic);
-        if (a.has_lut) {
-            const auto * lut = static_cast<const ComputeT *>(lut_ptr);
-#if defined(__riscv_v_intrinsic)
-            if (contig && ctx.lut_rows == 1) {
-                const size_t vl_full = __riscv_vsetvl_e8m1(static_cast<size_t>(line_len));
-                if (static_cast<int64_t>(vl_full) == line_len) {
-                    if constexpr (sizeof(ComputeT) == 2) {
-                        const auto * lut16 = reinterpret_cast<const uint16_t *>(lut);
-                        for (int64_t kh = 0; kh < a.ph; ++kh) {
-                            const vuint8m1_t  u8 = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
-                            const vuint16m2_t idx =
-                                __riscv_vsll_vx_u16m2(__riscv_vzext_vf2_u16m2(u8, vl_full), 1, vl_full);
-                            const vuint16m2_t vals = __riscv_vluxei16_v_u16m2(lut16, idx, vl_full);
-                            __riscv_vse16_v_u16m2(reinterpret_cast<uint16_t *>(dst + kh * line_len), vals, vl_full);
-                        }
-                        return;
-                    } else {
-                        const auto * lut32 = reinterpret_cast<const float *>(lut);
-                        for (int64_t kh = 0; kh < a.ph; ++kh) {
-                            const vuint8m1_t  u8 = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
-                            const vuint32m4_t idx =
-                                __riscv_vsll_vx_u32m4(__riscv_vzext_vf4_u32m4(u8, vl_full), 2, vl_full);
-                            const vfloat32m4_t vals = __riscv_vluxei32_v_f32m4(lut32, idx, vl_full);
-                            __riscv_vse32_v_f32m4(reinterpret_cast<float *>(dst + kh * line_len), vals, vl_full);
-                        }
-                        return;
-                    }
-                }
-            }
-#endif
+    if constexpr (std::is_same_v<ComputeT, int8_t>) {
+        if (ctx.x_dtype == ::spacemit::core::dtype::kFloat32) {
+            const bool contig = (sx3 == 4 && sx2 == a.ic * 4);
             for (int64_t kh = 0; kh < a.ph; ++kh) {
                 const uint8_t * row_p = patch_p0 + kh * sx1;
-                ComputeT *      out_p = dst + kh * line_len;
-                if (contig && ctx.lut_rows == 1) {
-                    if constexpr (sizeof(ComputeT) == 2) {
-                        ConvertU8LineWithScalarLutFp16(row_p, reinterpret_cast<const uint16_t *>(lut),
-                                                       reinterpret_cast<uint16_t *>(out_p), line_len);
-                    } else {
-                        ConvertU8LineWithScalarLutFp32(row_p, reinterpret_cast<const float *>(lut),
-                                                       reinterpret_cast<float *>(out_p), line_len);
-                    }
-                } else if (contig) {
-                    for (int64_t kw = 0; kw < a.pw; ++kw) {
-                        const uint8_t * px = row_p + kw * a.ic;
-                        ComputeT *      ox = out_p + kw * a.ic;
-                        for (int64_t ch = 0; ch < a.ic; ++ch) {
-                            ox[ch] = lut[ch * 256 + px[ch]];
-                        }
-                    }
-                } else {
-                    for (int64_t kw = 0; kw < a.pw; ++kw) {
-                        for (int64_t ch = 0; ch < a.ic; ++ch) {
-                            const uint8_t u       = row_p[kw * sx2 + ch * sx3];
-                            const int64_t row     = (ctx.lut_rows == 1) ? 0 : ch;
-                            out_p[kw * a.ic + ch] = lut[row * 256 + u];
-                        }
-                    }
-                }
-            }
-        } else {
-            for (int64_t kh = 0; kh < a.ph; ++kh) {
-                const uint8_t * row_p = patch_p0 + kh * sx1;
-                ComputeT *      out_p = dst + kh * line_len;
+                int8_t *        out_p = dst + kh * line_len;
                 if (contig) {
-                    ConvertU8LineNoLut(row_p, out_p, line_len);
+                    ConvertF32LineToI8(reinterpret_cast<const float *>(row_p), out_p, line_len, qp);
                 } else {
                     for (int64_t kw = 0; kw < a.pw; ++kw) {
                         for (int64_t ch = 0; ch < a.ic; ++ch) {
-                            out_p[kw * a.ic + ch] =
-                                static_cast<ComputeT>(static_cast<float>(row_p[kw * sx2 + ch * sx3]));
+                            float v;
+                            std::memcpy(&v, row_p + kw * sx2 + ch * sx3, sizeof(v));
+                            out_p[kw * a.ic + ch] = QuantizeScalarToI8(v, qp);
                         }
                     }
                 }
             }
+            return;
         }
-        return;
+        if (ctx.x_dtype == ::spacemit::core::dtype::kFloat16) {
+            const bool contig = (sx3 == 2 && sx2 == a.ic * 2);
+            for (int64_t kh = 0; kh < a.ph; ++kh) {
+                const uint8_t * row_p = patch_p0 + kh * sx1;
+                int8_t *        out_p = dst + kh * line_len;
+                if (contig) {
+                    ConvertF16LineToI8(reinterpret_cast<const _spe_fp16_ *>(row_p), out_p, line_len, qp);
+                } else {
+                    for (int64_t kw = 0; kw < a.pw; ++kw) {
+                        for (int64_t ch = 0; ch < a.ic; ++ch) {
+                            _spe_fp16_ h;
+                            std::memcpy(&h, row_p + kw * sx2 + ch * sx3, sizeof(h));
+                            out_p[kw * a.ic + ch] = QuantizeScalarToI8(static_cast<float>(h), qp);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    if constexpr (!std::is_same_v<ComputeT, int8_t>) {
+        if (ctx.x_dtype == ::spacemit::core::dtype::kUInt8) {
+            const bool contig = (sx3 == 1 && sx2 == a.ic);
+            if (a.has_lut) {
+                const auto * lut = static_cast<const ComputeT *>(lut_ptr);
+#if defined(__riscv_v_intrinsic)
+                if (contig && ctx.lut_rows == 1) {
+                    const size_t vl_full = __riscv_vsetvl_e8m1(static_cast<size_t>(line_len));
+                    if (static_cast<int64_t>(vl_full) == line_len) {
+                        if constexpr (sizeof(ComputeT) == 2) {
+                            const auto * lut16 = reinterpret_cast<const uint16_t *>(lut);
+                            for (int64_t kh = 0; kh < a.ph; ++kh) {
+                                const vuint8m1_t  u8 = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
+                                const vuint16m2_t idx =
+                                    __riscv_vsll_vx_u16m2(__riscv_vzext_vf2_u16m2(u8, vl_full), 1, vl_full);
+                                const vuint16m2_t vals = __riscv_vluxei16_v_u16m2(lut16, idx, vl_full);
+                                __riscv_vse16_v_u16m2(reinterpret_cast<uint16_t *>(dst + kh * line_len), vals, vl_full);
+                            }
+                            return;
+                        } else {
+                            const auto * lut32 = reinterpret_cast<const float *>(lut);
+                            for (int64_t kh = 0; kh < a.ph; ++kh) {
+                                const vuint8m1_t  u8 = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
+                                const vuint32m4_t idx =
+                                    __riscv_vsll_vx_u32m4(__riscv_vzext_vf4_u32m4(u8, vl_full), 2, vl_full);
+                                const vfloat32m4_t vals = __riscv_vluxei32_v_f32m4(lut32, idx, vl_full);
+                                __riscv_vse32_v_f32m4(reinterpret_cast<float *>(dst + kh * line_len), vals, vl_full);
+                            }
+                            return;
+                        }
+                    }
+                }
+#endif
+                for (int64_t kh = 0; kh < a.ph; ++kh) {
+                    const uint8_t * row_p = patch_p0 + kh * sx1;
+                    ComputeT *      out_p = dst + kh * line_len;
+                    if (contig && ctx.lut_rows == 1) {
+                        if constexpr (sizeof(ComputeT) == 2) {
+                            ConvertU8LineWithScalarLutFp16(row_p, reinterpret_cast<const uint16_t *>(lut),
+                                                           reinterpret_cast<uint16_t *>(out_p), line_len);
+                        } else {
+                            ConvertU8LineWithScalarLutFp32(row_p, reinterpret_cast<const float *>(lut),
+                                                           reinterpret_cast<float *>(out_p), line_len);
+                        }
+                    } else if (contig) {
+                        for (int64_t kw = 0; kw < a.pw; ++kw) {
+                            const uint8_t * px = row_p + kw * a.ic;
+                            ComputeT *      ox = out_p + kw * a.ic;
+                            for (int64_t ch = 0; ch < a.ic; ++ch) {
+                                ox[ch] = lut[ch * 256 + px[ch]];
+                            }
+                        }
+                    } else {
+                        for (int64_t kw = 0; kw < a.pw; ++kw) {
+                            for (int64_t ch = 0; ch < a.ic; ++ch) {
+                                const uint8_t u       = row_p[kw * sx2 + ch * sx3];
+                                const int64_t row     = (ctx.lut_rows == 1) ? 0 : ch;
+                                out_p[kw * a.ic + ch] = lut[row * 256 + u];
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int64_t kh = 0; kh < a.ph; ++kh) {
+                    const uint8_t * row_p = patch_p0 + kh * sx1;
+                    ComputeT *      out_p = dst + kh * line_len;
+                    if (contig) {
+                        ConvertU8LineNoLut(row_p, out_p, line_len);
+                    } else {
+                        for (int64_t kw = 0; kw < a.pw; ++kw) {
+                            for (int64_t ch = 0; ch < a.ic; ++ch) {
+                                out_p[kw * a.ic + ch] =
+                                    static_cast<ComputeT>(static_cast<float>(row_p[kw * sx2 + ch * sx3]));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
     }
 
     if constexpr (sizeof(ComputeT) == 2) {
@@ -451,7 +662,7 @@ void GatherPatchAtNhwc(const Context & ctx,
         }
     }
 
-    // Same dtype NHWC copy (FP16->FP16 or FP32->FP32).
+    // Same dtype NHWC copy (INT8->INT8, FP16->FP16 or FP32->FP32).
     const int64_t elem_b = static_cast<int64_t>(sizeof(ComputeT));
     const bool    contig = (sx3 == elem_b && sx2 == a.ic * elem_b);
     for (int64_t kh = 0; kh < a.ph; ++kh) {
@@ -470,13 +681,14 @@ void GatherPatchAtNhwc(const Context & ctx,
 }
 
 template <typename ComputeT>
-void GatherPatchAtNchw(const Context & ctx,
-                       const uint8_t * x_base,
-                       const void *    lut_ptr,
-                       int64_t         batch,
-                       int64_t         r,
-                       int64_t         c,
-                       ComputeT *      dst) {
+void GatherPatchAtNchw(const Context &          ctx,
+                       const uint8_t *          x_base,
+                       const void *             lut_ptr,
+                       const InputQuantParams & qp,
+                       int64_t                  batch,
+                       int64_t                  r,
+                       int64_t                  c,
+                       ComputeT *               dst) {
     const auto &    a          = ctx.attributes;
     const int64_t   sx0        = ctx.x_strides_bytes[0];
     const int64_t   sx1        = ctx.x_strides_bytes[1];
@@ -485,46 +697,118 @@ void GatherPatchAtNchw(const Context & ctx,
     const uint8_t * batch_base = x_base + batch * sx0 + (r * a.ph) * sx2 + (c * a.pw) * sx3;
     const int64_t   patch_area = a.ph * a.pw;
 
-    if (ctx.x_dtype == ::spacemit::core::dtype::kUInt8) {
-        const bool contig = (sx3 == 1);
-        for (int64_t ch = 0; ch < a.ic; ++ch) {
-            const uint8_t * ch_base = batch_base + ch * sx1;
-            ComputeT *      ch_dst  = dst + ch * patch_area;
-            if (a.has_lut) {
-                const int64_t    lut_row = (ctx.lut_rows == 1) ? 0 : ch;
-                const ComputeT * lut     = static_cast<const ComputeT *>(lut_ptr) + lut_row * 256;
-                for (int64_t kh = 0; kh < a.ph; ++kh) {
-                    const uint8_t * row_p = ch_base + kh * sx2;
-                    ComputeT *      out_p = ch_dst + kh * a.pw;
-                    if (contig) {
-                        if constexpr (sizeof(ComputeT) == 2) {
-                            ConvertU8LineWithScalarLutFp16(row_p, reinterpret_cast<const uint16_t *>(lut),
-                                                           reinterpret_cast<uint16_t *>(out_p), a.pw);
-                        } else {
-                            ConvertU8LineWithScalarLutFp32(row_p, reinterpret_cast<const float *>(lut),
-                                                           reinterpret_cast<float *>(out_p), a.pw);
-                        }
-                    } else {
-                        for (int64_t kw = 0; kw < a.pw; ++kw) {
-                            out_p[kw] = lut[row_p[kw * sx3]];
+    if constexpr (std::is_same_v<ComputeT, int8_t>) {
+        if (ctx.x_dtype == ::spacemit::core::dtype::kFloat32) {
+            const bool contig = (sx3 == 4);
+#if defined(__riscv_v_intrinsic)
+            if (contig) {
+                const size_t vl_full = __riscv_vsetvl_e32m1(static_cast<size_t>(a.pw));
+                if (static_cast<int64_t>(vl_full) == a.pw) {
+                    for (int64_t ch = 0; ch < a.ic; ++ch) {
+                        const uint8_t * ch_base = batch_base + ch * sx1;
+                        int8_t *        ch_dst  = dst + ch * patch_area;
+                        for (int64_t kh = 0; kh < a.ph; ++kh) {
+                            vfloat32m1_t v =
+                                __riscv_vle32_v_f32m1(reinterpret_cast<const float *>(ch_base + kh * sx2), vl_full);
+                            v                     = __riscv_vfmul_vf_f32m1(v, qp.inv_scale, vl_full);
+                            const vbool32_t nan   = __riscv_vmfne_vv_f32m1_b32(v, v, vl_full);
+                            v                     = __riscv_vfmerge_vfm_f32m1(v, 0.0f, nan, vl_full);
+                            v                     = __riscv_vfmax_vf_f32m1(v, qp.lower, vl_full);
+                            v                     = __riscv_vfmin_vf_f32m1(v, qp.upper, vl_full);
+                            vint32m1_t q32        = __riscv_vfcvt_x_f_v_i32m1_rm(v, __RISCV_FRM_RNE, vl_full);
+                            q32                   = __riscv_vadd_vx_i32m1(q32, qp.zp, vl_full);
+                            const vint16mf2_t q16 = __riscv_vncvt_x_x_w_i16mf2(q32, vl_full);
+                            __riscv_vse8_v_i8mf4(ch_dst + kh * a.pw, __riscv_vncvt_x_x_w_i8mf4(q16, vl_full), vl_full);
                         }
                     }
+                    return;
                 }
-            } else {
+            }
+#endif
+            for (int64_t ch = 0; ch < a.ic; ++ch) {
+                const uint8_t * ch_base = batch_base + ch * sx1;
+                int8_t *        ch_dst  = dst + ch * patch_area;
                 for (int64_t kh = 0; kh < a.ph; ++kh) {
                     const uint8_t * row_p = ch_base + kh * sx2;
-                    ComputeT *      out_p = ch_dst + kh * a.pw;
+                    int8_t *        out_p = ch_dst + kh * a.pw;
                     if (contig) {
-                        ConvertU8LineNoLut(row_p, out_p, a.pw);
+                        ConvertF32LineToI8(reinterpret_cast<const float *>(row_p), out_p, a.pw, qp);
                     } else {
                         for (int64_t kw = 0; kw < a.pw; ++kw) {
-                            out_p[kw] = static_cast<ComputeT>(static_cast<float>(row_p[kw * sx3]));
+                            float v;
+                            std::memcpy(&v, row_p + kw * sx3, sizeof(v));
+                            out_p[kw] = QuantizeScalarToI8(v, qp);
                         }
                     }
                 }
             }
+            return;
         }
-        return;
+        if (ctx.x_dtype == ::spacemit::core::dtype::kFloat16) {
+            const bool contig = (sx3 == 2);
+            for (int64_t ch = 0; ch < a.ic; ++ch) {
+                const uint8_t * ch_base = batch_base + ch * sx1;
+                int8_t *        ch_dst  = dst + ch * patch_area;
+                for (int64_t kh = 0; kh < a.ph; ++kh) {
+                    const uint8_t * row_p = ch_base + kh * sx2;
+                    int8_t *        out_p = ch_dst + kh * a.pw;
+                    if (contig) {
+                        ConvertF16LineToI8(reinterpret_cast<const _spe_fp16_ *>(row_p), out_p, a.pw, qp);
+                    } else {
+                        for (int64_t kw = 0; kw < a.pw; ++kw) {
+                            _spe_fp16_ h;
+                            std::memcpy(&h, row_p + kw * sx3, sizeof(h));
+                            out_p[kw] = QuantizeScalarToI8(static_cast<float>(h), qp);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    if constexpr (!std::is_same_v<ComputeT, int8_t>) {
+        if (ctx.x_dtype == ::spacemit::core::dtype::kUInt8) {
+            const bool contig = (sx3 == 1);
+            for (int64_t ch = 0; ch < a.ic; ++ch) {
+                const uint8_t * ch_base = batch_base + ch * sx1;
+                ComputeT *      ch_dst  = dst + ch * patch_area;
+                if (a.has_lut) {
+                    const int64_t    lut_row = (ctx.lut_rows == 1) ? 0 : ch;
+                    const ComputeT * lut     = static_cast<const ComputeT *>(lut_ptr) + lut_row * 256;
+                    for (int64_t kh = 0; kh < a.ph; ++kh) {
+                        const uint8_t * row_p = ch_base + kh * sx2;
+                        ComputeT *      out_p = ch_dst + kh * a.pw;
+                        if (contig) {
+                            if constexpr (sizeof(ComputeT) == 2) {
+                                ConvertU8LineWithScalarLutFp16(row_p, reinterpret_cast<const uint16_t *>(lut),
+                                                               reinterpret_cast<uint16_t *>(out_p), a.pw);
+                            } else {
+                                ConvertU8LineWithScalarLutFp32(row_p, reinterpret_cast<const float *>(lut),
+                                                               reinterpret_cast<float *>(out_p), a.pw);
+                            }
+                        } else {
+                            for (int64_t kw = 0; kw < a.pw; ++kw) {
+                                out_p[kw] = lut[row_p[kw * sx3]];
+                            }
+                        }
+                    }
+                } else {
+                    for (int64_t kh = 0; kh < a.ph; ++kh) {
+                        const uint8_t * row_p = ch_base + kh * sx2;
+                        ComputeT *      out_p = ch_dst + kh * a.pw;
+                        if (contig) {
+                            ConvertU8LineNoLut(row_p, out_p, a.pw);
+                        } else {
+                            for (int64_t kw = 0; kw < a.pw; ++kw) {
+                                out_p[kw] = static_cast<ComputeT>(static_cast<float>(row_p[kw * sx3]));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
     }
 
     if constexpr (sizeof(ComputeT) == 2) {
@@ -570,7 +854,7 @@ void GatherPatchAtNchw(const Context & ctx,
         }
     }
 
-    // Same dtype NCHW copy (FP16->FP16 or FP32->FP32).
+    // Same dtype NCHW copy (INT8->INT8, FP16->FP16 or FP32->FP32).
     const int64_t elem_b = static_cast<int64_t>(sizeof(ComputeT));
     const bool    contig = (sx3 == elem_b);
     for (int64_t ch = 0; ch < a.ic; ++ch) {
@@ -591,12 +875,13 @@ void GatherPatchAtNchw(const Context & ctx,
 }
 
 template <typename ComputeT, bool NHWC>
-void GatherPatchRowsImpl(const Context & ctx,
-                         const uint8_t * x_base,
-                         const void *    lut_ptr,
-                         int64_t         m_start,
-                         int64_t         rows,
-                         ComputeT *      dst) {
+void GatherPatchRowsImpl(const Context &          ctx,
+                         const uint8_t *          x_base,
+                         const void *             lut_ptr,
+                         const InputQuantParams & qp,
+                         int64_t                  m_start,
+                         int64_t                  rows,
+                         ComputeT *               dst) {
     if (ctx.attributes.merge_depth == 0) {
         // Division-free stepping across standard row-major patch coordinates.
         int64_t batch = m_start / ctx.tokens_per_image;
@@ -605,9 +890,9 @@ void GatherPatchRowsImpl(const Context & ctx,
         int64_t c     = rem % ctx.wp;
         for (int64_t i = 0; i < rows; ++i) {
             if constexpr (NHWC) {
-                GatherPatchAtNhwc<ComputeT>(ctx, x_base, lut_ptr, batch, r, c, dst + i * ctx.k);
+                GatherPatchAtNhwc<ComputeT>(ctx, x_base, lut_ptr, qp, batch, r, c, dst + i * ctx.k);
             } else {
-                GatherPatchAtNchw<ComputeT>(ctx, x_base, lut_ptr, batch, r, c, dst + i * ctx.k);
+                GatherPatchAtNchw<ComputeT>(ctx, x_base, lut_ptr, qp, batch, r, c, dst + i * ctx.k);
             }
             if (++c == ctx.wp) {
                 c = 0;
@@ -626,55 +911,209 @@ void GatherPatchRowsImpl(const Context & ctx,
         int64_t       r = 0, c = 0;
         DecodePatchCoord(ctx, p, &r, &c);
         if constexpr (NHWC) {
-            GatherPatchAtNhwc<ComputeT>(ctx, x_base, lut_ptr, batch, r, c, dst + i * ctx.k);
+            GatherPatchAtNhwc<ComputeT>(ctx, x_base, lut_ptr, qp, batch, r, c, dst + i * ctx.k);
         } else {
-            GatherPatchAtNchw<ComputeT>(ctx, x_base, lut_ptr, batch, r, c, dst + i * ctx.k);
+            GatherPatchAtNchw<ComputeT>(ctx, x_base, lut_ptr, qp, batch, r, c, dst + i * ctx.k);
         }
     }
 }
 
-void GatherPatchTile(const Context & ctx,
-                     const uint8_t * x_base,
-                     const void *    lut_ptr,
-                     int64_t         m_start,
-                     int64_t         rows,
-                     uint8_t *       a_raw) {
-    if (ctx.compute_bytes == 2) {
+void GatherPatchTile(const Context &          ctx,
+                     const uint8_t *          x_base,
+                     const void *             lut_ptr,
+                     const InputQuantParams & qp,
+                     int64_t                  m_start,
+                     int64_t                  rows,
+                     uint8_t *                a_raw) {
+    if (ctx.compute_bytes == 1) {
+        auto * dst = reinterpret_cast<int8_t *>(a_raw);
+        if (ctx.attributes.nhwc) {
+            GatherPatchRowsImpl<int8_t, true>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
+        } else {
+            GatherPatchRowsImpl<int8_t, false>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
+        }
+    } else if (ctx.compute_bytes == 2) {
         auto * dst = reinterpret_cast<_spe_fp16_ *>(a_raw);
         if (ctx.attributes.nhwc) {
-            GatherPatchRowsImpl<_spe_fp16_, true>(ctx, x_base, lut_ptr, m_start, rows, dst);
+            GatherPatchRowsImpl<_spe_fp16_, true>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
         } else {
-            GatherPatchRowsImpl<_spe_fp16_, false>(ctx, x_base, lut_ptr, m_start, rows, dst);
+            GatherPatchRowsImpl<_spe_fp16_, false>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
         }
     } else {
         auto * dst = reinterpret_cast<float *>(a_raw);
         if (ctx.attributes.nhwc) {
-            GatherPatchRowsImpl<float, true>(ctx, x_base, lut_ptr, m_start, rows, dst);
+            GatherPatchRowsImpl<float, true>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
         } else {
-            GatherPatchRowsImpl<float, false>(ctx, x_base, lut_ptr, m_start, rows, dst);
+            GatherPatchRowsImpl<float, false>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
         }
     }
+}
+
+// Direct horizontal-strip fused quantize + pack for contiguous NCHW FP32->INT8
+// when each patch line or patch plane aligns with `kb` (e.g. ViT pw==16==kb,
+// Swin ph*pw==16==kb). Quantizes a full horizontal run of patches per RVV
+// e32m4 pass and writes straight into packed A panels, skipping a_raw & pack_a.
+bool TryGatherAndPackNchwF32ToI8Direct(const Context &          ctx,
+                                       const uint8_t *          x_base,
+                                       const InputQuantParams & qp,
+                                       int64_t                  m0,
+                                       int64_t                  rows,
+                                       uint8_t *                a_packed) {
+    const auto & a = ctx.attributes;
+    if (!ctx.is_int8 || ctx.x_dtype != ::spacemit::core::dtype::kFloat32 || a.nhwc || a.merge_depth != 0 ||
+        ctx.x_strides_bytes[3] != 4) {
+        return false;
+    }
+    const bool line_aligned  = (a.pw == a.kb);
+    const bool plane_aligned = (!line_aligned && a.ph * a.pw == a.kb && a.pw == 4);
+    if (!line_aligned && !plane_aligned) {
+        return false;
+    }
+
+    const int64_t sx0   = ctx.x_strides_bytes[0];
+    const int64_t sx1   = ctx.x_strides_bytes[1];
+    const int64_t sx2   = ctx.x_strides_bytes[2];
+    const uint8_t zp_u8 = static_cast<uint8_t>(static_cast<int8_t>(qp.zp));
+    int64_t       batch = m0 / ctx.tokens_per_image;
+    int64_t       rem   = m0 % ctx.tokens_per_image;
+    int64_t       r     = rem / ctx.wp;
+    int64_t       c     = rem % ctx.wp;
+
+    for (int64_t off = 0, panel = 0; off < rows; off += a.mb, ++panel) {
+        const int64_t blk_rows     = std::min(a.mb, rows - off);
+        uint8_t *     panel_packed = a_packed + panel * ctx.a_row_bytes;
+
+        for (int64_t row = 0; row < blk_rows;) {
+            const int64_t   run        = std::min(blk_rows - row, ctx.wp - c);
+            const uint8_t * run_x_base = x_base + batch * sx0 + (r * a.ph) * sx2 + (c * a.pw) * 4;
+
+            if (line_aligned) {
+                const int64_t elems = run * a.pw;
+                for (int64_t ch = 0; ch < a.ic; ++ch) {
+                    const uint8_t * ch_base = run_x_base + ch * sx1;
+                    for (int64_t kh = 0; kh < a.ph; ++kh) {
+                        const int64_t k_blk = ch * a.ph + kh;
+                        auto * dst = reinterpret_cast<int8_t *>(panel_packed + k_blk * ctx.a_block_bytes) + row * a.kb;
+                        ConvertF32LineToI8(reinterpret_cast<const float *>(ch_base + kh * sx2), dst, elems, qp);
+                    }
+                }
+            } else {
+                // plane_aligned: a.ph * a.pw == a.kb and a.pw == 4 (e.g. Swin 4x4, kb=16).
+                for (int64_t ch = 0; ch < a.ic; ++ch) {
+                    const uint8_t * ch_base = run_x_base + ch * sx1;
+                    uint8_t *       dst_blk = panel_packed + ch * ctx.a_block_bytes;
+                    for (int64_t kh = 0; kh < a.ph; ++kh) {
+                        const auto * src_f32 = reinterpret_cast<const float *>(ch_base + kh * sx2);
+                        uint8_t *    dst_kh  = dst_blk + row * a.kb + kh * 4;
+#if defined(__riscv_v_intrinsic)
+                        int64_t j = 0;
+                        while (j < run) {
+                            const size_t vl = __riscv_vsetvl_e32m4(static_cast<size_t>((run - j) * 4));
+                            // Ensure whole 4-element patch rows; fallback scalar if VLEN < 128b.
+                            if ((vl & 3U) != 0U) {
+                                break;
+                            }
+                            vfloat32m4_t norm =
+                                __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(src_f32 + j * 4, vl), qp.inv_scale, vl);
+                            const vbool8_t nan       = __riscv_vmfne_vv_f32m4_b8(norm, norm, vl);
+                            norm                     = __riscv_vfmerge_vfm_f32m4(norm, 0.0f, nan, vl);
+                            norm                     = __riscv_vfmax_vf_f32m4(norm, qp.lower, vl);
+                            norm                     = __riscv_vfmin_vf_f32m4(norm, qp.upper, vl);
+                            vint32m4_t q32           = __riscv_vfcvt_x_f_v_i32m4_rm(norm, __RISCV_FRM_RNE, vl);
+                            q32                      = __riscv_vadd_vx_i32m4(q32, qp.zp, vl);
+                            const vint8m1_t  q8      = __riscv_vncvt_x_x_w_i8m1(__riscv_vncvt_x_x_w_i16m2(q32, vl), vl);
+                            const vint32m1_t packed4 = __riscv_vreinterpret_v_i8m1_i32m1(q8);
+                            const size_t     patches = vl / 4U;
+                            __riscv_vsse32_v_i32m1(reinterpret_cast<int32_t *>(dst_kh + j * a.kb),
+                                                   static_cast<ptrdiff_t>(a.kb), packed4, patches);
+                            j += static_cast<int64_t>(patches);
+                        }
+                        for (; j < run; ++j) {
+                            auto * dst_p = reinterpret_cast<int8_t *>(dst_kh + j * a.kb);
+                            for (int64_t kw = 0; kw < 4; ++kw) {
+                                dst_p[kw] = QuantizeScalarToI8(src_f32[j * 4 + kw], qp);
+                            }
+                        }
+#else
+                        for (int64_t j = 0; j < run; ++j) {
+                            auto * dst_p = reinterpret_cast<int8_t *>(dst_kh + j * a.kb);
+                            for (int64_t kw = 0; kw < 4; ++kw) {
+                                dst_p[kw] = QuantizeScalarToI8(src_f32[j * 4 + kw], qp);
+                            }
+                        }
+#endif
+                    }
+                }
+            }
+
+            row += run;
+            c += run;
+            if (c == ctx.wp) {
+                c = 0;
+                if (++r == ctx.hp) {
+                    r = 0;
+                    ++batch;
+                }
+            }
+        }
+
+        if (blk_rows < a.mb) {
+            const size_t tail_bytes = static_cast<size_t>(a.mb - blk_rows) * static_cast<size_t>(a.kb);
+            for (int64_t k_blk = 0; k_blk < ctx.kc; ++k_blk) {
+                std::memset(panel_packed + k_blk * ctx.a_block_bytes + blk_rows * a.kb, zp_u8, tail_bytes);
+            }
+        }
+    }
+    return true;
 }
 
 // Gather and pack a multi-mb macro-tile [m0, m0 + rows) into contiguous packed
 // panels at `a_packed`, staging only 1 mb block at a time in `a_raw` so TCM
 // space is maximized for A and B panels.
-void GatherAndPackMacroTile(const Context & ctx,
-                            const uint8_t * x_base,
-                            const void *    lut_ptr,
-                            void *          pad,
-                            int64_t         m0,
-                            int64_t         rows,
-                            uint8_t *       a_raw,
-                            uint8_t *       a_packed) {
+void GatherAndPackMacroTile(const Context &          ctx,
+                            const uint8_t *          x_base,
+                            const void *             lut_ptr,
+                            const InputQuantParams & qp,
+                            void *                   pad,
+                            int64_t                  m0,
+                            int64_t                  rows,
+                            uint8_t *                a_raw,
+                            uint8_t *                a_packed) {
+    if (TryGatherAndPackNchwF32ToI8Direct(ctx, x_base, qp, m0, rows, a_packed)) {
+        return;
+    }
     const auto &  a          = ctx.attributes;
     const int64_t row_stride = ctx.k * ctx.compute_bytes;
     for (int64_t off = 0, panel = 0; off < rows; off += a.mb, ++panel) {
         const int64_t blk_rows = std::min(a.mb, rows - off);
-        GatherPatchTile(ctx, x_base, lut_ptr, m0 + off, blk_rows, a_raw);
+        GatherPatchTile(ctx, x_base, lut_ptr, qp, m0 + off, blk_rows, a_raw);
         ctx.kernels.pack_a(a_raw, 0, { row_stride, ctx.compute_bytes }, a_packed + panel * ctx.a_row_bytes, 0,
                            { ctx.a_row_bytes, ctx.a_block_bytes }, { blk_rows, ctx.k }, { 1, ctx.kc, a.mb, a.kb }, pad);
     }
+}
+
+bool IsScalarTensor(const DLTensor & t) {
+    if (t.ndim == 0) {
+        return true;
+    }
+    return t.ndim == 1 && t.shape != nullptr && t.shape[0] == 1;
+}
+
+bool ReadChannelTensorElems(const DLTensor & t, int64_t oc, int64_t padded_oc, int64_t * elems_out) {
+    if (t.ndim < 1 || !t.shape) {
+        return false;
+    }
+    int64_t prod = 1;
+    for (int32_t i = 0; i < t.ndim; ++i) {
+        if (t.shape[i] <= 0 || !CheckedMulI64(prod, t.shape[i], &prod)) {
+            return false;
+        }
+    }
+    if (prod != oc && prod != padded_oc) {
+        return false;
+    }
+    *elems_out = prod;
+    return true;
 }
 
 }  // namespace
@@ -687,9 +1126,21 @@ const char * Select(const Attributes & attributes,
     if (!out) {
         return "null patch_embed selection output";
     }
-    if (compute_dtype != out_dtype ||
-        (compute_dtype != ::spacemit::core::dtype::kFloat16 && compute_dtype != ::spacemit::core::dtype::kFloat32)) {
-        return "Stage-1 patch_embed supports FP16 and FP32 compute/output only";
+    const bool is_int8 = (compute_dtype == ::spacemit::core::dtype::kInt8);
+    const bool is_float_out =
+        (out_dtype == ::spacemit::core::dtype::kFloat16 || out_dtype == ::spacemit::core::dtype::kFloat32);
+    if (is_int8) {
+        if (out_dtype != ::spacemit::core::dtype::kInt8 && !is_float_out) {
+            return "int8 patch_embed supports INT8, FP16 or FP32 output only";
+        }
+        if (attributes.perm_inner || attributes.has_lut) {
+            return "int8 patch_embed forbids perm_inner and norm_lut";
+        }
+        if (attributes.has_residual && out_dtype == ::spacemit::core::dtype::kInt8) {
+            return "int8-output patch_embed does not support fused residual";
+        }
+    } else if (compute_dtype != out_dtype || !is_float_out) {
+        return "float patch_embed supports FP16 and FP32 compute/output only";
     }
     if (attributes.ph <= 0 || attributes.pw <= 0 || attributes.ic <= 0 || attributes.oc <= 0 || attributes.mb <= 0 ||
         attributes.nb <= 0 || attributes.kb <= 0 || attributes.mh <= 0 || attributes.mw <= 0 ||
@@ -697,19 +1148,43 @@ const char * Select(const Attributes & attributes,
         attributes.output_kind > 2) {
         return "invalid patch_embed attributes";
     }
+
+    const bool hp_bias = (attributes.epilogue & (1u << sk::spe_epilogue_type::HP_ADD_BIAS)) != 0;
+    const bool hp_req  = (attributes.epilogue & (1u << sk::spe_epilogue_type::HP_REQUANT)) != 0;
+    const bool hp_deq  = (attributes.epilogue & (1u << sk::spe_epilogue_type::HP_DEQUANT)) != 0;
+    const bool ord_req = (attributes.epilogue & (1u << sk::spe_epilogue_type::REQUANT)) != 0;
+    const bool ord_deq = (attributes.epilogue & (1u << sk::spe_epilogue_type::DEQUANT)) != 0;
+    const bool is_hp   = is_int8 && (hp_req || hp_deq);
+    const bool is_deq  = is_int8 && is_float_out;
+    if (is_int8) {
+        if (is_deq) {
+            if (is_hp ? !(hp_deq && hp_bias && !hp_req && !ord_req && !ord_deq) :
+                        !(ord_deq && !hp_bias && !hp_req && !hp_deq && !ord_req)) {
+                return "real-output int8 patch_embed epilogue mismatch";
+            }
+        } else {
+            if (is_hp ? !(hp_req && hp_bias && !hp_deq && !ord_req && !ord_deq) :
+                        !(ord_req && !hp_bias && !hp_req && !hp_deq && !ord_deq)) {
+                return "int8-output patch_embed epilogue mismatch";
+            }
+        }
+    } else if (hp_bias || hp_req || hp_deq || ord_req || ord_deq) {
+        return "float patch_embed must not carry quantized or HP epilogue flags";
+    }
+
     Kernels kernels{};
     kernels.pack_a = ResolvePackA(arch, compute_dtype, attributes.mb, attributes.kb);
     if (!kernels.pack_a) {
         return "missing patch_embed pack_a kernel";
     }
     if (attributes.has_residual) {
-        kernels.matrix_add = ResolveMmt4dAdd(arch, compute_dtype, attributes.mb, attributes.nb, attributes.kb,
-                                             attributes.perm_inner, attributes.epilogue);
+        kernels.matrix_add = ResolveMmt4dAdd(arch, compute_dtype, out_dtype, attributes.mb, attributes.nb,
+                                             attributes.kb, attributes.perm_inner, attributes.epilogue);
         if (!kernels.matrix_add) {
             return "missing patch_embed mmt4d_add kernel";
         }
     } else {
-        kernels.matrix = ResolveMmt4d(arch, compute_dtype, attributes.mb, attributes.nb, attributes.kb,
+        kernels.matrix = ResolveMmt4d(arch, compute_dtype, out_dtype, attributes.mb, attributes.nb, attributes.kb,
                                       attributes.perm_inner, attributes.epilogue);
         if (!kernels.matrix) {
             return "missing patch_embed mmt4d kernel";
@@ -721,6 +1196,10 @@ const char * Select(const Attributes & attributes,
     out->attributes      = attributes;
     out->compute_dtype   = compute_dtype;
     out->out_dtype       = out_dtype;
+    out->is_int8         = is_int8;
+    out->is_hp           = is_hp;
+    out->is_dequant      = is_deq;
+    out->hp_bias         = hp_bias;
     out->use_hw_tcm      = ::spacemit::core::GetTargetHardwareProfile(core_arch).has_hardware_tcm;
     out->kernels         = kernels;
     return nullptr;
@@ -733,15 +1212,10 @@ const char * BindPlan(const Selection &                     selection,
                       int64_t                               workers,
                       workspace_detail::Prepared<Context> * result,
                       size_t                                shared_mem_bytes) {
-    if (!inputs || !result || workers <= 0) {
+    if (!inputs || !result || workers <= 0 || input_size < 4) {
         return "invalid patch_embed bind arguments";
     }
-    const auto &  a               = selection.attributes;
-    const int64_t expected_inputs = 4 + (a.has_lut ? 1 : 0) + (a.has_residual ? 1 : 0);
-    if (input_size != expected_inputs) {
-        return "patch_embed input count mismatch";
-    }
-
+    const auto &     a = selection.attributes;
     const DLTensor & x = inputs[0];
     const DLTensor & w = inputs[1];
     const DLTensor & b = inputs[2];
@@ -750,10 +1224,34 @@ const char * BindPlan(const Selection &                     selection,
     if (x.ndim != 4 || !x.shape) {
         return "patch_embed input x must be rank-4";
     }
+    const bool fused_input_quant = selection.is_int8 && x.dtype != ::spacemit::core::dtype::kInt8;
+    int64_t    expected_inputs   = 4 + (a.has_lut ? 1 : 0) + (a.has_residual ? 1 : 0);
+    if (selection.is_int8) {
+        expected_inputs += 1;          // quant_scale
+        if (!selection.is_hp) {
+            expected_inputs += 1;      // quant_correction
+            if (!selection.is_dequant) {
+                expected_inputs += 1;  // quant_out_zp
+            }
+        }
+        if (fused_input_quant) {
+            expected_inputs += 2;  // x_scale, x_zp
+        }
+    }
+    if (input_size != expected_inputs) {
+        return "patch_embed input count mismatch";
+    }
+
     const bool valid_x_dtype =
-        x.dtype == selection.compute_dtype || x.dtype == ::spacemit::core::dtype::kUInt8 ||
-        (x.dtype == ::spacemit::core::dtype::kFloat32 && selection.compute_dtype == ::spacemit::core::dtype::kFloat16);
-    if (!valid_x_dtype || w.dtype != selection.compute_dtype || b.dtype != ::spacemit::core::dtype::kFloat32 ||
+        selection.is_int8 ?
+            (x.dtype == ::spacemit::core::dtype::kInt8 || x.dtype == ::spacemit::core::dtype::kFloat32 ||
+             x.dtype == ::spacemit::core::dtype::kFloat16) :
+            (x.dtype == selection.compute_dtype || x.dtype == ::spacemit::core::dtype::kUInt8 ||
+             (x.dtype == ::spacemit::core::dtype::kFloat32 &&
+              selection.compute_dtype == ::spacemit::core::dtype::kFloat16));
+    const DLDataType expected_bias_dtype =
+        selection.hp_bias ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+    if (!valid_x_dtype || w.dtype != selection.compute_dtype || b.dtype != expected_bias_dtype ||
         p.dtype != selection.compute_dtype || output.dtype != selection.out_dtype) {
         return "patch_embed tensor dtype mismatch";
     }
@@ -785,6 +1283,10 @@ const char * BindPlan(const Selection &                     selection,
     const int64_t kc     = CeilDiv(k, a.kb);
     const int64_t inner0 = a.perm_inner ? a.kb : a.nb;
     const int64_t inner1 = a.perm_inner ? a.nb : a.kb;
+    int64_t       nc_nb  = 0;
+    if (!CheckedMulI64(nc, a.nb, &nc_nb)) {
+        return "patch_embed padded channels overflow";
+    }
 
     if (a.nhwc) {
         if (w.ndim != 5 || !w.shape || w.shape[0] != 1 || w.shape[1] != nc || w.shape[2] != kc ||
@@ -797,7 +1299,8 @@ const char * BindPlan(const Selection &                     selection,
             return "patch_embed NCHW packed weight shape mismatch";
         }
     }
-    if (b.ndim != 1 || !b.shape || b.shape[0] != a.oc) {
+    int64_t bias_input_elems = 0;
+    if (!ReadChannelTensorElems(b, a.oc, nc_nb, &bias_input_elems)) {
         return "patch_embed bias shape mismatch";
     }
     if (p.ndim != 1 || !p.shape || p.shape[0] < 1) {
@@ -805,27 +1308,35 @@ const char * BindPlan(const Selection &                     selection,
     }
 
     Context ctx{};
-    ctx.attributes       = a;
-    ctx.kernels          = selection.kernels;
-    ctx.x_dtype          = x.dtype;
-    ctx.compute_dtype    = selection.compute_dtype;
-    ctx.out_dtype        = selection.out_dtype;
-    ctx.use_hw_tcm       = selection.use_hw_tcm;
-    ctx.compute_bytes    = ::spacemit::core::DTypeBytes(selection.compute_dtype);
-    ctx.out_bytes        = ::spacemit::core::DTypeBytes(selection.out_dtype);
-    ctx.batch            = n;
-    ctx.height           = h;
-    ctx.width            = w_dim;
-    ctx.hp               = hp;
-    ctx.wp               = wp;
-    ctx.hb               = hp / a.mh;
-    ctx.wb               = wp / a.mw;
-    ctx.block_area       = block_area;
-    ctx.tokens_per_image = tokens_per_image;
-    ctx.total_tokens     = total_tokens;
-    ctx.k                = k;
-    ctx.kc               = kc;
-    ctx.nc               = nc;
+    ctx.attributes           = a;
+    ctx.kernels              = selection.kernels;
+    ctx.x_dtype              = x.dtype;
+    ctx.compute_dtype        = selection.compute_dtype;
+    ctx.out_dtype            = selection.out_dtype;
+    ctx.is_int8              = selection.is_int8;
+    ctx.is_hp                = selection.is_hp;
+    ctx.is_dequant           = selection.is_dequant;
+    ctx.hp_bias              = selection.hp_bias;
+    ctx.fused_input_quant    = fused_input_quant;
+    ctx.use_hw_tcm           = selection.use_hw_tcm;
+    ctx.compute_bytes        = ::spacemit::core::DTypeBytes(selection.compute_dtype);
+    ctx.out_bytes            = ::spacemit::core::DTypeBytes(selection.out_dtype);
+    ctx.bias_bytes_per_elem  = selection.hp_bias ? 2 : 4;
+    ctx.scale_bytes_per_elem = selection.is_hp ? 2 : 4;
+    ctx.bias_input_elems     = bias_input_elems;
+    ctx.batch                = n;
+    ctx.height               = h;
+    ctx.width                = w_dim;
+    ctx.hp                   = hp;
+    ctx.wp                   = wp;
+    ctx.hb                   = hp / a.mh;
+    ctx.wb                   = wp / a.mw;
+    ctx.block_area           = block_area;
+    ctx.tokens_per_image     = tokens_per_image;
+    ctx.total_tokens         = total_tokens;
+    ctx.k                    = k;
+    ctx.kc                   = kc;
+    ctx.nc                   = nc;
 
     if (!tensor_detail::ReadByteStrides(x, ctx.x_strides_bytes, /*output=*/false)) {
         return "patch_embed invalid input x strides";
@@ -872,21 +1383,62 @@ const char * BindPlan(const Selection &                     selection,
         }
         ctx.residual_slot = slot++;
     }
+    if (ctx.is_int8) {
+        const DLTensor & qs = inputs[slot];
+        const DLDataType expected_scale_dtype =
+            ctx.is_hp ? ::spacemit::core::dtype::kFloat16 : ::spacemit::core::dtype::kFloat32;
+        if (qs.dtype != expected_scale_dtype || !ReadChannelTensorElems(qs, a.oc, nc_nb, &ctx.scale_input_elems)) {
+            return "patch_embed quant_scale shape/dtype mismatch";
+        }
+        ctx.quant_scale_slot = slot++;
+        if (!ctx.is_hp) {
+            const DLTensor & qc = inputs[slot];
+            if (qc.dtype != ::spacemit::core::dtype::kInt32 ||
+                !ReadChannelTensorElems(qc, a.oc, nc_nb, &ctx.corr_input_elems)) {
+                return "patch_embed quant_correction shape/dtype mismatch";
+            }
+            ctx.quant_corr_slot = slot++;
+            if (!ctx.is_dequant) {
+                const DLTensor & qoz = inputs[slot];
+                if (qoz.dtype != ::spacemit::core::dtype::kInt8 || !IsScalarTensor(qoz)) {
+                    return "patch_embed quant_out_zp shape/dtype mismatch";
+                }
+                ctx.quant_out_zp_slot = slot++;
+            }
+        }
+        if (ctx.fused_input_quant) {
+            const DLTensor & xs = inputs[slot++];
+            const DLTensor & xz = inputs[slot++];
+            if (xs.dtype != ::spacemit::core::dtype::kFloat32 || !IsScalarTensor(xs) ||
+                xz.dtype != ::spacemit::core::dtype::kInt8 || !IsScalarTensor(xz)) {
+                return "patch_embed x_scale/x_zp shape/dtype mismatch";
+            }
+            ctx.x_scale_slot = slot - 2;
+            ctx.x_zp_slot    = slot - 1;
+        }
+    }
 
     ctx.compact_io = ctx.out_view.compact && (!a.has_residual || ctx.res_view.compact);
 
     // Checked packed/raw buffer geometry calculations.
-    int64_t mb_kb = 0, nb_kb = 0, nc_nb = 0, raw_row_bytes = 0, a_raw_bytes_i64 = 0;
+    int64_t mb_kb = 0, nb_kb = 0, raw_row_bytes = 0, a_raw_bytes_i64 = 0;
     if (!CheckedMulI64(a.mb, a.kb, &mb_kb) || !CheckedMulI64(mb_kb, ctx.compute_bytes, &ctx.a_block_bytes) ||
         !CheckedMulI64(kc, ctx.a_block_bytes, &ctx.a_row_bytes) || !CheckedMulI64(a.nb, a.kb, &nb_kb) ||
         !CheckedMulI64(nb_kb, ctx.compute_bytes, &ctx.b_block_bytes) ||
-        !CheckedMulI64(kc, ctx.b_block_bytes, &ctx.b_row_bytes) || !CheckedMulI64(nc, a.nb, &nc_nb) ||
+        !CheckedMulI64(kc, ctx.b_block_bytes, &ctx.b_row_bytes) ||
         !CheckedMulI64(k, ctx.compute_bytes, &raw_row_bytes) || !CheckedMulI64(a.mb, raw_row_bytes, &a_raw_bytes_i64)) {
         return "patch_embed packed stride or raw tile overflow";
     }
-    size_t bias_bytes = 0;
-    if (!CheckedMulSize(static_cast<size_t>(nc_nb), sizeof(float), &bias_bytes)) {
+    size_t bias_bytes = 0, scale_bytes = 0, corr_bytes = 0;
+    if (!CheckedMulSize(static_cast<size_t>(nc_nb), static_cast<size_t>(ctx.bias_bytes_per_elem), &bias_bytes)) {
         return "patch_embed bias buffer size overflow";
+    }
+    if (ctx.is_int8 &&
+        !CheckedMulSize(static_cast<size_t>(nc_nb), static_cast<size_t>(ctx.scale_bytes_per_elem), &scale_bytes)) {
+        return "patch_embed quant_scale buffer size overflow";
+    }
+    if (ctx.is_int8 && !ctx.is_hp && !CheckedMulSize(static_cast<size_t>(nc_nb), sizeof(int32_t), &corr_bytes)) {
+        return "patch_embed quant_correction buffer size overflow";
     }
     size_t lut_bytes = 0;
     if (a.has_lut) {
@@ -896,7 +1448,10 @@ const char * BindPlan(const Selection &                     selection,
             return "patch_embed lut buffer size overflow";
         }
     }
-    const size_t a_raw_bytes = static_cast<size_t>(a_raw_bytes_i64);
+    const bool direct_nchw_f32_i8 = ctx.compact_io && ctx.is_int8 && x.dtype == ::spacemit::core::dtype::kFloat32 &&
+                                    !a.nhwc && a.merge_depth == 0 && ctx.x_strides_bytes[3] == 4 &&
+                                    (a.pw == a.kb || (a.ph * a.pw == a.kb && a.pw == 4));
+    const size_t a_raw_bytes = direct_nchw_f32_i8 ? 0U : static_cast<size_t>(a_raw_bytes_i64);
     const size_t a_row_sz    = static_cast<size_t>(ctx.a_row_bytes);
     const size_t b_row_sz    = static_cast<size_t>(ctx.b_row_bytes);
 
@@ -929,17 +1484,14 @@ const char * BindPlan(const Selection &                     selection,
     const int64_t max_worker_n_blks = std::max<int64_t>(1, CeilDiv(nc, ctx.n_threads));
 
     // Align fixed scratch chunks (used in both TCM sizing and DDR fallback).
-    size_t aligned_a_raw = 0, aligned_bias = 0, aligned_lut = 0;
-    if (!workspace_detail::Align(a_raw_bytes, &aligned_a_raw) || !workspace_detail::Align(bias_bytes, &aligned_bias) ||
-        !workspace_detail::Align(lut_bytes, &aligned_lut)) {
-        return "patch_embed scratch alignment overflow";
-    }
-    if (aligned_a_raw > std::numeric_limits<size_t>::max() - aligned_bias ||
-        aligned_a_raw + aligned_bias > std::numeric_limits<size_t>::max() - aligned_lut) {
+    size_t fixed_tcm = 0, dummy_off = 0;
+    if (!CheckedAdvance(&fixed_tcm, a_raw_bytes, &dummy_off) || !CheckedAdvance(&fixed_tcm, bias_bytes, &dummy_off) ||
+        (ctx.is_int8 && !CheckedAdvance(&fixed_tcm, scale_bytes, &dummy_off)) ||
+        (ctx.is_int8 && !ctx.is_hp && !CheckedAdvance(&fixed_tcm, corr_bytes, &dummy_off)) ||
+        (a.has_lut && !CheckedAdvance(&fixed_tcm, lut_bytes, &dummy_off))) {
         return "patch_embed fixed scratch size overflow";
     }
-    const size_t fixed_tcm = aligned_a_raw + aligned_bias + aligned_lut;
-    const size_t tcm_cap   = (ctx.use_hw_tcm && shared_mem_bytes > 64U) ? (shared_mem_bytes - 64U) : 0U;
+    const size_t tcm_cap = (ctx.use_hw_tcm && shared_mem_bytes > 64U) ? (shared_mem_bytes - 64U) : 0U;
 
     // Choose (m_tile_blocks, n_tile_blocks) and TCM staging layout.
     if (tcm_cap > fixed_tcm + 64U) {
@@ -968,7 +1520,7 @@ const char * BindPlan(const Selection &                     selection,
                 ctx.n_tile_blocks = max_worker_n_blks;
             }
         } else if (n_mul_ok && full_worker_n_bytes + a_row_sz <= ab_cap && full_worker_n_bytes <= ab_cap / 2U) {
-            // Entire worker B fits easily in TCM (e.g. Swin 9KB / 18KB): pin B once!
+            // Entire worker B fits easily in TCM (e.g. Swin 4.5KB / 9KB / 18KB): pin B once!
             ctx.stage_b_in_tcm = true;
             ctx.stage_a_in_tcm = true;
             ctx.n_tile_blocks  = max_worker_n_blks;
@@ -976,10 +1528,10 @@ const char * BindPlan(const Selection &                     selection,
             workspace_detail::Align(full_worker_n_bytes, &aligned_b);
             const size_t rem_a = (ab_cap > aligned_b) ? (ab_cap - aligned_b) : 0U;
             ctx.m_tile_blocks  = std::clamp<int64_t>(static_cast<int64_t>(rem_a / a_row_sz), 1,
-                                                     std::min<int64_t>(max_worker_m_blks, kMaxMTileBlocks));
+                                                     std::min<int64_t>(max_worker_m_blks, kMaxPinnedBMTileBlks));
         } else if (m_mul_ok && full_worker_m_bytes <= ab_cap && (ab_cap - full_worker_m_bytes) >= min_2b &&
                    max_worker_m_blks <= kMaxMTileBlocks) {
-            // Entire worker A fits in TCM alongside >=2 B blocks (e.g. ViT-FP16 96KB A + 240KB B)!
+            // Entire worker A fits in TCM alongside >=2 B blocks (e.g. ViT-FP16 / ViT-INT8)!
             ctx.stage_a_in_tcm = true;
             ctx.stage_b_in_tcm = true;
             ctx.m_tile_blocks  = max_worker_m_blks;
@@ -1061,6 +1613,12 @@ const char * BindPlan(const Selection &                     selection,
             !CheckedAdvance(&tcm_cursor, bias_bytes, &ctx.tcm_bias_offset)) {
             return "patch_embed tcm fixed scratch overflow";
         }
+        if (ctx.is_int8 && !CheckedAdvance(&tcm_cursor, scale_bytes, &ctx.tcm_scale_offset)) {
+            return "patch_embed tcm scale scratch overflow";
+        }
+        if (ctx.is_int8 && !ctx.is_hp && !CheckedAdvance(&tcm_cursor, corr_bytes, &ctx.tcm_corr_offset)) {
+            return "patch_embed tcm corr scratch overflow";
+        }
         if (a.has_lut && !CheckedAdvance(&tcm_cursor, lut_bytes, &ctx.tcm_lut_offset)) {
             return "patch_embed tcm lut scratch overflow";
         }
@@ -1079,6 +1637,12 @@ const char * BindPlan(const Selection &                     selection,
         !CheckedAdvance(&ddr_cursor, a_tile_bytes, &ctx.ddr_a_offset) ||
         !CheckedAdvance(&ddr_cursor, bias_bytes, &ctx.ddr_bias_offset)) {
         return "patch_embed ddr scratch overflow";
+    }
+    if (ctx.is_int8 && !CheckedAdvance(&ddr_cursor, scale_bytes, &ctx.ddr_scale_offset)) {
+        return "patch_embed ddr scale scratch overflow";
+    }
+    if (ctx.is_int8 && !ctx.is_hp && !CheckedAdvance(&ddr_cursor, corr_bytes, &ctx.ddr_corr_offset)) {
+        return "patch_embed ddr corr scratch overflow";
     }
     if (a.has_lut && !CheckedAdvance(&ddr_cursor, lut_bytes, &ctx.ddr_lut_offset)) {
         return "patch_embed ddr lut scratch overflow";
@@ -1129,22 +1693,55 @@ void Forward(const Context &          ctx,
     const auto &    a       = ctx.attributes;
     const uint8_t * x_base  = static_cast<const uint8_t *>(inputs[0]->data);
     uint8_t *       b_base  = static_cast<uint8_t *>(inputs[1]->data);
-    const float *   bias_in = static_cast<const float *>(inputs[2]->data);
+    const uint8_t * bias_in = static_cast<const uint8_t *>(inputs[2]->data);
     void *          pad     = inputs[3]->data;
     const void *    lut_ptr = a.has_lut ? inputs[ctx.lut_slot]->data : nullptr;
     uint8_t *       res_ptr = a.has_residual ? static_cast<uint8_t *>(inputs[ctx.residual_slot]->data) : nullptr;
     uint8_t *       out_ptr = static_cast<uint8_t *>(output.data);
 
-    float * bias = const_cast<float *>(bias_in);
-    if (has_tcm || (a.oc % a.nb) != 0) {
-        auto * staged_bias =
-            reinterpret_cast<float *>(has_tcm ? (tcm + ctx.tcm_bias_offset) : (base_scratch + ctx.ddr_bias_offset));
-        std::copy_n(bias_in, a.oc, staged_bias);
-        if (ctx.nc * a.nb > a.oc) {
-            std::fill_n(staged_bias + a.oc, ctx.nc * a.nb - a.oc, 0.0f);
+    const int64_t padded_oc         = ctx.nc * a.nb;
+    auto          stage_channel_vec = [&](const uint8_t * src, int64_t src_elems, int64_t elem_bytes, size_t tcm_off,
+                                 size_t ddr_off) -> uint8_t * {
+        if (!has_tcm && src_elems >= padded_oc) {
+            return const_cast<uint8_t *>(src);
         }
-        bias = staged_bias;
+        uint8_t *    dst = has_tcm ? (tcm + tcm_off) : (base_scratch + ddr_off);
+        const size_t copy_bytes = static_cast<size_t>(std::min(src_elems, padded_oc)) * static_cast<size_t>(elem_bytes);
+        FastCopy(ctx.kernels, dst, src, copy_bytes);
+        if (src_elems < padded_oc) {
+            std::memset(dst + copy_bytes, 0,
+                                 static_cast<size_t>(padded_oc - src_elems) * static_cast<size_t>(elem_bytes));
+        }
+        return dst;
+    };
+
+    uint8_t * bias_buf  = stage_channel_vec(bias_in, ctx.bias_input_elems, ctx.bias_bytes_per_elem, ctx.tcm_bias_offset,
+                                            ctx.ddr_bias_offset);
+    uint8_t * scale_buf = nullptr;
+    uint8_t * corr_buf  = nullptr;
+    int32_t   out_zp    = 0;
+    InputQuantParams qp{};
+    if (ctx.is_int8) {
+        scale_buf =
+            stage_channel_vec(static_cast<const uint8_t *>(inputs[ctx.quant_scale_slot]->data), ctx.scale_input_elems,
+                              ctx.scale_bytes_per_elem, ctx.tcm_scale_offset, ctx.ddr_scale_offset);
+        if (!ctx.is_hp) {
+            corr_buf =
+                stage_channel_vec(static_cast<const uint8_t *>(inputs[ctx.quant_corr_slot]->data), ctx.corr_input_elems,
+                                  static_cast<int64_t>(sizeof(int32_t)), ctx.tcm_corr_offset, ctx.ddr_corr_offset);
+            if (!ctx.is_dequant) {
+                out_zp = static_cast<int32_t>(*static_cast<const int8_t *>(inputs[ctx.quant_out_zp_slot]->data));
+            }
+        }
+        if (ctx.fused_input_quant) {
+            const float x_scale = *static_cast<const float *>(inputs[ctx.x_scale_slot]->data);
+            qp.inv_scale        = 1.0f / x_scale;
+            qp.zp               = static_cast<int32_t>(*static_cast<const int8_t *>(inputs[ctx.x_zp_slot]->data));
+            qp.lower            = -128.0f - static_cast<float>(qp.zp);
+            qp.upper            = 127.0f - static_cast<float>(qp.zp);
+        }
     }
+
     if (a.has_lut && lut_ptr) {
         void * local_lut = has_tcm ? (tcm + ctx.tcm_lut_offset) : (base_scratch + ctx.ddr_lut_offset);
         FastCopy(ctx.kernels, local_lut, lut_ptr,
@@ -1184,14 +1781,14 @@ void Forward(const Context &          ctx,
                 // Pitched view (m_tile_blocks == 1): separate raw & packed caches
                 // so a pitched sub-run repack never re-reads image pixels from DDR.
                 if (m_blk != cached_raw_m_blk) {
-                    GatherPatchTile(ctx, x_base, lut_ptr, m0, rows, a_raw);
+                    GatherPatchTile(ctx, x_base, lut_ptr, qp, m0, rows, a_raw);
                     cached_raw_m_blk = m_blk;
                 }
                 ctx.kernels.pack_a(a_raw, 0, { raw_row_stride, ctx.compute_bytes }, a_packed, 0,
                                    { ctx.a_row_bytes, ctx.a_block_bytes }, { rows, ctx.k }, { 1, ctx.kc, a.mb, a.kb },
                                    pad);
             } else {
-                GatherAndPackMacroTile(ctx, x_base, lut_ptr, pad, m0, rows, a_raw, a_packed);
+                GatherAndPackMacroTile(ctx, x_base, lut_ptr, qp, pad, m0, rows, a_raw, a_packed);
                 if (store_to_cache && a_cache) {
                     uint8_t * dst_cache =
                         a_cache + static_cast<size_t>(m_blk - m_rng.begin) * static_cast<size_t>(ctx.a_row_bytes);
@@ -1214,9 +1811,23 @@ void Forward(const Context &          ctx,
         }
 
         sk::spe_epilogue_params_t<float> ep{};
-        ep.parameters.AddBias.bias           = bias + n0;
-        ep.parameters.AddBias.bias_stride_0  = a.nb * static_cast<int64_t>(sizeof(float));
-        ep.parameters.AddBias.bias_stride_1  = static_cast<int64_t>(sizeof(float));
+        ep.parameters.AddBias.bias          = reinterpret_cast<float *>(bias_buf + n0 * ctx.bias_bytes_per_elem);
+        ep.parameters.AddBias.bias_stride_0 = a.nb * ctx.bias_bytes_per_elem;
+        ep.parameters.AddBias.bias_stride_1 = ctx.bias_bytes_per_elem;
+        if (ctx.is_int8) {
+            ep.parameters.ReQuantAndDeQuant.scale =
+                reinterpret_cast<float *>(scale_buf + n0 * ctx.scale_bytes_per_elem);
+            ep.parameters.ReQuantAndDeQuant.scale_stride_0 = a.nb * ctx.scale_bytes_per_elem;
+            ep.parameters.ReQuantAndDeQuant.scale_stride_1 = ctx.scale_bytes_per_elem;
+            ep.parameters.ReQuantAndDeQuant.zero_point     = out_zp;
+            if (!ctx.is_hp) {
+                ep.parameters.MMT4D.cols_sum          = reinterpret_cast<int32_t *>(corr_buf) + n0;
+                ep.parameters.MMT4D.cols_sum_stride_0 = a.nb * static_cast<int64_t>(sizeof(int32_t));
+                ep.parameters.MMT4D.cols_sum_stride_1 = static_cast<int64_t>(sizeof(int32_t));
+            }
+            ep.parameters.MinMaxClip.min_value = -128;
+            ep.parameters.MinMaxClip.max_value = 127;
+        }
         ep.parameters.MinMaxClip.f_min_value = -std::numeric_limits<float>::infinity();
         ep.parameters.MinMaxClip.f_max_value = std::numeric_limits<float>::infinity();
 

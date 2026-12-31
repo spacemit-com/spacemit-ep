@@ -11,6 +11,7 @@
 
 #include "paddle/common/ddim.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
 #include "paddle/pir/include/core/operation.h"
@@ -306,9 +307,10 @@ inline PatchEmbedSchemaResult ValidatePatchEmbed(const std::vector<::pir::Type> 
         }
     } else {
         require(inputs.size() == 10, "int8 patch_embed requires full 10-slot QDQ schema");
+        require(temporal_repeat == 1, "int8 patch_embed requires temporal_repeat == 1");
         require(compute_dtype.isa<::pir::Int8Type>(), "int8 patch_embed requires INT8 weight");
-        require(x_dtype.isa<::pir::Int8Type>() || x_dtype.isa<::pir::Float32Type>() || x_dtype.isa<::pir::UInt8Type>(),
-                "int8 patch_embed requires INT8, FLOAT32 or UINT8 input x");
+        require(x_dtype.isa<::pir::Int8Type>() || x_dtype.isa<::pir::Float32Type>() || x_dtype.isa<::pir::Float16Type>(),
+                "int8 patch_embed requires INT8, FLOAT32 or FLOAT16 input x");
         require(out_dtype.isa<::pir::Int8Type>() || patch_embed_detail::IsFloatOrHalf(out_dtype),
                 "int8 patch_embed requires INT8, FP16 or FP32 output");
 
@@ -343,9 +345,11 @@ inline PatchEmbedSchemaResult ValidatePatchEmbed(const std::vector<::pir::Type> 
 
     if (inputs.size() >= 3 && inputs[2]) {
         const auto b_type = inputs[2].dyn_cast<::pir::DenseTensorType>();
-        require(static_cast<bool>(b_type) && patch_embed_detail::IsFloatOrHalf(b_type.dtype()) &&
-                    b_type.dims().size() == 1 && b_type.dims()[0] == oc,
-                "bias must be a 1D FP16/FP32 vector of length Cout");
+        const bool valid_bias_dtype =
+            (precision == "int8") ? (b_type && b_type.dtype().isa<::pir::Float32Type>()) :
+                                    (b_type && patch_embed_detail::IsFloatOrHalf(b_type.dtype()));
+        require(valid_bias_dtype && b_type.dims().size() == 1 && b_type.dims()[0] == oc,
+                "bias must be a 1D vector of length Cout (FP32 for int8, FP16/FP32 for float)");
     }
     if (inputs.size() == 10 && inputs[9]) {
         require(x_dtype.isa<::pir::UInt8Type>(), "norm_lut is only valid when input x is UINT8");
@@ -362,11 +366,16 @@ inline PatchEmbedSchemaResult ValidatePatchEmbed(const std::vector<::pir::Type> 
              data_format, output_format };
 }
 
-// Specialized pd_op.patch_embed_mmt4d validation. Uses 6 fixed positional
+// Specialized pd_op.patch_embed_mmt4d validation. Uses 11 fixed positional
 // operands matching ops.yaml / PatchEmbedMmt4dOp:
-//   [0]=x, [1]=packed_weight, [2]=bias (FP32), [3]=pad,
+//   [0]=x, [1]=packed_weight, [2]=bias, [3]=pad,
 //   [4]=norm_lut (nullable, present iff has_lut),
-//   [5]=residual (nullable, present iff has_residual).
+//   [5]=residual (nullable, present iff has_residual),
+//   [6]=quant_scale (nullable, present iff precision=="int8"),
+//   [7]=quant_correction (nullable, present iff non-HP precision=="int8"),
+//   [8]=quant_out_zp (nullable, present iff non-HP requant precision=="int8"),
+//   [9]=x_scale (nullable, present iff precision=="int8" && x is float),
+//   [10]=x_zp (nullable, present iff precision=="int8" && x is float).
 // logical_weight_shape = [Cout, C, Ph, Pw] is the single source of truth for
 // channel counts and patch geometry (no redundant patch_size attribute).
 inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::Type> & inputs,
@@ -382,11 +391,13 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
     const std::string output_format = patch_embed_detail::ReadStr(attrs, "output_format", "NLC", kPrefix);
     const std::string precision     = patch_embed_detail::ReadStr(attrs, "precision", "float", kPrefix);
     require(data_format == "NHWC" || data_format == "NCHW", "data_format must be NHWC or NCHW");
-    require(precision == "float", "Stage-1 patch_embed_mmt4d currently validates precision==float");
+    require(precision == "float" || precision == "int8", "precision must be float or int8");
 
     const bool has_lut      = patch_embed_detail::ReadBool(attrs, "has_lut", false, kPrefix);
     const bool has_residual = patch_embed_detail::ReadBool(attrs, "has_residual", false, kPrefix);
-    require(inputs.size() == 6U, "requires 6 fixed positional operands (x, packed_weight, bias, pad, norm_lut?, residual?)");
+    require(inputs.size() == 11U,
+            "requires 11 fixed positional operands (x, packed_weight, bias, pad, norm_lut?, residual?, quant_scale?, "
+            "quant_correction?, quant_out_zp?, x_scale?, x_zp?)");
     for (size_t i = 0; i < 4U; ++i) {
         require(static_cast<bool>(inputs[i].dyn_cast<::pir::DenseTensorType>()),
                 "operands 0..3 (x, packed_weight, bias, pad) must be non-null dense tensors");
@@ -403,9 +414,10 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
         patch_embed_detail::ReadIntArray(attrs, "merge_factors", /*required=*/false, kPrefix);
     const auto logical_w =
         patch_embed_detail::ReadIntArray(attrs, "logical_weight_shape", /*required=*/true, kPrefix);
-    const int64_t mb = patch_embed_detail::ReadInt(attrs, "mb", 0, /*required=*/true, kPrefix);
-    const int64_t nb = patch_embed_detail::ReadInt(attrs, "nb", 0, /*required=*/true, kPrefix);
-    const int64_t kb = patch_embed_detail::ReadInt(attrs, "kb", 0, /*required=*/true, kPrefix);
+    const int64_t mb       = patch_embed_detail::ReadInt(attrs, "mb", 0, /*required=*/true, kPrefix);
+    const int64_t nb       = patch_embed_detail::ReadInt(attrs, "nb", 0, /*required=*/true, kPrefix);
+    const int64_t kb       = patch_embed_detail::ReadInt(attrs, "kb", 0, /*required=*/true, kPrefix);
+    const int64_t epilogue = patch_embed_detail::ReadInt(attrs, "epilogue", 0, /*required=*/false, kPrefix);
     const bool    perm_inner = patch_embed_detail::ReadBool(attrs, "perm_inner", false, kPrefix);
     require(mb > 0 && nb > 0 && kb > 0, "mb, nb and kb must be positive");
     require(logical_w.size() == 4 && logical_w[0] > 0 && logical_w[1] > 0 && logical_w[2] >= 1 && logical_w[3] >= 1,
@@ -422,19 +434,111 @@ inline PatchEmbedSchemaResult ValidatePatchEmbedMmt4d(const std::vector<::pir::T
     const int64_t k  = patch_embed_detail::CheckedMul(
         ic, patch_embed_detail::CheckedMul(ph, pw, kPrefix, "patch area overflows"), kPrefix,
         "patch reduction K overflows");
-    const int64_t nc = (oc - 1) / nb + 1;
-    const int64_t kc = (k - 1) / kb + 1;
+    const int64_t nc              = (oc - 1) / nb + 1;
+    const int64_t kc              = (k - 1) / kb + 1;
+    const int64_t padded_channels = patch_embed_detail::CheckedMul(nc, nb, kPrefix, "padded channels overflow");
 
     const ::pir::Type compute_dtype = w_type.dtype();
     const ::pir::Type out_dtype     = patch_embed_detail::ResolveOutDtype(attrs, compute_dtype, kPrefix);
-    require(patch_embed_detail::IsFloatOrHalf(compute_dtype) && out_dtype == compute_dtype,
-            "float patch_embed_mmt4d requires FP16 or FP32 packed weight and matching output dtype");
-    const ::pir::Type x_dtype = x_type.dtype();
-    require(x_dtype == compute_dtype || x_dtype.isa<::pir::UInt8Type>() ||
-                (x_dtype.isa<::pir::Float32Type>() && compute_dtype.isa<::pir::Float16Type>()),
-            "unsupported input x dtype for patch_embed_mmt4d");
-    require(b_type.dtype().isa<::pir::Float32Type>() && b_type.dims().size() == 1 && b_type.dims()[0] == oc,
-            "prepared bias must be 1D FP32 vector of length Cout");
+    const ::pir::Type x_dtype       = x_type.dtype();
+
+    const auto is_scalar_tensor = [](const ::pir::DenseTensorType & t) {
+        const auto d = ::common::vectorize(t.dims());
+        return d.empty() || (d.size() == 1 && d[0] == 1);
+    };
+    const auto is_channel_vec = [&](const ::pir::DenseTensorType & t) {
+        const auto d = ::common::vectorize(t.dims());
+        int64_t    p = 1;
+        for (int64_t v : d) {
+            if (v <= 0) {
+                return false;
+            }
+            p = patch_embed_detail::CheckedMul(p, v, kPrefix, "channel parameter size overflows");
+        }
+        return p == oc || p == padded_channels;
+    };
+
+    if (precision == "float") {
+        require(patch_embed_detail::IsFloatOrHalf(compute_dtype) && out_dtype == compute_dtype,
+                "float patch_embed_mmt4d requires FP16 or FP32 packed weight and matching output dtype");
+        require(x_dtype == compute_dtype || x_dtype.isa<::pir::UInt8Type>() ||
+                    (x_dtype.isa<::pir::Float32Type>() && compute_dtype.isa<::pir::Float16Type>()),
+                "unsupported input x dtype for float patch_embed_mmt4d");
+        require(b_type.dtype().isa<::pir::Float32Type>() && b_type.dims().size() == 1 && b_type.dims()[0] == oc,
+                "prepared bias must be 1D FP32 vector of length Cout");
+        for (size_t slot = 6; slot < 11U; ++slot) {
+            require(!inputs[slot], "float patch_embed_mmt4d must have null quantization slots 6..10");
+        }
+    } else {
+        require(compute_dtype.isa<::pir::Int8Type>(), "int8 patch_embed_mmt4d requires INT8 packed weight");
+        require(!perm_inner, "int8 patch_embed_mmt4d requires perm_inner == false");
+        require(!has_lut, "int8 patch_embed_mmt4d does not support float norm_lut");
+        require(x_dtype.isa<::pir::Int8Type>() || x_dtype.isa<::pir::Float32Type>() || x_dtype.isa<::pir::Float16Type>(),
+                "int8 patch_embed_mmt4d requires INT8, FLOAT32 or FLOAT16 input x");
+        require(out_dtype.isa<::pir::Int8Type>() || patch_embed_detail::IsFloatOrHalf(out_dtype),
+                "int8 patch_embed_mmt4d requires INT8, FP16 or FP32 output");
+
+        const bool is_dequant = out_dtype.isa<::pir::Float16Type>() || out_dtype.isa<::pir::Float32Type>();
+        const bool hp_requant = (epilogue & SpineEpilogue::kHpRequant) != 0;
+        const bool hp_dequant = (epilogue & SpineEpilogue::kHpDequant) != 0;
+        const bool hp_bias    = (epilogue & SpineEpilogue::kHpAddBias) != 0;
+        const bool requant    = (epilogue & SpineEpilogue::kRequant) != 0;
+        const bool dequant    = (epilogue & SpineEpilogue::kDequant) != 0;
+        const bool add_bias   = (epilogue & SpineEpilogue::kAddBias) != 0;
+        const bool is_hp      = hp_requant || hp_dequant;
+
+        if (is_dequant) {
+            require((is_hp ? (hp_dequant && hp_bias && !hp_requant && !requant && !dequant && !add_bias)
+                           : (dequant && add_bias && !hp_bias && !hp_requant && !hp_dequant && !requant)),
+                    "real-output int8 patch_embed_mmt4d requires DEQUANT or HP_DEQUANT epilogue");
+        } else {
+            require(!has_residual, "int8-output patch_embed_mmt4d does not support fused residual");
+            require((is_hp ? (hp_requant && hp_bias && !hp_dequant && !requant && !dequant && !add_bias)
+                           : (requant && add_bias && !hp_bias && !hp_requant && !hp_dequant && !dequant)),
+                    "int8-output patch_embed_mmt4d requires REQUANT or HP_REQUANT epilogue");
+        }
+
+        const bool bias_dtype_ok =
+            is_hp ? b_type.dtype().isa<::pir::Float16Type>() : b_type.dtype().isa<::pir::Float32Type>();
+        require(bias_dtype_ok && is_channel_vec(b_type),
+                "int8 patch_embed_mmt4d prepared bias dtype/length mismatch");
+
+        const auto s_type = inputs[6].dyn_cast<::pir::DenseTensorType>();
+        require(static_cast<bool>(s_type) &&
+                    (is_hp ? s_type.dtype().isa<::pir::Float16Type>() : s_type.dtype().isa<::pir::Float32Type>()) &&
+                    is_channel_vec(s_type),
+                "int8 patch_embed_mmt4d requires prepared quant_scale (FP16 for HP, FP32 otherwise)");
+
+        if (is_hp) {
+            require(!inputs[7] && !inputs[8],
+                    "HP int8 patch_embed_mmt4d must have null quant_correction and quant_out_zp");
+        } else {
+            const auto c_type = inputs[7].dyn_cast<::pir::DenseTensorType>();
+            require(static_cast<bool>(c_type) && c_type.dtype().isa<::pir::Int32Type>() && is_channel_vec(c_type),
+                    "ordinary int8 patch_embed_mmt4d requires INT32 quant_correction");
+            if (is_dequant) {
+                require(!inputs[8], "dequant int8 patch_embed_mmt4d must have null quant_out_zp");
+            } else {
+                const auto oz_type = inputs[8].dyn_cast<::pir::DenseTensorType>();
+                require(static_cast<bool>(oz_type) && oz_type.dtype().isa<::pir::Int8Type>() &&
+                            is_scalar_tensor(oz_type),
+                        "ordinary requant int8 patch_embed_mmt4d requires scalar INT8 quant_out_zp");
+            }
+        }
+
+        const bool fused_input_quant = !x_dtype.isa<::pir::Int8Type>();
+        if (fused_input_quant) {
+            const auto xs_type = inputs[9].dyn_cast<::pir::DenseTensorType>();
+            const auto xz_type = inputs[10].dyn_cast<::pir::DenseTensorType>();
+            require(static_cast<bool>(xs_type) && xs_type.dtype().isa<::pir::Float32Type>() &&
+                        is_scalar_tensor(xs_type) && static_cast<bool>(xz_type) &&
+                        xz_type.dtype().isa<::pir::Int8Type>() && is_scalar_tensor(xz_type),
+                    "fused-quant int8 patch_embed_mmt4d requires scalar FP32 x_scale and INT8 x_zp");
+        } else {
+            require(!inputs[9] && !inputs[10], "direct int8-input patch_embed_mmt4d must have null x_scale/x_zp");
+        }
+    }
+
     require(p_type.dtype() == compute_dtype && p_type.dims().size() == 1 && p_type.dims()[0] >= 1,
             "pad must be a non-empty 1D tensor of compute_dtype");
 

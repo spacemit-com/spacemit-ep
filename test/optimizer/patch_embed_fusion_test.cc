@@ -380,15 +380,15 @@ TEST(PatchEmbedFusion, Pattern1NegativeControlsDoNotFuse) {
         EXPECT_TRUE(FindOps(*imported.program, "pd_op.patch_embed").empty());
     }
 
-    // 4. Static INT8 QDQ Conv2d stays untouched in Stage 1.
+    // 4. Static INT8 QDQ Conv2d with non-zero weight zero-point MUST NOT fuse.
     {
-        SpineGraphTestBuilder b("int8_conv");
+        SpineGraphTestBuilder b("int8_conv_nonzero_wzp");
         InitializerData       data;
         b.AddInput("x", { 1, 32, 32, 3 }, core::dtype::kInt8);
         b.AddInitializer("w", { 16, 3, 4, 4 }, core::dtype::kInt8);
         data["w"] = Bytes(std::vector<int8_t>(16 * 3 * 4 * 4, 1));
         AddEncoding(b, data, "x", 0.05f, 0, {});
-        AddEncoding(b, data, "w", 0.05f, 0, {});
+        AddEncoding(b, data, "w", 0.05f, 3, {});
         AddEncoding(b, data, "y", 0.1f, 0, {});
         b.AddTensor("xdq", { 1, 32, 32, 3 }, core::dtype::kFloat32);
         b.AddTensor("wdq", { 16, 3, 4, 4 }, core::dtype::kFloat32);
@@ -439,7 +439,7 @@ TEST(PatchEmbedFusion, Pattern2MiniCpmDynamicLutAndResidualFusion) {
         ASSERT_EQ(pe_ops.size(), 1U);
         EXPECT_TRUE(ReadBoolAttr(pe_ops[0], "has_lut"));
         EXPECT_TRUE(ReadBoolAttr(pe_ops[0], "has_residual"));
-        EXPECT_EQ(pe_ops[0]->num_operands(), 6U);
+        EXPECT_EQ(pe_ops[0]->num_operands(), 11U);
         EXPECT_TRUE(opt.Forward("pd_op.add").empty());
         EXPECT_EQ(opt.Prepared("pd_op.conv2d_mmt4d_pack_weight").size(), 1U);
         opt.ExpectInitIndependentOfInputs();
@@ -592,10 +592,13 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
         EXPECT_EQ(res.out_dims, (std::vector<int64_t>{ 1, 8, 16 }));
     }
 
-    // 7. PatchEmbedMmt4d rejects FP16 prepared bias and mismatched 6-slot flags,
-    // and generated PatchEmbedMmt4dOp builder works across all 4 (lut, residual) combinations.
+    // 7. PatchEmbedMmt4d rejects FP16 prepared bias on float, mismatched 11-slot flags,
+    // and invalid INT8 epilogue/slot combinations; generated PatchEmbedMmt4dOp builder
+    // works across all 4 float (lut, residual) combinations and INT8 HP/ordinary modes.
     {
-        auto mmt_attrs = [&](bool has_lut, bool has_res) {
+        const auto i8        = pir::Int8Type::get(ctx);
+        auto       mmt_attrs = [&](bool has_lut, bool has_res, const std::string & prec = "float", int64_t ep = 136,
+                             phi::DataType od = phi::DataType::UNDEFINED) {
             pir::AttributeMap a;
             a["logical_weight_shape"] = mk_arr({ 16, 3, 4, 4 });
             a["merge_factors"]        = mk_arr({});
@@ -603,18 +606,21 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
             a["output_format"]        = pir::StrAttribute::get(ctx, "NLC");
             a["mb"]                   = pir::Int64Attribute::get(ctx, 16);
             a["nb"]                   = pir::Int64Attribute::get(ctx, 32);
-            a["kb"]                   = pir::Int64Attribute::get(ctx, 8);
+            a["kb"]                   = pir::Int64Attribute::get(ctx, prec == "int8" ? 16 : 8);
             a["perm_inner"]           = pir::BoolAttribute::get(ctx, false);
-            a["epilogue"]             = pir::Int64Attribute::get(ctx, 136);
-            a["precision"]            = pir::StrAttribute::get(ctx, "float");
+            a["epilogue"]             = pir::Int64Attribute::get(ctx, ep);
+            a["precision"]            = pir::StrAttribute::get(ctx, prec);
             a["has_lut"]              = pir::BoolAttribute::get(ctx, has_lut);
             a["has_residual"]         = pir::BoolAttribute::get(ctx, has_res);
+            if (od != phi::DataType::UNDEFINED) {
+                a["out_dtype"] = paddle::dialect::DataTypeAttribute::get(ctx, od);
+            }
             return a;
         };
 
-        // FP16 prepared bias must be rejected.
+        // FP16 prepared bias must be rejected for float precision.
         {
-            std::vector<pir::Type> ins(6);
+            std::vector<pir::Type> ins(11);
             ins[0] = mk(f16, { 1, 8, 8, 3 });
             ins[1] = mk(f16, { 1, 1, 6, 32, 8 });
             ins[2] = mk(f16, { 16 });  // invalid: prepared bias must be FP32
@@ -624,7 +630,7 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
 
         // Residual-only must occupy slot 5, never slot 4.
         {
-            std::vector<pir::Type> ins(6);
+            std::vector<pir::Type> ins(11);
             ins[0] = mk(f16, { 1, 8, 8, 3 });
             ins[1] = mk(f16, { 1, 1, 6, 32, 8 });
             ins[2] = mk(f32, { 16 });
@@ -633,7 +639,76 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
             EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(ins, mmt_attrs(false, true), true), std::exception);
         }
 
-        // Build all 4 combinations with generated PatchEmbedMmt4dOp builder.
+        // INT8 schema negative checks: temporal_repeat > 1 on patch_embed, missing x_scale on f32 x,
+        // has_residual on int8 output, and mismatched HP/non-HP bias/scale dtypes.
+        {
+            auto attrs               = base_attrs();
+            attrs["precision"]       = pir::StrAttribute::get(ctx, "int8");
+            attrs["temporal_repeat"] = pir::Int64Attribute::get(ctx, 2);
+            attrs["weight_format"]   = pir::StrAttribute::get(ctx, "OITHW");
+            std::vector<pir::Type> ins(10);
+            ins[0] = mk(i8, { 1, 8, 8, 3 });
+            ins[1] = mk(i8, { 16, 3, 2, 4, 4 });
+            ins[3] = mk(f32, { 1 });
+            ins[4] = mk(i8, { 1 });
+            ins[5] = mk(f32, { 16 });
+            ins[6] = mk(i8, { 16 });
+            ins[7] = mk(f32, { 1 });
+            ins[8] = mk(i8, { 1 });
+            EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, attrs, true), std::exception);
+        }
+        {
+            // Ordinary INT8 requant with FP32 x but missing x_scale/x_zp MUST throw.
+            const int64_t ep_req =
+                paddle::dialect::SpineEpilogue::kAddBiasRelu | paddle::dialect::SpineEpilogue::kRequant;
+            std::vector<pir::Type> ins(11);
+            ins[0] = mk(f32, { 1, 8, 8, 3 });
+            ins[1] = mk(i8, { 1, 1, 3, 32, 16 });
+            ins[2] = mk(f32, { 16 });
+            ins[3] = mk(i8, { 48 });
+            ins[6] = mk(f32, { 16 });
+            ins[7] = mk(pir::Int32Type::get(ctx), { 1, 32 });
+            ins[8] = mk(i8, { 1 });
+            EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(
+                             ins, mmt_attrs(false, false, "int8", ep_req, phi::DataType::INT8), true),
+                         std::exception);
+
+            // Adding scalar x_scale & x_zp makes it valid.
+            ins[9]         = mk(f32, { 1 });
+            ins[10]        = mk(i8, { 1 });
+            const auto res = paddle::dialect::ValidatePatchEmbedMmt4d(
+                ins, mmt_attrs(false, false, "int8", ep_req, phi::DataType::INT8), true);
+            EXPECT_EQ(res.out_dims, (std::vector<int64_t>{ 1, 4, 16 }));
+            EXPECT_TRUE(res.out_dtype.isa<pir::Int8Type>());
+
+            // INT8 output with has_residual=true MUST throw.
+            ins[5] = mk(i8, { 1, 4, 16 });
+            EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(
+                             ins, mmt_attrs(false, true, "int8", ep_req, phi::DataType::INT8), true),
+                         std::exception);
+        }
+        {
+            // HP INT8 dequant with FP16 bias & scale and null corr/out_zp succeeds; adding corr throws.
+            const int64_t ep_hp_deq = paddle::dialect::SpineEpilogue::kHpDequant |
+                                      paddle::dialect::SpineEpilogue::kHpAddBias |
+                                      paddle::dialect::SpineEpilogue::kRelu;
+            std::vector<pir::Type> ins(11);
+            ins[0]         = mk(i8, { 1, 8, 8, 3 });
+            ins[1]         = mk(i8, { 1, 1, 3, 32, 16 });
+            ins[2]         = mk(f16, { 16 });
+            ins[3]         = mk(i8, { 48 });
+            ins[6]         = mk(f16, { 16 });
+            const auto res = paddle::dialect::ValidatePatchEmbedMmt4d(
+                ins, mmt_attrs(false, false, "int8", ep_hp_deq, phi::DataType::FLOAT32), true);
+            EXPECT_TRUE(res.out_dtype.isa<pir::Float32Type>());
+
+            ins[7] = mk(pir::Int32Type::get(ctx), { 1, 32 });
+            EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(
+                             ins, mmt_attrs(false, false, "int8", ep_hp_deq, phi::DataType::FLOAT32), true),
+                         std::exception);
+        }
+
+        // Build all 4 combinations with generated PatchEmbedMmt4dOp builder (11 fixed slots).
         paddle::dialect::RegisterOperatorDialect();
         for (bool has_lut : { false, true }) {
             for (bool has_res : { false, true }) {
@@ -646,10 +721,11 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
                 pir::Value   lut = has_lut ? prog.block()->AddArg(mk(f16, { 1, 256 })) : pir::Value{};
                 pir::Value   res = has_res ? prog.block()->AddArg(mk(f16, { 1, 4, 16 })) : pir::Value{};
                 auto         op  = builder.Build<paddle::dialect::PatchEmbedMmt4dOp>(
-                    x, w, b, p, lut, res, std::vector<int64_t>{ 16, 3, 4, 4 }, std::vector<int64_t>{},
-                    std::string("NHWC"), std::string("NLC"), int64_t(16), int64_t(32), int64_t(8), false, int64_t(136),
-                    std::string("float"), has_lut, has_res, phi::DataType::FLOAT16);
-                EXPECT_EQ(op->num_operands(), 6U);
+                    x, w, b, p, lut, res, pir::Value{}, pir::Value{}, pir::Value{}, pir::Value{}, pir::Value{},
+                    std::vector<int64_t>{ 16, 3, 4, 4 }, std::vector<int64_t>{}, std::string("NHWC"),
+                    std::string("NLC"), int64_t(16), int64_t(32), int64_t(8), false, int64_t(136), std::string("float"),
+                    has_lut, has_res, phi::DataType::FLOAT16);
+                EXPECT_EQ(op->num_operands(), 11U);
                 EXPECT_EQ(static_cast<bool>(op->operand_source(4)), has_lut);
                 EXPECT_EQ(static_cast<bool>(op->operand_source(5)), has_res);
                 EXPECT_EQ(pir::ValueDims(op.result(0)), (std::vector<int64_t>{ 1, 4, 16 }));
@@ -773,6 +849,219 @@ TEST(PatchEmbedFusion, CodexCounterexamplesAndGeneralizations) {
         EXPECT_NEAR(lut[0 * 256 + 120], 0.0, 1e-3);
         EXPECT_NEAR(lut[1 * 256 + 189], 1.0, 1e-3);
         EXPECT_NEAR(lut[2 * 256 + 66], -1.0, 1e-3);
+    }
+}
+
+TEST(PatchEmbedFusion, Int8VitRequantSwinDequantHpAndNegativeControls) {
+    auto add_f32_scalar = [](SpineGraphTestBuilder & b, InitializerData & d, const std::string & name, float v) {
+        b.AddInitializer(name, { 1 }, core::dtype::kFloat32);
+        d[name] = FloatBytes(core::dtype::kFloat32, { v });
+    };
+    auto add_i8_scalar = [](SpineGraphTestBuilder & b, InitializerData & d, const std::string & name, int8_t v) {
+        b.AddInitializer(name, { 1 }, core::dtype::kInt8);
+        d[name] = { static_cast<uint8_t>(v) };
+    };
+    auto add_i8_vec = [](SpineGraphTestBuilder & b, InitializerData & d, const std::string & name,
+                         const SpineDims & shape, int8_t val) {
+        b.AddInitializer(name, shape, core::dtype::kInt8);
+        int64_t n = 1;
+        for (int64_t s : shape) {
+            n *= s;
+        }
+        d[name] = std::vector<uint8_t>(static_cast<size_t>(n), static_cast<uint8_t>(val));
+    };
+
+    // 1. ViT-style INT8 Requant: Q(f32->i8) -> DQ -> Transpose[0,2,3,1] -> Conv(16x16 s16) -> Q -> Reshape([1,16,32]).
+    {
+        auto make_vit_int8 = [&](float w_scale_val) {
+            SpineGraphTestBuilder b("vit_int8");
+            InitializerData       data;
+            constexpr int64_t     kOc = 32;
+            b.AddInput("x", { 1, 3, 64, 64 }, core::dtype::kFloat32);
+            add_f32_scalar(b, data, "xs", 0.02f);
+            add_i8_scalar(b, data, "xz", -12);
+            add_i8_vec(b, data, "w_q", { kOc, 3, 16, 16 }, 3);
+            b.AddInitializer("ws", { kOc }, core::dtype::kFloat32);
+            data["ws"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(kOc, w_scale_val));
+            add_i8_vec(b, data, "wz", { kOc }, 0);
+            b.AddInitializer("bias", { kOc }, core::dtype::kFloat32);
+            data["bias"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(kOc, 0.1f));
+            add_f32_scalar(b, data, "os", 0.05f);
+            add_i8_scalar(b, data, "oz", 7);
+            AddI64Init(b, data, "rshape", { 1, 16, kOc });
+
+            b.AddTensor("xq", { 1, 3, 64, 64 }, core::dtype::kInt8);
+            b.AddTensor("xdq", { 1, 3, 64, 64 }, core::dtype::kFloat32);
+            b.AddTensor("xt", { 1, 64, 64, 3 }, core::dtype::kFloat32);
+            b.AddTensor("wdq", { kOc, 3, 16, 16 }, core::dtype::kFloat32);
+            b.AddTensor("c_out", { 1, 4, 4, kOc }, core::dtype::kFloat32);
+            b.AddTensor("c_q", { 1, 4, 4, kOc }, core::dtype::kInt8);
+            b.AddOutput("y", { 1, 16, kOc }, core::dtype::kInt8);
+
+            b.AddNode("q_in", "QuantizeLinear", { "x", "xs", "xz" }, { "xq" });
+            b.AddNode("dq_in", "DequantizeLinear", { "xq", "xs", "xz" }, { "xdq" });
+            b.AddNode("t_in", "Transpose", { "xdq" }, { "xt" }).AddAttribute("perm", SpineDims{ 0, 2, 3, 1 });
+            b.AddNode("dq_w", "DequantizeLinear", { "w_q", "ws", "wz" }, { "wdq" }).AddAttribute("axis", 0);
+            auto & conv     = b.AddNode("conv", "Conv", { "xt", "wdq", "bias" }, { "c_out" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            conv.AddAttribute("kernel_shape", SpineDims{ 16, 16 });
+            conv.AddAttribute("strides", SpineDims{ 16, 16 });
+            b.AddNode("q_out", "QuantizeLinear", { "c_out", "os", "oz" }, { "c_q" });
+            b.AddNode("rs", "Reshape", { "c_q", "rshape" }, { "y" });
+            return std::make_pair(b.Build(), std::move(data));
+        };
+
+        // Frontend fusion absorbs Q + Transpose + Conv + Reshape into 1 INT8 PatchEmbed with FP32 x.
+        {
+            auto [g, d]   = make_vit_int8(0.01f);
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*g, d);
+            cinn::tile_compiler::RunPassesFrontendCommon(imported, cinn::tile_compiler::DefaultFrontendOptions(1));
+            const auto pe_ops = FindOps(*imported.program, "pd_op.patch_embed");
+            ASSERT_EQ(pe_ops.size(), 1U);
+            EXPECT_EQ(ReadStrAttr(pe_ops[0], "precision"), "int8");
+            EXPECT_EQ(ReadStrAttr(pe_ops[0], "data_format"), "NCHW");
+            EXPECT_EQ(ReadStrAttr(pe_ops[0], "output_format"), "NLC");
+            EXPECT_TRUE(pir::ValueDtype(pe_ops[0]->operand_source(0)).isa<pir::Float32Type>());
+            EXPECT_TRUE(pir::ValueDtype(pe_ops[0]->result(0)).isa<pir::Int8Type>());
+            EXPECT_TRUE(FindOps(*imported.program, "pd_op.quantize_linear").empty());
+            EXPECT_TRUE(FindOps(*imported.program, "pd_op.transpose").empty());
+            EXPECT_TRUE(FindOps(*imported.program, "pd_op.conv2d").empty());
+        }
+
+        // Full Default specialization lowers to 11-slot patch_embed_mmt4d with K3 HP 32x32x16 when scale is HP-safe
+        // (0.02 * 0.01 / 0.05 = 0.004 in [2^-8, 65504/(127^2*768)=0.00529]).
+        {
+            auto [g, d] = make_vit_int8(0.01f);
+            OptimizedGraph opt(std::move(g), d, /*default_consumer=*/true);
+            const auto     pe_ops = opt.Forward("pd_op.patch_embed_mmt4d");
+            ASSERT_EQ(pe_ops.size(), 1U);
+            EXPECT_EQ(pe_ops[0]->num_operands(), 11U);
+            EXPECT_EQ(ReadStrAttr(pe_ops[0], "precision"), "int8");
+            EXPECT_EQ(ReadStrAttr(pe_ops[0], "data_format"), "NCHW");
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(6)));   // quant_scale
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(9)));   // x_scale
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(10)));  // x_zp
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("mb").data(), 32);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("nb").data(), 32);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("kb").data(), 16);
+            EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(7)));  // HP folds correction into bias
+            EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(8)));  // HP folds out_zp into bias
+            EXPECT_FALSE(opt.Prepared("pd_op.colsum_colscale_hp").empty());
+            EXPECT_FALSE(opt.Prepared("pd_op.matmul_mmt4d_pack_weight").empty());
+        }
+
+        // Unsafe requant scale (0.02 * 0.015 / 0.05 = 0.006 > 0.00529) safely falls back to 16x32x16 ordinary INT8.
+        {
+            auto [g, d] = make_vit_int8(0.015f);
+            OptimizedGraph opt(std::move(g), d, /*default_consumer=*/true);
+            const auto     pe_ops = opt.Forward("pd_op.patch_embed_mmt4d");
+            ASSERT_EQ(pe_ops.size(), 1U);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("mb").data(), 16);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("nb").data(), 32);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("kb").data(), 16);
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(7)));  // quant_correction
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(8)));  // quant_out_zp
+            EXPECT_FALSE(opt.Prepared("pd_op.col_sum").empty());
+            EXPECT_FALSE(opt.Prepared("pd_op.col_scale").empty());
+        }
+
+        // TileCompiler keeps INT8 Conv unfused.
+        {
+            auto [g, d]   = make_vit_int8(0.01f);
+            auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*g, d);
+            cinn::tile_compiler::RunPassesFrontendCommon(imported, cinn::tile_compiler::TileFrontendOptions(1));
+            EXPECT_TRUE(FindOps(*imported.program, "pd_op.patch_embed").empty());
+        }
+    }
+
+    // 2. Swin-style INT8 Real-Output Dequant (Transpose -> Q order) + trailing float Residual Add.
+    {
+        SpineGraphTestBuilder b("swin_int8_dequant_add");
+        InitializerData       data;
+        constexpr int64_t     kOc = 32;
+        b.AddInput("x", { 1, 3, 16, 16 }, core::dtype::kFloat32);
+        b.AddInput("pos", { 1, 16, kOc }, core::dtype::kFloat32);
+        add_f32_scalar(b, data, "xs", 0.03f);
+        add_i8_scalar(b, data, "xz", 5);
+        add_i8_vec(b, data, "w_q", { kOc, 3, 4, 4 }, 2);
+        b.AddInitializer("ws", { kOc }, core::dtype::kFloat32);
+        data["ws"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(kOc, 0.02f));
+        add_i8_vec(b, data, "wz", { kOc }, 0);
+        b.AddInitializer("bias", { kOc }, core::dtype::kFloat32);
+        data["bias"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(kOc, 0.05f));
+        AddI64Init(b, data, "rshape", { 1, 16, kOc });
+
+        b.AddTensor("xt", { 1, 16, 16, 3 }, core::dtype::kFloat32);
+        b.AddTensor("xq", { 1, 16, 16, 3 }, core::dtype::kInt8);
+        b.AddTensor("xdq", { 1, 16, 16, 3 }, core::dtype::kFloat32);
+        b.AddTensor("wdq", { kOc, 3, 4, 4 }, core::dtype::kFloat32);
+        b.AddTensor("c_out", { 1, 4, 4, kOc }, core::dtype::kFloat32);
+        b.AddTensor("tok", { 1, 16, kOc }, core::dtype::kFloat32);
+        b.AddOutput("y", { 1, 16, kOc }, core::dtype::kFloat32);
+
+        b.AddNode("t_in", "Transpose", { "x" }, { "xt" }).AddAttribute("perm", SpineDims{ 0, 2, 3, 1 });
+        b.AddNode("q_in", "QuantizeLinear", { "xt", "xs", "xz" }, { "xq" });
+        b.AddNode("dq_in", "DequantizeLinear", { "xq", "xs", "xz" }, { "xdq" });
+        b.AddNode("dq_w", "DequantizeLinear", { "w_q", "ws", "wz" }, { "wdq" }).AddAttribute("axis", 0);
+        auto & conv     = b.AddNode("conv", "Conv", { "xdq", "wdq", "bias" }, { "c_out" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", SpineDims{ 4, 4 });
+        conv.AddAttribute("strides", SpineDims{ 4, 4 });
+        b.AddNode("rs", "Reshape", { "c_out", "rshape" }, { "tok" });
+        b.AddNode("add", "Add", { "tok", "pos" }, { "y" });
+
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        const auto     pe_ops = opt.Forward("pd_op.patch_embed_mmt4d");
+        ASSERT_EQ(pe_ops.size(), 1U);
+        EXPECT_EQ(ReadStrAttr(pe_ops[0], "precision"), "int8");
+        EXPECT_EQ(ReadStrAttr(pe_ops[0], "data_format"), "NCHW");
+        EXPECT_TRUE(pir::ValueDtype(pe_ops[0]->operand_source(0)).isa<pir::Float32Type>());
+        EXPECT_TRUE(pir::ValueDtype(pe_ops[0]->result(0)).isa<pir::Float32Type>());
+        EXPECT_TRUE(pe_ops[0]->attribute<pir::BoolAttribute>("has_residual").data());
+        EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(5)));
+        EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+    }
+
+    // 3. Negative control: mismatched Q scale vs Conv x_scale must NOT absorb QuantizeLinear,
+    // while still cleanly fusing Transpose + Conv into an i8-input PatchEmbed.
+    {
+        SpineGraphTestBuilder b("int8_mismatch_q");
+        InitializerData       data;
+        constexpr int64_t     kOc = 16;
+        b.AddInput("x", { 1, 3, 16, 16 }, core::dtype::kFloat32);
+        add_f32_scalar(b, data, "qs1", 0.02f);
+        add_f32_scalar(b, data, "qs2", 0.04f);
+        add_i8_scalar(b, data, "xz", 0);
+        add_i8_vec(b, data, "w_q", { kOc, 3, 4, 4 }, 1);
+        b.AddInitializer("ws", { kOc }, core::dtype::kFloat32);
+        data["ws"] = FloatBytes(core::dtype::kFloat32, std::vector<float>(kOc, 0.01f));
+        add_i8_vec(b, data, "wz", { kOc }, 0);
+        add_f32_scalar(b, data, "os", 0.05f);
+        add_i8_scalar(b, data, "oz", 0);
+
+        b.AddTensor("xq", { 1, 3, 16, 16 }, core::dtype::kInt8);
+        b.AddTensor("xdq", { 1, 3, 16, 16 }, core::dtype::kFloat32);
+        b.AddTensor("xt", { 1, 16, 16, 3 }, core::dtype::kFloat32);
+        b.AddTensor("wdq", { kOc, 3, 4, 4 }, core::dtype::kFloat32);
+        b.AddTensor("c_out", { 1, 4, 4, kOc }, core::dtype::kFloat32);
+        b.AddOutput("y", { 1, 4, 4, kOc }, core::dtype::kInt8);
+
+        b.AddNode("q_in", "QuantizeLinear", { "x", "qs1", "xz" }, { "xq" });
+        b.AddNode("dq_in", "DequantizeLinear", { "xq", "qs2", "xz" }, { "xdq" });
+        b.AddNode("t_in", "Transpose", { "xdq" }, { "xt" }).AddAttribute("perm", SpineDims{ 0, 2, 3, 1 });
+        b.AddNode("dq_w", "DequantizeLinear", { "w_q", "ws", "wz" }, { "wdq" }).AddAttribute("axis", 0);
+        auto & conv     = b.AddNode("conv", "Conv", { "xt", "wdq" }, { "c_out" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("kernel_shape", SpineDims{ 4, 4 });
+        conv.AddAttribute("strides", SpineDims{ 4, 4 });
+        b.AddNode("q_out", "QuantizeLinear", { "c_out", "os", "oz" }, { "y" });
+
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*b.Build(), data);
+        cinn::tile_compiler::RunPassesFrontendCommon(imported, cinn::tile_compiler::DefaultFrontendOptions(1));
+        const auto pe_ops = FindOps(*imported.program, "pd_op.patch_embed");
+        ASSERT_EQ(pe_ops.size(), 1U);
+        EXPECT_TRUE(pir::ValueDtype(pe_ops[0]->operand_source(0)).isa<pir::Int8Type>());
+        EXPECT_EQ(FindOps(*imported.program, "pd_op.quantize_linear").size(), 1U);
     }
 }
 

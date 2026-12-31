@@ -384,7 +384,7 @@ inline const PdOpSchema& GetPdOpSchema(std::string_view op_name) {
       {"precision", Kind::kString},
       {"out_dtype", Kind::kDataType},
     }},
-    {"pd_op.patch_embed_mmt4d", 6, {
+    {"pd_op.patch_embed_mmt4d", 11, {
       {"logical_weight_shape", Kind::kInt64Array},
       {"merge_factors", Kind::kInt64Array},
       {"data_format", Kind::kString},

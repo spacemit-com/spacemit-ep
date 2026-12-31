@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <array>
+#include <cmath>
 
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_compute_algorithm_common.h"
@@ -12,6 +13,8 @@ namespace {
 
 namespace pe = mlir::speir::speoperator::patch_embed_detail;
 using detail::Multiply;
+
+constexpr size_t kPatchEmbedMmt4dPirSlots = 11U;
 
 bool ExactSameInPlaceLayout(const TensorLayout & a, const TensorLayout & b) {
     if (a.shape != b.shape || a.element_bytes != b.element_bytes || a.strides.size() != b.strides.size()) {
@@ -33,7 +36,7 @@ pe::Attributes ParseAttributes(const OperatorItem & item) {
     const auto     of        = item.GetStringAttribute("output_format", "NLC");
     const auto     prec      = item.GetStringAttribute("precision", "float");
 
-    SPINE_EXPECT(prec == "float", "Stage-1 Default patch_embed_mmt4d supports precision==float only");
+    SPINE_EXPECT(prec == "float" || prec == "int8", "Default patch_embed_mmt4d supports float and int8 only");
     SPINE_EXPECT(
         logical_w.size() == 4 && logical_w[0] > 0 && logical_w[1] > 0 && logical_w[2] >= 1 && logical_w[3] >= 1,
         "patch_embed_mmt4d invalid logical_weight_shape");
@@ -79,6 +82,22 @@ pe::Attributes ParseAttributes(const OperatorItem & item) {
     return a;
 }
 
+void ValidatePirSlots(const OperatorItem &                 item,
+                      const std::vector<SpineTensorInfo> & inputs,
+                      const pe::Selection &                selection) {
+    const auto & cur               = selection.attributes;
+    const bool   fused_input_quant = selection.is_int8 && inputs.size() > 0 && inputs[0].dtype != core::dtype::kInt8;
+    const bool   expect_scale      = selection.is_int8;
+    const bool   expect_corr       = selection.is_int8 && !selection.is_hp;
+    const bool   expect_out_zp     = selection.is_int8 && !selection.is_hp && !selection.is_dequant;
+    SPINE_EXPECT(
+        inputs.size() == kPatchEmbedMmt4dPirSlots && item.HasInput(0) && item.HasInput(1) && item.HasInput(2) &&
+            item.HasInput(3) && item.HasInput(4) == cur.has_lut && item.HasInput(5) == cur.has_residual &&
+            item.HasInput(6) == expect_scale && item.HasInput(7) == expect_corr && item.HasInput(8) == expect_out_zp &&
+            item.HasInput(9) == fused_input_quant && item.HasInput(10) == fused_input_quant,
+        "patch_embed_mmt4d requires 11 fixed positional slots matching precision/epilogue/has_lut/has_residual");
+}
+
 DLTensor MakeDescriptor(const SpineTensorInfo & info,
                         std::vector<int64_t> *  shape_buf,
                         std::vector<int64_t> *  stride_buf) {
@@ -105,12 +124,14 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
                             const SpineTensorInfo &              output,
                             const NativeKernelOptions &          options) {
         const auto attrs = ParseAttributes(item);
-        SPINE_EXPECT(inputs.size() == 6U && item.HasInput(0) && item.HasInput(1) && item.HasInput(2) &&
-                         item.HasInput(3) && item.HasInput(4) == attrs.has_lut &&
-                         item.HasInput(5) == attrs.has_residual,
-                     "patch_embed_mmt4d requires 6 fixed positional slots matching has_lut/has_residual");
+        SPINE_EXPECT(inputs.size() == kPatchEmbedMmt4dPirSlots && item.HasInput(0) && item.HasInput(1),
+                     "patch_embed_mmt4d requires 11 fixed positional slots");
+        const bool prec_is_int8 = (item.GetStringAttribute("precision", "float") == "int8");
+        SPINE_EXPECT(prec_is_int8 == (inputs[1].dtype == core::dtype::kInt8),
+                     "patch_embed_mmt4d precision attribute disagrees with packed weight dtype");
         const char * err = pe::Select(attrs, inputs[1].dtype, output.dtype, options.arch, &selection_);
         SPINE_EXPECT(err == nullptr, "{}", err);
+        ValidatePirSlots(item, inputs, selection_);
     }
 
     std::string_view Name() const override {
@@ -124,33 +145,32 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
                     const SpineTensorInfo &              output,
                     const NativeKernelOptions &          options) override {
         detail::ValidateOptions(options);
-        const auto   next = ParseAttributes(item);
-        const auto & cur  = selection_.attributes;
-        SPINE_EXPECT(next.ph == cur.ph && next.pw == cur.pw && next.ic == cur.ic && next.oc == cur.oc &&
-                         next.mb == cur.mb && next.nb == cur.nb && next.kb == cur.kb &&
-                         next.perm_inner == cur.perm_inner && next.nhwc == cur.nhwc && next.has_lut == cur.has_lut &&
-                         next.has_residual == cur.has_residual && next.epilogue == cur.epilogue &&
-                         next.output_kind == cur.output_kind && next.merge_depth == cur.merge_depth,
+        const auto   next         = ParseAttributes(item);
+        const auto & cur          = selection_.attributes;
+        const bool   prec_is_int8 = (item.GetStringAttribute("precision", "float") == "int8");
+        SPINE_EXPECT(prec_is_int8 == selection_.is_int8 && next.ph == cur.ph && next.pw == cur.pw &&
+                         next.ic == cur.ic && next.oc == cur.oc && next.mb == cur.mb && next.nb == cur.nb &&
+                         next.kb == cur.kb && next.perm_inner == cur.perm_inner && next.nhwc == cur.nhwc &&
+                         next.has_lut == cur.has_lut && next.has_residual == cur.has_residual &&
+                         next.epilogue == cur.epilogue && next.output_kind == cur.output_kind &&
+                         next.merge_depth == cur.merge_depth,
                      "patch_embed_mmt4d redispatch changes immutable selection");
         for (int64_t i = 0; i < cur.merge_depth; ++i) {
             SPINE_EXPECT(next.merge_h[i] == cur.merge_h[i] && next.merge_w[i] == cur.merge_w[i],
                          "patch_embed_mmt4d redispatch changes merge_factors");
         }
-        SPINE_EXPECT(inputs.size() == 6U && item.HasInput(0) && item.HasInput(1) && item.HasInput(2) &&
-                         item.HasInput(3) && item.HasInput(4) == cur.has_lut && item.HasInput(5) == cur.has_residual,
-                     "patch_embed_mmt4d redispatch operand slot mismatch");
+        ValidatePirSlots(item, inputs, selection_);
 
-        // Compact the 6 fixed PIR slots into the shared contrib_ops non-null ABI.
+        // Compact the 11 fixed PIR slots into the shared contrib_ops non-null ABI.
         active_pir_slots_.clear();
         active_pir_slots_.push_back(0);
         active_pir_slots_.push_back(1);
         active_pir_slots_.push_back(2);
         active_pir_slots_.push_back(3);
-        if (cur.has_lut) {
-            active_pir_slots_.push_back(4);
-        }
-        if (cur.has_residual) {
-            active_pir_slots_.push_back(5);
+        for (size_t slot = 4; slot < kPatchEmbedMmt4dPirSlots; ++slot) {
+            if (item.HasInput(slot)) {
+                active_pir_slots_.push_back(slot);
+            }
         }
 
         const size_t                      n_active = active_pir_slots_.size();
@@ -162,17 +182,15 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
             TensorBytes(inputs[pir_slot]);
             layouts_[k] = detail::Layout(inputs[pir_slot]);
             in_desc[k]  = MakeDescriptor(inputs[pir_slot], &in_shapes[k], &in_strides[k]);
+            if (pir_slot != 0 && pir_slot != 5) {
+                SPINE_EXPECT(layouts_[k].Compact(), "patch_embed_mmt4d prepared operand at slot {} must be compact",
+                             pir_slot);
+            }
         }
         TensorBytes(output);
         out_layout_ = detail::Layout(output);
         std::vector<int64_t> out_shape, out_stride;
         const DLTensor       out_desc = MakeDescriptor(output, &out_shape, &out_stride);
-
-        SPINE_EXPECT(layouts_[1].Compact() && layouts_[2].Compact() && layouts_[3].Compact(),
-                     "patch_embed_mmt4d prepared weight/bias/pad must be compact");
-        if (cur.has_lut) {
-            SPINE_EXPECT(layouts_[4].Compact(), "patch_embed_mmt4d norm_lut must be compact");
-        }
 
         const char * err = pe::BindPlan(selection_, in_desc.data(), static_cast<int64_t>(in_desc.size()), out_desc,
                                         options.workers, &prepared_, options.shared_mem_bytes);
@@ -188,23 +206,24 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
              spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         SPINE_EXPECT(worker_num == workers_, "patch_embed_mmt4d worker count mismatch");
-        SPINE_EXPECT(inputs.size() == 6U, "patch_embed_mmt4d expects 6 fixed PIR input slots");
+        SPINE_EXPECT(inputs.size() == kPatchEmbedMmt4dPirSlots, "patch_embed_mmt4d expects 11 fixed PIR input slots");
 
-        std::array<const DLTensor *, 6> compact_inputs{};
-        const size_t                    n_active = active_pir_slots_.size();
+        std::array<const DLTensor *, kPatchEmbedMmt4dPirSlots> compact_inputs{};
+        const size_t                                           n_active = active_pir_slots_.size();
         for (size_t k = 0; k < n_active; ++k) {
             const size_t pir_slot = active_pir_slots_[k];
             SPINE_EXPECT(inputs[pir_slot] != nullptr, "patch_embed_mmt4d missing active input tensor");
             compact_inputs[k] = inputs[pir_slot];
         }
 
+        const auto & ctx = prepared_.context;
         if (!bindings_validated_) {
             out_layout_.ValidateBase(outputs[0]->data);
             for (size_t k = 0; k < n_active; ++k) {
                 layouts_[k].ValidateBase(compact_inputs[k]->data);
                 const bool overlaps =
                     LayoutsOverlap(compact_inputs[k]->data, layouts_[k].span, outputs[0]->data, out_layout_.span);
-                if (static_cast<int64_t>(k) == prepared_.context.residual_slot) {
+                if (static_cast<int64_t>(k) == ctx.residual_slot) {
                     // Only permit disjoint buffers or an exact in-place alias
                     // (identical base pointer, shape, and non-singleton strides).
                     SPINE_EXPECT(!overlaps || (compact_inputs[k]->data == outputs[0]->data &&
@@ -214,11 +233,15 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
                     SPINE_EXPECT(!overlaps, "patch_embed_mmt4d output aliases input");
                 }
             }
+            if (ctx.fused_input_quant) {
+                const float x_scale = *static_cast<const float *>(compact_inputs[ctx.x_scale_slot]->data);
+                SPINE_EXPECT(std::isfinite(x_scale) && x_scale > 0.0f && std::isfinite(1.0f / x_scale),
+                             "patch_embed_mmt4d fused input quantization scale must be positive and finite");
+            }
         }
-        const auto   shared         = context ? context->shared_buffer() : spert::SharedBufferView{};
-        const auto   aligned        = mlir::speir::speoperator::workspace_detail::AlignView(shared);
-        const auto & ctx            = prepared_.context;
-        const bool   tcm_sufficient = !ctx.use_a_cache && ctx.stage_a_in_tcm && ctx.tcm_bytes > 0 &&
+        const auto shared         = context ? context->shared_buffer() : spert::SharedBufferView{};
+        const auto aligned        = mlir::speir::speoperator::workspace_detail::AlignView(shared);
+        const bool tcm_sufficient = !ctx.use_a_cache && ctx.stage_a_in_tcm && ctx.tcm_bytes > 0 &&
                                     aligned.data != nullptr && aligned.size >= ctx.tcm_bytes;
         const bool shared_ddr_sufficient =
             !ctx.use_a_cache && aligned.data != nullptr && aligned.size >= ctx.worker_bytes;

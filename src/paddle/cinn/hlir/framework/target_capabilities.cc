@@ -281,9 +281,9 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
         }
         tile.hp_epilogue = channels > 0 && channels <= kHpMaxInputChannels &&
                            (!dtype.isa<::pir::Int8Type>() || int8_hp_scale_safe);
-    } else if (op->name() == "pd_op.matmul" && dtype.isa<::pir::Int8Type>()) {
+    } else if ((op->name() == "pd_op.matmul" || is_patch_embed) && dtype.isa<::pir::Int8Type>()) {
         // The proof includes constant RHS and the output-specific scale bounds.
-        // MatMul uses logical K in the scale proof, not Conv's IC threshold.
+        // MatMul and PatchEmbed use logical K in the scale proof, not Conv's IC threshold.
         tile.hp_epilogue = int8_hp_scale_safe;
     }
     // Precision policy participates in blocking selection; changing only the

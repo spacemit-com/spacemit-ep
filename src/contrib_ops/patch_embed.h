@@ -47,6 +47,10 @@ struct Selection {
     Attributes attributes{};
     DLDataType compute_dtype{};
     DLDataType out_dtype{};
+    bool       is_int8{ false };
+    bool       is_hp{ false };
+    bool       is_dequant{ false };
+    bool       hp_bias{ false };
     bool       use_hw_tcm{ false };
     Kernels    kernels{};
 };
@@ -65,10 +69,20 @@ struct Context {
     DLDataType     x_dtype{};
     DLDataType     compute_dtype{};
     DLDataType     out_dtype{};
+    bool           is_int8{ false };
+    bool           is_hp{ false };
+    bool           is_dequant{ false };
+    bool           hp_bias{ false };
+    bool           fused_input_quant{ false };
     bool           use_hw_tcm{ false };
     bool           compact_io{ true };
     int64_t        compute_bytes{ 0 };
     int64_t        out_bytes{ 0 };
+    int64_t        bias_bytes_per_elem{ 4 };
+    int64_t        scale_bytes_per_elem{ 4 };
+    int64_t        bias_input_elems{ 0 };
+    int64_t        scale_input_elems{ 0 };
+    int64_t        corr_input_elems{ 0 };
     int64_t        batch{ 0 };
     int64_t        height{ 0 };
     int64_t        width{ 0 };
@@ -85,6 +99,11 @@ struct Context {
     int64_t        lut_rows{ 0 };
     int64_t        lut_slot{ -1 };
     int64_t        residual_slot{ -1 };
+    int64_t        quant_scale_slot{ -1 };
+    int64_t        quant_corr_slot{ -1 };
+    int64_t        quant_out_zp_slot{ -1 };
+    int64_t        x_scale_slot{ -1 };
+    int64_t        x_zp_slot{ -1 };
     int64_t        x_strides_bytes[4]{};
     TensorViewMeta out_view{};
     TensorViewMeta res_view{};
@@ -107,6 +126,8 @@ struct Context {
     size_t tcm_a_offset{ 0 };
     size_t tcm_a_raw_offset{ 0 };
     size_t tcm_bias_offset{ 0 };
+    size_t tcm_scale_offset{ 0 };
+    size_t tcm_corr_offset{ 0 };
     size_t tcm_lut_offset{ 0 };
     size_t tcm_bytes{ 0 };
 
@@ -114,6 +135,8 @@ struct Context {
     size_t ddr_a_offset{ 0 };
     size_t ddr_a_raw_offset{ 0 };
     size_t ddr_bias_offset{ 0 };
+    size_t ddr_scale_offset{ 0 };
+    size_t ddr_corr_offset{ 0 };
     size_t ddr_lut_offset{ 0 };
     size_t ddr_a_cache_offset{ 0 };
     size_t worker_bytes{ 0 };

@@ -368,9 +368,11 @@ class ConvAddFusionPass final : public ::pir::Pass {
             std::find(outputs.begin(), outputs.end(), result) != outputs.end()) {
             return false;
         }
-        const auto has_res = producer->attribute<::pir::BoolAttribute>("has_residual");
-        const auto prec    = producer->attribute<::pir::StrAttribute>("precision");
-        if ((has_res && has_res.data()) || (prec && prec.AsString() != "float")) {
+        const auto        has_res    = producer->attribute<::pir::BoolAttribute>("has_residual");
+        const auto        prec       = producer->attribute<::pir::StrAttribute>("precision");
+        const std::string prec_str   = prec ? prec.AsString() : "float";
+        const bool        is_int8    = (prec_str == "int8");
+        if ((has_res && has_res.data()) || (prec_str != "float" && !is_int8)) {
             return false;
         }
         const auto dtype = ::pir::ValueDtype(add->result(0));
@@ -387,15 +389,16 @@ class ConvAddFusionPass final : public ::pir::Pass {
         const bool    perm_inner = producer->attribute<::pir::BoolAttribute>("perm_inner") &&
                                 producer->attribute<::pir::BoolAttribute>("perm_inner").data();
         const int64_t epilogue = ::pir::IntAttr(producer, "epilogue");
-        const int     kind     = static_cast<int>(dtype.isa<::pir::Float16Type>() ? backends::SpeKernelDType::kFloat16 :
+        const int     out_kind = static_cast<int>(dtype.isa<::pir::Float16Type>() ? backends::SpeKernelDType::kFloat16 :
                                                                                     backends::SpeKernelDType::kFloat32);
-        if (!backends::SupportsSpeMmt4dAdd(caps_.KernelTarget(), kind, kind, mb, nb, kb, perm_inner, epilogue)) {
+        const int     in_kind  = is_int8 ? static_cast<int>(backends::SpeKernelDType::kInt8) : out_kind;
+        if (!backends::SupportsSpeMmt4dAdd(caps_.KernelTarget(), in_kind, out_kind, mb, nb, kb, perm_inner, epilogue)) {
             return false;
         }
 
         auto * ctx      = add->ir_context();
         auto   operands = producer->operands_source();
-        if (operands.size() != 6U) {
+        if (operands.size() != 11U) {
             return false;
         }
         operands[5] = residual;
@@ -426,11 +429,10 @@ class ConvAddFusionPass final : public ::pir::Pass {
         ::pir::Builder builder(ctx, &block);
         builder.set_insertion_point(add);
         auto fused = builder.Build<::paddle::dialect::PatchEmbedMmt4dOp>(
-            operands[0], operands[1], operands[2], operands[3], operands[4], operands[5],
-            read_int_vec("logical_weight_shape"), read_int_vec("merge_factors"),
-            read_str("data_format", "NHWC"), read_str("output_format", "NLC"),
-            mb, nb, kb, perm_inner, epilogue, read_str("precision", "float"), has_lut, /*has_residual=*/true,
-            out_phi_dtype);
+            operands[0], operands[1], operands[2], operands[3], operands[4], operands[5], operands[6], operands[7],
+            operands[8], operands[9], operands[10], read_int_vec("logical_weight_shape"), read_int_vec("merge_factors"),
+            read_str("data_format", "NHWC"), read_str("output_format", "NLC"), mb, nb, kb, perm_inner, epilogue,
+            prec_str, has_lut, /*has_residual=*/true, out_phi_dtype);
         ::pir::CopySourceProvenance(add->result(0), fused.result(0));
         ::pir::ReplaceValueAndOutputs(add->result(0), fused.result(0), &outputs);
         add->Erase();

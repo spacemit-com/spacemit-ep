@@ -1201,11 +1201,12 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
 - op: patch_embed_mmt4d
   # Target-specialized patch embedding consuming pre-packed MMT4D weights and
-  # 6 fixed positional operands: (x, packed_weight, bias, pad, norm_lut?, residual?).
+  # 11 fixed positional operands:
+  #   (x, packed_weight, bias, pad, norm_lut?, residual?,
+  #    quant_scale?, quant_correction?, quant_out_zp?, x_scale?, x_zp?).
   # logical_weight_shape = [Cout, C, Ph, Pw] is the single source of truth for
   # channels and patch geometry.
-  args: (Tensor x, Tensor packed_weight, Tensor bias, Tensor pad, Tensor norm_lut, Tensor residual, int64_t[] logical_weight_shape, int64_t[] merge_factors = {}, str data_format = "NHWC", str output_format = "NLC", int64_t mb = 0, int64_t nb = 0, int64_t kb = 0, bool perm_inner = false, int64_t epilogue = 0, str precision = "float", bool has_lut = false, bool has_residual = false, DataType out_dtype = DataType::UNDEFINED)
-  optional: norm_lut, residual
+  args: (Tensor x, Tensor packed_weight, Tensor bias, Tensor pad, Tensor norm_lut, Tensor residual, Tensor quant_scale, Tensor quant_correction, Tensor quant_out_zp, Tensor x_scale, Tensor x_zp, int64_t[] logical_weight_shape, int64_t[] merge_factors = {}, str data_format = "NHWC", str output_format = "NLC", int64_t mb = 0, int64_t nb = 0, int64_t kb = 0, bool perm_inner = false, int64_t epilogue = 0, str precision = "float", bool has_lut = false, bool has_residual = false, DataType out_dtype = DataType::UNDEFINED)
+  optional: norm_lut, residual, quant_scale, quant_correction, quant_out_zp, x_scale, x_zp
   output: Tensor(out)
-  interfaces: paddle::dialect::InferSymbolicShapeInterface
   interfaces: paddle::dialect::InferSymbolicShapeInterface
