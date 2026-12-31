@@ -115,7 +115,7 @@ class SpineRequantizationDispatch final : public ComputeDispatch {
         const bool signed_type = dtype == core::dtype::kInt8;
         const auto type        = signed_type ? artifacts::SpeKernelDType::kInt8 : artifacts::SpeKernelDType::kUInt8;
         const auto ns = artifacts::SelectSpeRequantize2DNs(arch, static_cast<int>(type), static_cast<int>(type));
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if (ns.arch == artifacts::SpeKernelArch::kRvv) {
             return signed_type ? sk::rvv::spe_requantize_2d<int8_t, int8_t> :
                                  sk::rvv::spe_requantize_2d<uint8_t, uint8_t>;

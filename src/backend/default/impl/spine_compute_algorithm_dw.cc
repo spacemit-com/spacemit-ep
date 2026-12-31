@@ -22,7 +22,7 @@ using DwKernel = decltype(&sk::scalar::spe_conv2d_dw_nc<T, 32, 3, 3, 1, 1, 1, 1,
 template <typename T> using DwCommonKernel = decltype(&sk::scalar::spe_conv2d_dw_nc_common<T, 32, DwEpilogue<T>()>);
 
 template <typename T, int NB> DwCommonKernel<T> DwCommonArtifact(artifacts::SpeKernelArch arch) {
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (arch == artifacts::SpeKernelArch::kRvv) {
         return sk::rvv::spe_conv2d_dw_nc_common<T, NB, DwEpilogue<T>()>;
     }
@@ -47,7 +47,7 @@ template <typename T> DwCommonKernel<T> SelectDwCommon(artifacts::SpeKernelArch 
 }
 
 template <typename T, int NB, int K, int S, int Dil> DwKernel<T> DwArtifact(artifacts::SpeKernelArch arch) {
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (arch == artifacts::SpeKernelArch::kRvv) {
         return sk::rvv::spe_conv2d_dw_nc<T, NB, K, K, S, S, Dil, Dil, DwEpilogue<T>()>;
     }

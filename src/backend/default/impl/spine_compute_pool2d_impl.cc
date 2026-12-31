@@ -32,7 +32,7 @@ using WindowKernel = std::conditional_t<
 
 template <typename T, bool average, int NB, int K, int S, int Dil>
 WindowKernel<T, average> SelectKernel(artifacts::SpeKernelArch arch) {
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     // The floating k3s2 average artifact is scalar-only. Do not reference an
     // unexported RVV instantiation even when this compilation targets RVV.
     if constexpr (!(average && !std::is_same_v<T, int8_t> && K == 3 && S == 2)) {

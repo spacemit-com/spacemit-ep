@@ -355,6 +355,12 @@ bool AddRegion(size_t capacity, size_t * cursor, size_t * offset, std::initializ
     return true;
 }
 
+// CN Softmax reuses a single FP32 row across all queries.
+bool AddSoftmaxRegion(size_t capacity, size_t * cursor, size_t * offset, int64_t sequence) {
+    const auto elements = sk::SoftmaxWorkspaceElements(false, 1, sequence);
+    return AddRegion(capacity, cursor, offset, { static_cast<uint64_t>(elements), sizeof(float) });
+}
+
 bool CanPack(const Context & c) {
     const auto & k = *c.kernels;
     if (!k.gemm || !k.pack_a || !k.pack_k || !k.pack_v || !k.copy || !k.softmax || !k.scale) {
@@ -495,7 +501,7 @@ template <typename T> Scratch Plan(const Context & c, int64_t row_limit, size_t 
             AddRegion(capacity, &cursor, &trial.a, { mc, dc, uint64_t(k.mb), uint64_t(k.kb), element }) &&
             AddRegion(capacity, &cursor, &trial.scores, { uint64_t(rows), uint64_t(c.sequence), element }) &&
             AddRegion(capacity, &cursor, &trial.p, { mc, sc, uint64_t(k.mb), uint64_t(k.kb), element }) &&
-            AddRegion(capacity, &cursor, &trial.softmax, { uint64_t(c.sequence) + 8, sizeof(float) }) &&
+            AddSoftmaxRegion(capacity, &cursor, &trial.softmax, c.sequence) &&
             AddRegion(capacity, &cursor, &trial.pad, { std::max(dc, sc), uint64_t(k.kb), element })) {
             trial.rows  = rows;
             trial.bytes = cursor;
@@ -1065,7 +1071,7 @@ CooperativePlan PlanCooperative(const Context & c, int64_t workers, size_t capac
             (stage_q &&
              !AddRegion(capacity, &qk, &plan.staged_q, { uint64_t(rows), uint64_t(c.qk_dimension), element })) ||
             !AddRegion(capacity, &pv, &unused, { uint64_t(blocks), mb, uint64_t(c.sequence), element }) ||
-            !AddRegion(capacity, &pv, &plan.softmax, { uint64_t(c.sequence) + 8, sizeof(float) })) {
+            !AddSoftmaxRegion(capacity, &pv, &plan.softmax, c.sequence)) {
             continue;
         }
         pv = std::max(pv, panel);

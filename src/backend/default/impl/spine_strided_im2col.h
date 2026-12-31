@@ -35,7 +35,7 @@ class StridedIm2col {
     template <typename T, size_t KH, size_t KW, size_t SH, size_t SW> static FixedFunction Select(uint64_t arch) {
         namespace artifacts = cinn::backends;
         const auto ns       = artifacts::SelectSpeIm2col2dNcNs(arch, DTypeId<T>(), KH, KW, SH, SW);
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if (ns.arch == artifacts::SpeKernelArch::kRvv) {
             return mlir::speir::spekernel::rvv::spe_im2col_2d_nc<T, KH, KW, SH, SW>;
         }
@@ -48,7 +48,7 @@ class StridedIm2col {
         namespace artifacts = cinn::backends;
         const auto ns       = artifacts::SelectSpeIm2col2dNcCommonNs(arch, DTypeId<T>());
         common_             = mlir::speir::spekernel::scalar::spe_im2col_2d_nc_common<T>;
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if (ns.arch == artifacts::SpeKernelArch::kRvv) {
             common_ = mlir::speir::spekernel::rvv::spe_im2col_2d_nc_common<T>;
         } else

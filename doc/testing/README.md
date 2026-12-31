@@ -42,6 +42,13 @@ test/
 | `spacemit_contrib*_perf_test` | `benchmark/contrib_ops/` | 整算子先通过参考值校验再计时 |
 | `spacemit_spekernel_ext*_perf_test` | `benchmark/spine_kernel_ext/` | RVV/IME2 内核基准测试 |
 
+### RV64 可选内核构建验证
+
+使用 Linux RV64 工具链时，分别验证默认配置、仅传 `-DSPINE_KERNEL_ENABLE_RVV=OFF` 和同时关闭 RVV、IME1、IME2 的配置。
+仅关闭 RVV 时，依赖 RVV 内核的 IME2 也随之停用，IME1 仍由原选项和工具链能力决定。重新启用 RVV 后恢复原有的 IME2 选项。
+每种配置构建 `onnxruntime_ep_spacemit` 和 `spine_ccpkg`，核对 `ccpkg/lib/riscv64/target.txt` 的能力，并在目标机或 QEMU 上用配套的 core 加载插件。
+Linux RV64 的插件与 core 在链接时检查未解析符号。Default 中引用 RVV 内核使用 `SPINE_OPERATOR_IMPL_HAS_RVV`，仅凭编译器定义的 `__riscv_v` 无法判断内核是否编入 core。
+
 ### Fast / Full / E2E 分层约定
 
 所有 C++ 单元测试统一采用互斥的 GTest 命名分层：

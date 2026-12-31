@@ -103,6 +103,7 @@ set_target_properties(
                             SOVERSION ${SPACEMIT_EP_SOVERSION})
 set_target_properties(${TARGET_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN"
                                                 BUILD_WITH_INSTALL_RPATH ON)
+spine_check_riscv_kernel_links(${TARGET_NAME})
 spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)

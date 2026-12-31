@@ -51,6 +51,7 @@ set_property(
   TARGET ${TARGET_NAME}
   APPEND
   PROPERTY LINK_DEPENDS "${SPACEMIT_EP_VERSION_SCRIPT}")
+spine_check_riscv_kernel_links(${TARGET_NAME})
 spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 # MLIR registries live in the final EP DSO only. Concrete executors are

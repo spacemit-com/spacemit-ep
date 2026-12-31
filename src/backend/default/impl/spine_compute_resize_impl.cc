@@ -28,7 +28,7 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
             const auto ns =
                 Linear ? artifacts::SelectSpeResize1dLinearNcNs(arch, dtype, kChannels, int(coordinate)) :
                          artifacts::SelectSpeResize1dNearestNcNs(arch, dtype, kChannels, int(coordinate), int(nearest));
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
                 if constexpr (Linear) {
                     if constexpr (!std::is_same_v<T, int8_t>) {
@@ -50,7 +50,7 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
             const auto ns =
                 Linear ? artifacts::SelectSpeResize2dLinearNcNs(arch, dtype, kChannels, int(coordinate)) :
                          artifacts::SelectSpeResize2dNearestNcNs(arch, dtype, kChannels, int(coordinate), int(nearest));
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
                 if constexpr (Linear) {
                     if constexpr (!std::is_same_v<T, int8_t>) {
@@ -72,7 +72,7 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
             const auto ns =
                 Linear ? artifacts::SelectSpeResize3dLinearNcNs(arch, dtype, kChannels, int(coordinate)) :
                          artifacts::SelectSpeResize3dNearestNcNs(arch, dtype, kChannels, int(coordinate), int(nearest));
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
                 if constexpr (Linear) {
                     if constexpr (!std::is_same_v<T, int8_t>) {

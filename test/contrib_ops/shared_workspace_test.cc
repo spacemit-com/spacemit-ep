@@ -9,6 +9,7 @@
 #include "contrib_ops/yolo_decode.h"
 #include "spacemit_ep_core.h"
 #include "spe_kernel_artifacts.h"
+#include "spe_kernel_decl.h"
 #include "spert.hpp"
 #include "spert_arch_info.h"
 #include <algorithm>
@@ -257,6 +258,8 @@ TEST(SharedAttentionWorkspace, CooperativeValuePackingPreservesHeadOrderAndTail)
         ASSERT_EQ(attention::BindPlan(selection, inputs, 3, &output, 1, true, &prepared), nullptr);
         const auto plan = attention::PlanCooperative(prepared.context, workers, 16 * 1024);
         ASSERT_GT(plan.rows, 0) << Inventory(prepared.context);
+        const auto softmax_elements = mlir::speir::spekernel::SoftmaxWorkspaceElements(false, plan.rows, sequence);
+        EXPECT_GE(plan.packed_p, plan.softmax + softmax_elements * sizeof(float));
         // An unwritten row or column of padding must not look like a valid packed zero.
         std::vector<uint8_t> memory(plan.shared_bytes + workers * plan.worker_bytes + workspace::kAlignment, 0xa5);
         auto *               base = memory.data() + workspace::AlignPadding(reinterpret_cast<uintptr_t>(memory.data()));

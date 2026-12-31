@@ -26,7 +26,7 @@ template <typename T> constexpr int GdwEpilogue() {
 template <typename T> using GdwKernel = decltype(&sk::scalar::spe_conv2d_gdw_nc<T, 16, 2, GdwEpilogue<T>()>);
 
 template <typename T, size_t NB, size_t Mult> GdwKernel<T> GdwArtifact(artifacts::SpeKernelArch arch) {
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (arch == artifacts::SpeKernelArch::kRvv) {
         return sk::rvv::spe_conv2d_gdw_nc<T, NB, Mult, GdwEpilogue<T>()>;
     }
