@@ -42,6 +42,7 @@ enum class PdAttributeKind {
   kIntArray,
   kInt32Array,
   kInt64Array,
+  kFloatArray,
   kScalarArray,
   kDataType,
   kPlace,
@@ -373,7 +374,7 @@ inline const PdOpSchema& GetPdOpSchema(std::string_view op_name) {
       {"mode", Kind::kString},
       {"pad_value_bits", Kind::kInt64},
     }},
-    {"pd_op.patch_embed", 10, {
+    {"pd_op.patch_embed", 9, {
       {"patch_size", Kind::kInt64Array},
       {"strides", Kind::kInt64Array},
       {"merge_factors", Kind::kInt64Array},
@@ -382,9 +383,11 @@ inline const PdOpSchema& GetPdOpSchema(std::string_view op_name) {
       {"weight_format", Kind::kString},
       {"output_format", Kind::kString},
       {"precision", Kind::kString},
+      {"norm_scale", Kind::kFloatArray},
+      {"norm_bias", Kind::kFloatArray},
       {"out_dtype", Kind::kDataType},
     }},
-    {"pd_op.patch_embed_mmt4d", 11, {
+    {"pd_op.patch_embed_mmt4d", 10, {
       {"logical_weight_shape", Kind::kInt64Array},
       {"merge_factors", Kind::kInt64Array},
       {"data_format", Kind::kString},
@@ -395,8 +398,9 @@ inline const PdOpSchema& GetPdOpSchema(std::string_view op_name) {
       {"perm_inner", Kind::kBool},
       {"epilogue", Kind::kInt64},
       {"precision", Kind::kString},
-      {"has_lut", Kind::kBool},
       {"has_residual", Kind::kBool},
+      {"norm_scale", Kind::kFloatArray},
+      {"norm_bias", Kind::kFloatArray},
       {"out_dtype", Kind::kDataType},
     }},
     {"pd_op.pow", 8, {{"precision", Kind::kString}}},
@@ -674,6 +678,19 @@ inline ::pir::Attribute MakePdAttribute(
     PdAttributeKind kind, const std::vector<int>& values) {
   std::vector<int64_t> int64_values(values.begin(), values.end());
   return MakePdAttribute(kind, int64_values);
+}
+
+inline ::pir::Attribute MakePdAttribute(
+    PdAttributeKind kind, const std::vector<float>& values) {
+  auto* ctx = ::pir::IrContext::Instance();
+  if (kind == PdAttributeKind::kFloatArray) {
+    std::vector<::pir::Attribute> attributes;
+    attributes.reserve(values.size());
+    for (const auto value : values)
+      attributes.push_back(::pir::FloatAttribute::get(ctx, value));
+    return ::pir::ArrayAttribute::get(ctx, std::move(attributes));
+  }
+  throw std::invalid_argument("float array value does not match PD attribute");
 }
 
 inline ::pir::Attribute MakePdAttribute(

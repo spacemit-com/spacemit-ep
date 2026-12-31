@@ -12,8 +12,11 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <locale>
 #include <map>
 #include <mutex>
+#include <sstream>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <typeindex>
@@ -378,40 +381,72 @@ inline void DecodePatchCoord(const Context & ctx, int64_t p, int64_t * r_out, in
     *c_out = wb * a.mw + local_c;
 }
 
-// Shared contiguous line leaf helpers (copy / convert / scalar-LUT) reused by
-// both NHWC and NCHW gather paths.
-inline void ConvertU8LineWithScalarLutFp16(const uint8_t * src, const uint16_t * lut, uint16_t * dst, int64_t count) {
+// Shared contiguous line leaf helpers (copy / convert / direct affine FMA)
+// reused by both NHWC and NCHW gather paths.
+inline void ConvertU8LineAffineFp16(const uint8_t * src, float scale, float bias, _spe_fp16_ * dst, int64_t count) {
     int64_t i = 0;
-#if defined(__riscv_v_intrinsic)
+#if defined(__riscv_v_intrinsic) && defined(__riscv_zvfh)
+    auto *         out_f16 = reinterpret_cast<_Float16 *>(dst);
+    const _Float16 s16     = static_cast<_Float16>(scale);
+    const _Float16 b16     = static_cast<_Float16>(bias);
     for (; i < count;) {
-        const size_t      vl   = __riscv_vsetvl_e8m1(static_cast<size_t>(count - i));
-        const vuint8m1_t  u8   = __riscv_vle8_v_u8m1(src + i, vl);
-        const vuint16m2_t idx  = __riscv_vsll_vx_u16m2(__riscv_vzext_vf2_u16m2(u8, vl), 1, vl);
-        const vuint16m2_t vals = __riscv_vluxei16_v_u16m2(lut, idx, vl);
-        __riscv_vse16_v_u16m2(dst + i, vals, vl);
+        const size_t       vl  = __riscv_vsetvl_e8m1(static_cast<size_t>(count - i));
+        const vuint8m1_t   u8  = __riscv_vle8_v_u8m1(src + i, vl);
+        const vfloat16m2_t xf  = __riscv_vfwcvt_f_xu_v_f16m2(u8, vl);
+        const vfloat16m2_t vb  = __riscv_vfmv_v_f_f16m2(b16, vl);
+        const vfloat16m2_t val = __riscv_vfmacc_vf_f16m2(vb, s16, xf, vl);
+        __riscv_vse16_v_f16m2(out_f16 + i, val, vl);
         i += static_cast<int64_t>(vl);
     }
 #else
     for (; i < count; ++i) {
-        dst[i] = lut[src[i]];
+        dst[i] = static_cast<_spe_fp16_>(std::fma(static_cast<float>(src[i]), scale, bias));
     }
 #endif
 }
 
-inline void ConvertU8LineWithScalarLutFp32(const uint8_t * src, const float * lut, float * dst, int64_t count) {
+inline void ConvertU8LineAffineFp32ToFp16(const uint8_t * src,
+                                          float           scale,
+                                          float           bias,
+                                          _spe_fp16_ *    dst,
+                                          int64_t         count) {
     int64_t i = 0;
-#if defined(__riscv_v_intrinsic)
+#if defined(__riscv_v_intrinsic) && defined(__riscv_zvfh)
+    auto * out_f16 = reinterpret_cast<_Float16 *>(dst);
     for (; i < count;) {
         const size_t       vl   = __riscv_vsetvl_e8m1(static_cast<size_t>(count - i));
         const vuint8m1_t   u8   = __riscv_vle8_v_u8m1(src + i, vl);
-        const vuint32m4_t  idx  = __riscv_vsll_vx_u32m4(__riscv_vzext_vf4_u32m4(u8, vl), 2, vl);
-        const vfloat32m4_t vals = __riscv_vluxei32_v_f32m4(lut, idx, vl);
-        __riscv_vse32_v_f32m4(dst + i, vals, vl);
+        const vuint32m4_t  u32  = __riscv_vzext_vf4_u32m4(u8, vl);
+        const vfloat32m4_t xf   = __riscv_vfcvt_f_xu_v_f32m4(u32, vl);
+        const vfloat32m4_t vb   = __riscv_vfmv_v_f_f32m4(bias, vl);
+        const vfloat32m4_t f32v = __riscv_vfmacc_vf_f32m4(vb, scale, xf, vl);
+        const vfloat16m2_t val  = __riscv_vfncvt_f_f_w_f16m2(f32v, vl);
+        __riscv_vse16_v_f16m2(out_f16 + i, val, vl);
         i += static_cast<int64_t>(vl);
     }
 #else
     for (; i < count; ++i) {
-        dst[i] = lut[src[i]];
+        dst[i] = static_cast<_spe_fp16_>(std::fma(static_cast<float>(src[i]), scale, bias));
+    }
+#endif
+}
+
+inline void ConvertU8LineAffineFp32(const uint8_t * src, float scale, float bias, float * dst, int64_t count) {
+    int64_t i = 0;
+#if defined(__riscv_v_intrinsic)
+    for (; i < count;) {
+        const size_t       vl  = __riscv_vsetvl_e8m1(static_cast<size_t>(count - i));
+        const vuint8m1_t   u8  = __riscv_vle8_v_u8m1(src + i, vl);
+        const vuint32m4_t  u32 = __riscv_vzext_vf4_u32m4(u8, vl);
+        const vfloat32m4_t xf  = __riscv_vfcvt_f_xu_v_f32m4(u32, vl);
+        const vfloat32m4_t vb  = __riscv_vfmv_v_f_f32m4(bias, vl);
+        const vfloat32m4_t val = __riscv_vfmacc_vf_f32m4(vb, scale, xf, vl);
+        __riscv_vse32_v_f32m4(dst + i, val, vl);
+        i += static_cast<int64_t>(vl);
+    }
+#else
+    for (; i < count; ++i) {
+        dst[i] = std::fma(static_cast<float>(src[i]), scale, bias);
     }
 #endif
 }
@@ -514,8 +549,35 @@ inline void ConvertF16LineToI8(const _spe_fp16_ * src, int8_t * dst, int64_t cou
 #endif
 }
 
-template <typename ComputeT> inline void ConvertU8LineNoLut(const uint8_t * src, ComputeT * dst, int64_t count) {
-    for (int64_t i = 0; i < count; ++i) {
+template <typename ComputeT> inline void ConvertU8LineNoNorm(const uint8_t * src, ComputeT * dst, int64_t count) {
+    int64_t i = 0;
+#if defined(__riscv_v_intrinsic)
+    if constexpr (sizeof(ComputeT) == 2) {
+#if defined(__riscv_zvfh)
+        auto * out_f16 = reinterpret_cast<_Float16 *>(dst);
+        for (; i < count;) {
+            const size_t       vl = __riscv_vsetvl_e8m1(static_cast<size_t>(count - i));
+            const vuint8m1_t   u8 = __riscv_vle8_v_u8m1(src + i, vl);
+            const vfloat16m2_t xf = __riscv_vfwcvt_f_xu_v_f16m2(u8, vl);
+            __riscv_vse16_v_f16m2(out_f16 + i, xf, vl);
+            i += static_cast<int64_t>(vl);
+        }
+        return;
+#endif
+    } else if constexpr (sizeof(ComputeT) == 4) {
+        auto * out_f32 = reinterpret_cast<float *>(dst);
+        for (; i < count;) {
+            const size_t       vl  = __riscv_vsetvl_e8m1(static_cast<size_t>(count - i));
+            const vuint8m1_t   u8  = __riscv_vle8_v_u8m1(src + i, vl);
+            const vuint32m4_t  u32 = __riscv_vzext_vf4_u32m4(u8, vl);
+            const vfloat32m4_t xf  = __riscv_vfcvt_f_xu_v_f32m4(u32, vl);
+            __riscv_vse32_v_f32m4(out_f32 + i, xf, vl);
+            i += static_cast<int64_t>(vl);
+        }
+        return;
+    }
+#endif
+    for (; i < count; ++i) {
         dst[i] = static_cast<ComputeT>(static_cast<float>(src[i]));
     }
 }
@@ -523,7 +585,6 @@ template <typename ComputeT> inline void ConvertU8LineNoLut(const uint8_t * src,
 template <typename ComputeT>
 void GatherPatchAtNhwc(const Context &          ctx,
                        const uint8_t *          x_base,
-                       const void *             lut_ptr,
                        const InputQuantParams & qp,
                        int64_t                  batch,
                        int64_t                  r,
@@ -581,32 +642,109 @@ void GatherPatchAtNhwc(const Context &          ctx,
     if constexpr (!std::is_same_v<ComputeT, int8_t>) {
         if (ctx.x_dtype == ::spacemit::core::dtype::kUInt8) {
             const bool contig = (sx3 == 1 && sx2 == a.ic);
-            if (a.has_lut) {
-                const auto * lut = static_cast<const ComputeT *>(lut_ptr);
+            if (a.norm_count > 0) {
 #if defined(__riscv_v_intrinsic)
-                if (contig && ctx.lut_rows == 1) {
+                if (contig) {
                     const size_t vl_full = __riscv_vsetvl_e8m1(static_cast<size_t>(line_len));
                     if (static_cast<int64_t>(vl_full) == line_len) {
-                        if constexpr (sizeof(ComputeT) == 2) {
-                            const auto * lut16 = reinterpret_cast<const uint16_t *>(lut);
-                            for (int64_t kh = 0; kh < a.ph; ++kh) {
-                                const vuint8m1_t  u8 = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
-                                const vuint16m2_t idx =
-                                    __riscv_vsll_vx_u16m2(__riscv_vzext_vf2_u16m2(u8, vl_full), 1, vl_full);
-                                const vuint16m2_t vals = __riscv_vluxei16_v_u16m2(lut16, idx, vl_full);
-                                __riscv_vse16_v_u16m2(reinterpret_cast<uint16_t *>(dst + kh * line_len), vals, vl_full);
+                        if (a.norm_count == 1) {
+                            const float sc = a.norm_scale[0];
+                            const float bi = a.norm_bias[0];
+                            if constexpr (sizeof(ComputeT) == 2) {
+#if defined(__riscv_zvfh)
+                                if (ctx.use_fp16_norm_fma) {
+                                    const _Float16     s16 = static_cast<_Float16>(sc);
+                                    const vfloat16m2_t vb  = __riscv_vfmv_v_f_f16m2(static_cast<_Float16>(bi), vl_full);
+                                    for (int64_t kh = 0; kh < a.ph; ++kh) {
+                                        const vuint8m1_t   u8 = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
+                                        const vfloat16m2_t xf = __riscv_vfwcvt_f_xu_v_f16m2(u8, vl_full);
+                                        const vfloat16m2_t v  = __riscv_vfmacc_vf_f16m2(vb, s16, xf, vl_full);
+                                        __riscv_vse16_v_f16m2(reinterpret_cast<_Float16 *>(dst + kh * line_len), v,
+                                                              vl_full);
+                                    }
+                                    return;
+                                }
+                                const vfloat32m4_t vb = __riscv_vfmv_v_f_f32m4(bi, vl_full);
+                                for (int64_t kh = 0; kh < a.ph; ++kh) {
+                                    const vuint8m1_t   u8   = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
+                                    const vuint32m4_t  u32  = __riscv_vzext_vf4_u32m4(u8, vl_full);
+                                    const vfloat32m4_t xf   = __riscv_vfcvt_f_xu_v_f32m4(u32, vl_full);
+                                    const vfloat32m4_t f32v = __riscv_vfmacc_vf_f32m4(vb, sc, xf, vl_full);
+                                    const vfloat16m2_t v    = __riscv_vfncvt_f_f_w_f16m2(f32v, vl_full);
+                                    __riscv_vse16_v_f16m2(reinterpret_cast<_Float16 *>(dst + kh * line_len), v,
+                                                          vl_full);
+                                }
+                                return;
+#endif
+                            } else {
+                                const vfloat32m4_t vb = __riscv_vfmv_v_f_f32m4(bi, vl_full);
+                                for (int64_t kh = 0; kh < a.ph; ++kh) {
+                                    const vuint8m1_t   u8  = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
+                                    const vuint32m4_t  u32 = __riscv_vzext_vf4_u32m4(u8, vl_full);
+                                    const vfloat32m4_t xf  = __riscv_vfcvt_f_xu_v_f32m4(u32, vl_full);
+                                    const vfloat32m4_t v   = __riscv_vfmacc_vf_f32m4(vb, sc, xf, vl_full);
+                                    __riscv_vse32_v_f32m4(reinterpret_cast<float *>(dst + kh * line_len), v, vl_full);
+                                }
+                                return;
                             }
-                            return;
-                        } else {
-                            const auto * lut32 = reinterpret_cast<const float *>(lut);
-                            for (int64_t kh = 0; kh < a.ph; ++kh) {
-                                const vuint8m1_t  u8 = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
-                                const vuint32m4_t idx =
-                                    __riscv_vsll_vx_u32m4(__riscv_vzext_vf4_u32m4(u8, vl_full), 2, vl_full);
-                                const vfloat32m4_t vals = __riscv_vluxei32_v_f32m4(lut32, idx, vl_full);
-                                __riscv_vse32_v_f32m4(reinterpret_cast<float *>(dst + kh * line_len), vals, vl_full);
+                        } else if (line_len <= 128) {
+                            if constexpr (sizeof(ComputeT) == 2) {
+#if defined(__riscv_zvfh)
+                                if (ctx.use_fp16_norm_fma) {
+                                    _Float16 s_line[128], b_line[128];
+                                    for (int64_t i = 0; i < line_len; ++i) {
+                                        const int64_t ch = i % a.ic;
+                                        s_line[i]        = static_cast<_Float16>(a.norm_scale[ch]);
+                                        b_line[i]        = static_cast<_Float16>(a.norm_bias[ch]);
+                                    }
+                                    const vfloat16m2_t vs = __riscv_vle16_v_f16m2(s_line, vl_full);
+                                    const vfloat16m2_t vb = __riscv_vle16_v_f16m2(b_line, vl_full);
+                                    for (int64_t kh = 0; kh < a.ph; ++kh) {
+                                        const vuint8m1_t   u8 = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
+                                        const vfloat16m2_t xf = __riscv_vfwcvt_f_xu_v_f16m2(u8, vl_full);
+                                        const vfloat16m2_t v  = __riscv_vfmacc_vv_f16m2(vb, vs, xf, vl_full);
+                                        __riscv_vse16_v_f16m2(reinterpret_cast<_Float16 *>(dst + kh * line_len), v,
+                                                              vl_full);
+                                    }
+                                    return;
+                                }
+                                float s_line[128], b_line[128];
+                                for (int64_t i = 0; i < line_len; ++i) {
+                                    const int64_t ch = i % a.ic;
+                                    s_line[i]        = a.norm_scale[ch];
+                                    b_line[i]        = a.norm_bias[ch];
+                                }
+                                const vfloat32m4_t vs = __riscv_vle32_v_f32m4(s_line, vl_full);
+                                const vfloat32m4_t vb = __riscv_vle32_v_f32m4(b_line, vl_full);
+                                for (int64_t kh = 0; kh < a.ph; ++kh) {
+                                    const vuint8m1_t   u8   = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
+                                    const vuint32m4_t  u32  = __riscv_vzext_vf4_u32m4(u8, vl_full);
+                                    const vfloat32m4_t xf   = __riscv_vfcvt_f_xu_v_f32m4(u32, vl_full);
+                                    const vfloat32m4_t f32v = __riscv_vfmacc_vv_f32m4(vb, vs, xf, vl_full);
+                                    const vfloat16m2_t v    = __riscv_vfncvt_f_f_w_f16m2(f32v, vl_full);
+                                    __riscv_vse16_v_f16m2(reinterpret_cast<_Float16 *>(dst + kh * line_len), v,
+                                                          vl_full);
+                                }
+                                return;
+#endif
+                            } else {
+                                float s_line[128], b_line[128];
+                                for (int64_t i = 0; i < line_len; ++i) {
+                                    const int64_t ch = i % a.ic;
+                                    s_line[i]        = a.norm_scale[ch];
+                                    b_line[i]        = a.norm_bias[ch];
+                                }
+                                const vfloat32m4_t vs = __riscv_vle32_v_f32m4(s_line, vl_full);
+                                const vfloat32m4_t vb = __riscv_vle32_v_f32m4(b_line, vl_full);
+                                for (int64_t kh = 0; kh < a.ph; ++kh) {
+                                    const vuint8m1_t   u8  = __riscv_vle8_v_u8m1(patch_p0 + kh * sx1, vl_full);
+                                    const vuint32m4_t  u32 = __riscv_vzext_vf4_u32m4(u8, vl_full);
+                                    const vfloat32m4_t xf  = __riscv_vfcvt_f_xu_v_f32m4(u32, vl_full);
+                                    const vfloat32m4_t v   = __riscv_vfmacc_vv_f32m4(vb, vs, xf, vl_full);
+                                    __riscv_vse32_v_f32m4(reinterpret_cast<float *>(dst + kh * line_len), v, vl_full);
+                                }
+                                return;
                             }
-                            return;
                         }
                     }
                 }
@@ -614,28 +752,35 @@ void GatherPatchAtNhwc(const Context &          ctx,
                 for (int64_t kh = 0; kh < a.ph; ++kh) {
                     const uint8_t * row_p = patch_p0 + kh * sx1;
                     ComputeT *      out_p = dst + kh * line_len;
-                    if (contig && ctx.lut_rows == 1) {
+                    if (contig && a.norm_count == 1) {
                         if constexpr (sizeof(ComputeT) == 2) {
-                            ConvertU8LineWithScalarLutFp16(row_p, reinterpret_cast<const uint16_t *>(lut),
-                                                           reinterpret_cast<uint16_t *>(out_p), line_len);
+                            if (ctx.use_fp16_norm_fma) {
+                                ConvertU8LineAffineFp16(row_p, a.norm_scale[0], a.norm_bias[0],
+                                                        reinterpret_cast<_spe_fp16_ *>(out_p), line_len);
+                            } else {
+                                ConvertU8LineAffineFp32ToFp16(row_p, a.norm_scale[0], a.norm_bias[0],
+                                                              reinterpret_cast<_spe_fp16_ *>(out_p), line_len);
+                            }
                         } else {
-                            ConvertU8LineWithScalarLutFp32(row_p, reinterpret_cast<const float *>(lut),
-                                                           reinterpret_cast<float *>(out_p), line_len);
+                            ConvertU8LineAffineFp32(row_p, a.norm_scale[0], a.norm_bias[0],
+                                                    reinterpret_cast<float *>(out_p), line_len);
                         }
                     } else if (contig) {
                         for (int64_t kw = 0; kw < a.pw; ++kw) {
                             const uint8_t * px = row_p + kw * a.ic;
                             ComputeT *      ox = out_p + kw * a.ic;
                             for (int64_t ch = 0; ch < a.ic; ++ch) {
-                                ox[ch] = lut[ch * 256 + px[ch]];
+                                ox[ch] = static_cast<ComputeT>(
+                                    std::fma(static_cast<float>(px[ch]), a.norm_scale[ch], a.norm_bias[ch]));
                             }
                         }
                     } else {
                         for (int64_t kw = 0; kw < a.pw; ++kw) {
                             for (int64_t ch = 0; ch < a.ic; ++ch) {
                                 const uint8_t u       = row_p[kw * sx2 + ch * sx3];
-                                const int64_t row     = (ctx.lut_rows == 1) ? 0 : ch;
-                                out_p[kw * a.ic + ch] = lut[row * 256 + u];
+                                const int64_t idx     = (a.norm_count == 1) ? 0 : ch;
+                                out_p[kw * a.ic + ch] = static_cast<ComputeT>(
+                                    std::fma(static_cast<float>(u), a.norm_scale[idx], a.norm_bias[idx]));
                             }
                         }
                     }
@@ -645,7 +790,7 @@ void GatherPatchAtNhwc(const Context &          ctx,
                     const uint8_t * row_p = patch_p0 + kh * sx1;
                     ComputeT *      out_p = dst + kh * line_len;
                     if (contig) {
-                        ConvertU8LineNoLut(row_p, out_p, line_len);
+                        ConvertU8LineNoNorm(row_p, out_p, line_len);
                     } else {
                         for (int64_t kw = 0; kw < a.pw; ++kw) {
                             for (int64_t ch = 0; ch < a.ic; ++ch) {
@@ -704,7 +849,6 @@ void GatherPatchAtNhwc(const Context &          ctx,
 template <typename ComputeT>
 void GatherPatchAtNchw(const Context &          ctx,
                        const uint8_t *          x_base,
-                       const void *             lut_ptr,
                        const InputQuantParams & qp,
                        int64_t                  batch,
                        int64_t                  r,
@@ -794,23 +938,28 @@ void GatherPatchAtNchw(const Context &          ctx,
             for (int64_t ch = 0; ch < a.ic; ++ch) {
                 const uint8_t * ch_base = batch_base + ch * sx1;
                 ComputeT *      ch_dst  = dst + ch * patch_area;
-                if (a.has_lut) {
-                    const int64_t    lut_row = (ctx.lut_rows == 1) ? 0 : ch;
-                    const ComputeT * lut     = static_cast<const ComputeT *>(lut_ptr) + lut_row * 256;
+                if (a.norm_count > 0) {
+                    const int64_t idx = (a.norm_count == 1) ? 0 : ch;
+                    const float   sc  = a.norm_scale[idx];
+                    const float   bi  = a.norm_bias[idx];
                     for (int64_t kh = 0; kh < a.ph; ++kh) {
                         const uint8_t * row_p = ch_base + kh * sx2;
                         ComputeT *      out_p = ch_dst + kh * a.pw;
                         if (contig) {
                             if constexpr (sizeof(ComputeT) == 2) {
-                                ConvertU8LineWithScalarLutFp16(row_p, reinterpret_cast<const uint16_t *>(lut),
-                                                               reinterpret_cast<uint16_t *>(out_p), a.pw);
+                                if (ctx.use_fp16_norm_fma) {
+                                    ConvertU8LineAffineFp16(row_p, sc, bi, reinterpret_cast<_spe_fp16_ *>(out_p), a.pw);
+                                } else {
+                                    ConvertU8LineAffineFp32ToFp16(row_p, sc, bi, reinterpret_cast<_spe_fp16_ *>(out_p),
+                                                                  a.pw);
+                                }
                             } else {
-                                ConvertU8LineWithScalarLutFp32(row_p, reinterpret_cast<const float *>(lut),
-                                                               reinterpret_cast<float *>(out_p), a.pw);
+                                ConvertU8LineAffineFp32(row_p, sc, bi, reinterpret_cast<float *>(out_p), a.pw);
                             }
                         } else {
                             for (int64_t kw = 0; kw < a.pw; ++kw) {
-                                out_p[kw] = lut[row_p[kw * sx3]];
+                                out_p[kw] =
+                                    static_cast<ComputeT>(std::fma(static_cast<float>(row_p[kw * sx3]), sc, bi));
                             }
                         }
                     }
@@ -819,7 +968,7 @@ void GatherPatchAtNchw(const Context &          ctx,
                         const uint8_t * row_p = ch_base + kh * sx2;
                         ComputeT *      out_p = ch_dst + kh * a.pw;
                         if (contig) {
-                            ConvertU8LineNoLut(row_p, out_p, a.pw);
+                            ConvertU8LineNoNorm(row_p, out_p, a.pw);
                         } else {
                             for (int64_t kw = 0; kw < a.pw; ++kw) {
                                 out_p[kw] = static_cast<ComputeT>(static_cast<float>(row_p[kw * sx3]));
@@ -898,7 +1047,6 @@ void GatherPatchAtNchw(const Context &          ctx,
 template <typename ComputeT, bool NHWC>
 void GatherPatchRowsImpl(const Context &          ctx,
                          const uint8_t *          x_base,
-                         const void *             lut_ptr,
                          const InputQuantParams & qp,
                          int64_t                  m_start,
                          int64_t                  rows,
@@ -911,9 +1059,9 @@ void GatherPatchRowsImpl(const Context &          ctx,
         int64_t c     = rem % ctx.wp;
         for (int64_t i = 0; i < rows; ++i) {
             if constexpr (NHWC) {
-                GatherPatchAtNhwc<ComputeT>(ctx, x_base, lut_ptr, qp, batch, r, c, dst + i * ctx.k);
+                GatherPatchAtNhwc<ComputeT>(ctx, x_base, qp, batch, r, c, dst + i * ctx.k);
             } else {
-                GatherPatchAtNchw<ComputeT>(ctx, x_base, lut_ptr, qp, batch, r, c, dst + i * ctx.k);
+                GatherPatchAtNchw<ComputeT>(ctx, x_base, qp, batch, r, c, dst + i * ctx.k);
             }
             if (++c == ctx.wp) {
                 c = 0;
@@ -932,16 +1080,15 @@ void GatherPatchRowsImpl(const Context &          ctx,
         int64_t       r = 0, c = 0;
         DecodePatchCoord(ctx, p, &r, &c);
         if constexpr (NHWC) {
-            GatherPatchAtNhwc<ComputeT>(ctx, x_base, lut_ptr, qp, batch, r, c, dst + i * ctx.k);
+            GatherPatchAtNhwc<ComputeT>(ctx, x_base, qp, batch, r, c, dst + i * ctx.k);
         } else {
-            GatherPatchAtNchw<ComputeT>(ctx, x_base, lut_ptr, qp, batch, r, c, dst + i * ctx.k);
+            GatherPatchAtNchw<ComputeT>(ctx, x_base, qp, batch, r, c, dst + i * ctx.k);
         }
     }
 }
 
 void GatherPatchTile(const Context &          ctx,
                      const uint8_t *          x_base,
-                     const void *             lut_ptr,
                      const InputQuantParams & qp,
                      int64_t                  m_start,
                      int64_t                  rows,
@@ -949,23 +1096,23 @@ void GatherPatchTile(const Context &          ctx,
     if (ctx.compute_bytes == 1) {
         auto * dst = reinterpret_cast<int8_t *>(a_raw);
         if (ctx.attributes.nhwc) {
-            GatherPatchRowsImpl<int8_t, true>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
+            GatherPatchRowsImpl<int8_t, true>(ctx, x_base, qp, m_start, rows, dst);
         } else {
-            GatherPatchRowsImpl<int8_t, false>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
+            GatherPatchRowsImpl<int8_t, false>(ctx, x_base, qp, m_start, rows, dst);
         }
     } else if (ctx.compute_bytes == 2) {
         auto * dst = reinterpret_cast<_spe_fp16_ *>(a_raw);
         if (ctx.attributes.nhwc) {
-            GatherPatchRowsImpl<_spe_fp16_, true>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
+            GatherPatchRowsImpl<_spe_fp16_, true>(ctx, x_base, qp, m_start, rows, dst);
         } else {
-            GatherPatchRowsImpl<_spe_fp16_, false>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
+            GatherPatchRowsImpl<_spe_fp16_, false>(ctx, x_base, qp, m_start, rows, dst);
         }
     } else {
         auto * dst = reinterpret_cast<float *>(a_raw);
         if (ctx.attributes.nhwc) {
-            GatherPatchRowsImpl<float, true>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
+            GatherPatchRowsImpl<float, true>(ctx, x_base, qp, m_start, rows, dst);
         } else {
-            GatherPatchRowsImpl<float, false>(ctx, x_base, lut_ptr, qp, m_start, rows, dst);
+            GatherPatchRowsImpl<float, false>(ctx, x_base, qp, m_start, rows, dst);
         }
     }
 }
@@ -1080,7 +1227,6 @@ bool TryGatherAndPackNchwF32ToI8Direct(const Context &          ctx,
 // space is maximized for A and B panels.
 void GatherAndPackMacroTile(const Context &          ctx,
                             const uint8_t *          x_base,
-                            const void *             lut_ptr,
                             const InputQuantParams & qp,
                             void *                   pad,
                             int64_t                  m0,
@@ -1094,7 +1240,7 @@ void GatherAndPackMacroTile(const Context &          ctx,
     const int64_t row_stride = ctx.k * ctx.compute_bytes;
     for (int64_t off = 0, panel = 0; off < rows; off += a.mb, ++panel) {
         const int64_t blk_rows = std::min(a.mb, rows - off);
-        GatherPatchTile(ctx, x_base, lut_ptr, qp, m0 + off, blk_rows, a_raw);
+        GatherPatchTile(ctx, x_base, qp, m0 + off, blk_rows, a_raw);
         ctx.kernels->pack_a(a_raw, 0, { row_stride, ctx.compute_bytes }, a_packed + panel * ctx.a_row_bytes, 0,
                             { ctx.a_row_bytes, ctx.a_block_bytes }, { blk_rows, ctx.k }, { 1, ctx.kc, a.mb, a.kb },
                             pad);
@@ -1142,8 +1288,8 @@ const char * Select(const Attributes & attributes,
         if (out_dtype != ::spacemit::core::dtype::kInt8 && !is_float_out) {
             return "int8 patch_embed supports INT8, FP16 or FP32 output only";
         }
-        if (attributes.perm_inner || attributes.has_lut) {
-            return "int8 patch_embed forbids perm_inner and norm_lut";
+        if (attributes.perm_inner || attributes.norm_count != 0) {
+            return "int8 patch_embed forbids perm_inner and norm_scale/norm_bias";
         }
         if (attributes.has_residual && out_dtype == ::spacemit::core::dtype::kInt8) {
             return "int8-output patch_embed does not support fused residual";
@@ -1154,8 +1300,14 @@ const char * Select(const Attributes & attributes,
     if (attributes.ph <= 0 || attributes.pw <= 0 || attributes.ic <= 0 || attributes.oc <= 0 || attributes.mb <= 0 ||
         attributes.nb <= 0 || attributes.kb <= 0 || attributes.mh <= 0 || attributes.mw <= 0 ||
         attributes.merge_depth < 0 || attributes.merge_depth > kMaxMergeDepth || attributes.output_kind < 0 ||
-        attributes.output_kind > 2) {
+        attributes.output_kind > 2 || attributes.norm_count < 0 || attributes.norm_count > kMaxNormChannels ||
+        (attributes.norm_count != 0 && attributes.norm_count != 1 && attributes.norm_count != attributes.ic)) {
         return "invalid patch_embed attributes";
+    }
+    for (int64_t i = 0; i < attributes.norm_count; ++i) {
+        if (!std::isfinite(attributes.norm_scale[i]) || !std::isfinite(attributes.norm_bias[i])) {
+            return "patch_embed norm_scale/norm_bias must be finite";
+        }
     }
 
     const bool hp_bias = (attributes.epilogue & (1u << sk::spe_epilogue_type::HP_ADD_BIAS)) != 0;
@@ -1281,7 +1433,7 @@ const char * BindPlan(const Selection &                     selection,
         return "patch_embed input x must be rank-4";
     }
     const bool fused_input_quant = selection.is_int8 && x.dtype != ::spacemit::core::dtype::kInt8;
-    int64_t    expected_inputs   = 4 + (a.has_lut ? 1 : 0) + (a.has_residual ? 1 : 0);
+    int64_t    expected_inputs   = 4 + (a.has_residual ? 1 : 0);
     if (selection.is_int8) {
         expected_inputs += 1;          // quant_scale
         if (!selection.is_hp) {
@@ -1414,19 +1566,29 @@ const char * BindPlan(const Selection &                     selection,
     }
 
     ctx.expected_input_count = input_size;
-    int64_t slot             = 4;
-    if (a.has_lut) {
+    if (a.norm_count > 0) {
         if (x.dtype != ::spacemit::core::dtype::kUInt8) {
-            return "patch_embed has_lut requires UINT8 x";
+            return "patch_embed norm_scale/norm_bias requires UINT8 x";
         }
-        const DLTensor & lut = inputs[slot];
-        if (lut.dtype != selection.compute_dtype || lut.ndim != 2 || !lut.shape ||
-            (lut.shape[0] != 1 && lut.shape[0] != a.ic) || lut.shape[1] != 256) {
-            return "patch_embed norm_lut shape/dtype mismatch";
+        if (selection.compute_dtype == ::spacemit::core::dtype::kFloat16) {
+            bool fp16_ok = true;
+            for (int64_t i = 0; i < a.norm_count; ++i) {
+                const float s_f16 = static_cast<float>(static_cast<_spe_fp16_>(a.norm_scale[i]));
+                const float b_f16 = static_cast<float>(static_cast<_spe_fp16_>(a.norm_bias[i]));
+                const float e_f16 =
+                    static_cast<float>(static_cast<_spe_fp16_>(255.0f * a.norm_scale[i] + a.norm_bias[i]));
+                // Require non-zero scales to stay in normal binary16 range (>= 2^-14) so FP16 FMA retains
+                // full 11-bit mantissa precision; subnormal or overflowing scales fall back to FP32 FMA.
+                if (!std::isfinite(s_f16) || !std::isfinite(b_f16) || !std::isfinite(e_f16) ||
+                    (a.norm_scale[i] != 0.0f && std::abs(a.norm_scale[i]) < 6.103515625e-5f)) {
+                    fp16_ok = false;
+                    break;
+                }
+            }
+            ctx.use_fp16_norm_fma = fp16_ok;
         }
-        ctx.lut_rows = lut.shape[0];
-        ctx.lut_slot = slot++;
     }
+    int64_t slot = 4;
     if (a.has_residual) {
         const DLTensor & res = inputs[slot];
         if (res.dtype != selection.out_dtype ||
@@ -1497,14 +1659,6 @@ const char * BindPlan(const Selection &                     selection,
     if (ctx.is_int8 && !ctx.is_hp && !CheckedMulSize(static_cast<size_t>(nc_nb), sizeof(int32_t), &corr_bytes)) {
         return "patch_embed quant_correction buffer size overflow";
     }
-    size_t lut_bytes = 0;
-    if (a.has_lut) {
-        size_t lut_elems = 0;
-        if (!CheckedMulSize(static_cast<size_t>(ctx.lut_rows), 256U, &lut_elems) ||
-            !CheckedMulSize(lut_elems, static_cast<size_t>(ctx.compute_bytes), &lut_bytes)) {
-            return "patch_embed lut buffer size overflow";
-        }
-    }
     if (ctx.compact_io && ctx.is_int8 && x.dtype == ::spacemit::core::dtype::kFloat32 && !a.nhwc &&
         a.merge_depth == 0 && ctx.x_strides_bytes[3] == 4) {
         if (a.pw == a.kb) {
@@ -1549,8 +1703,7 @@ const char * BindPlan(const Selection &                     selection,
     size_t fixed_tcm = 0, dummy_off = 0;
     if (!CheckedAdvance(&fixed_tcm, a_raw_bytes, &dummy_off) || !CheckedAdvance(&fixed_tcm, bias_bytes, &dummy_off) ||
         (ctx.is_int8 && !CheckedAdvance(&fixed_tcm, scale_bytes, &dummy_off)) ||
-        (ctx.is_int8 && !ctx.is_hp && !CheckedAdvance(&fixed_tcm, corr_bytes, &dummy_off)) ||
-        (a.has_lut && !CheckedAdvance(&fixed_tcm, lut_bytes, &dummy_off))) {
+        (ctx.is_int8 && !ctx.is_hp && !CheckedAdvance(&fixed_tcm, corr_bytes, &dummy_off))) {
         return "patch_embed fixed scratch size overflow";
     }
     const size_t tcm_cap = (ctx.use_hw_tcm && shared_mem_bytes > 64U) ? (shared_mem_bytes - 64U) : 0U;
@@ -1686,9 +1839,6 @@ const char * BindPlan(const Selection &                     selection,
         if (ctx.is_int8 && !ctx.is_hp && !CheckedAdvance(&tcm_cursor, corr_bytes, &ctx.tcm_corr_offset)) {
             return "patch_embed tcm corr scratch overflow";
         }
-        if (a.has_lut && !CheckedAdvance(&tcm_cursor, lut_bytes, &ctx.tcm_lut_offset)) {
-            return "patch_embed tcm lut scratch overflow";
-        }
         if (ctx.stage_a_in_tcm && !CheckedAdvance(&tcm_cursor, a_tile_bytes, &ctx.tcm_a_offset)) {
             return "patch_embed tcm a scratch overflow";
         }
@@ -1716,9 +1866,6 @@ const char * BindPlan(const Selection &                     selection,
     }
     if (ctx.is_int8 && !ctx.is_hp && !CheckedAdvance(&ddr_cursor, corr_bytes, &ctx.ddr_corr_offset)) {
         return "patch_embed ddr corr scratch overflow";
-    }
-    if (a.has_lut && !CheckedAdvance(&ddr_cursor, lut_bytes, &ctx.ddr_lut_offset)) {
-        return "patch_embed ddr lut scratch overflow";
     }
     if (ctx.use_a_cache && !CheckedAdvance(&ddr_cursor, a_cache_bytes, &ctx.ddr_a_cache_offset)) {
         return "patch_embed ddr a_cache scratch overflow";
@@ -1796,7 +1943,6 @@ void Forward(const Context &          ctx,
     uint8_t *       b_base  = static_cast<uint8_t *>(inputs[1]->data);
     const uint8_t * bias_in = static_cast<const uint8_t *>(inputs[2]->data);
     void *          pad     = inputs[3]->data;
-    const void *    lut_ptr = a.has_lut ? inputs[ctx.lut_slot]->data : nullptr;
     uint8_t *       res_ptr = a.has_residual ? static_cast<uint8_t *>(inputs[ctx.residual_slot]->data) : nullptr;
     uint8_t *       out_ptr = static_cast<uint8_t *>(output.data);
 
@@ -1841,13 +1987,6 @@ void Forward(const Context &          ctx,
         }
     }
 
-    if (a.has_lut && lut_ptr) {
-        void * local_lut = has_tcm ? (tcm + ctx.tcm_lut_offset) : (base_scratch + ctx.ddr_lut_offset);
-        FastCopy(*ctx.kernels, local_lut, lut_ptr,
-                 static_cast<size_t>(ctx.lut_rows) * 256U * static_cast<size_t>(ctx.compute_bytes));
-        lut_ptr = local_lut;
-    }
-
     const int64_t out_row_stride = ctx.out_view.row_stride;
     const int64_t res_row_stride = ctx.res_view.row_stride;
     const int64_t raw_row_stride = ctx.k * ctx.compute_bytes;
@@ -1880,14 +2019,14 @@ void Forward(const Context &          ctx,
                 // Pitched view (m_tile_blocks == 1): separate raw & packed caches
                 // so a pitched sub-run repack never re-reads image pixels from DDR.
                 if (m_blk != cached_raw_m_blk) {
-                    GatherPatchTile(ctx, x_base, lut_ptr, qp, m0, rows, a_raw);
+                    GatherPatchTile(ctx, x_base, qp, m0, rows, a_raw);
                     cached_raw_m_blk = m_blk;
                 }
                 ctx.kernels->pack_a(a_raw, 0, { raw_row_stride, ctx.compute_bytes }, a_packed, 0,
                                     { ctx.a_row_bytes, ctx.a_block_bytes }, { rows, ctx.k }, { 1, ctx.kc, a.mb, a.kb },
                                     pad);
             } else {
-                GatherAndPackMacroTile(ctx, x_base, lut_ptr, qp, pad, m0, rows, a_raw, a_packed);
+                GatherAndPackMacroTile(ctx, x_base, qp, pad, m0, rows, a_raw, a_packed);
                 if (store_to_cache && a_cache) {
                     uint8_t * dst_cache =
                         a_cache + static_cast<size_t>(m_blk - m_rng.begin) * static_cast<size_t>(ctx.a_row_bytes);
@@ -2063,6 +2202,48 @@ bool ParseInt64List(std::string_view text, int64_t * dst, size_t max_elems, size
     return true;
 }
 
+bool ParseFloatExact(std::string_view text, float * out) {
+    if (text.empty()) {
+        return false;
+    }
+    for (char ch : text) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            return false;
+        }
+    }
+    std::istringstream iss{ std::string(text) };
+    iss.imbue(std::locale::classic());
+    float val = 0.0f;
+    iss >> val;
+    if (iss.fail() || !iss.eof() || !std::isfinite(val)) {
+        return false;
+    }
+    *out = val;
+    return true;
+}
+
+bool ParseFloatList(std::string_view text, float * dst, size_t max_elems, size_t * count_out) {
+    *count_out = 0;
+    if (text.empty()) {
+        return true;
+    }
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t           comma = text.find(',', start);
+        const std::string_view token =
+            comma == std::string_view::npos ? text.substr(start) : text.substr(start, comma - start);
+        if (*count_out >= max_elems || !ParseFloatExact(token, &dst[*count_out])) {
+            return false;
+        }
+        ++(*count_out);
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        start = comma + 1;
+    }
+    return true;
+}
+
 struct ParsedPatchEmbedAttrs {
     patch_embed_detail::Attributes attrs{};
     bool                           is_int8{ false };
@@ -2084,6 +2265,7 @@ const char * ParsePatchEmbedAttributes(const char * text, ParsedPatchEmbedAttrs 
     parsed->has_out_dtype = false;
 
     bool             saw_lws = false, saw_mb = false, saw_nb = false, saw_kb = false;
+    size_t           norm_scale_cnt = 0, norm_bias_cnt = 0;
     std::string_view view(text);
     size_t           pos = 0;
     while (pos < view.size()) {
@@ -2179,9 +2361,15 @@ const char * ParsePatchEmbedAttributes(const char * text, ParsedPatchEmbedAttrs 
             } else {
                 return "unsupported precision attribute";
             }
-        } else if (key == "has_lut") {
-            if (!ParseBoolExact(val, &a.has_lut)) {
-                return "invalid has_lut attribute";
+        } else if (key == "norm_scale") {
+            if (!ParseFloatList(val, a.norm_scale, static_cast<size_t>(patch_embed_detail::kMaxNormChannels),
+                                &norm_scale_cnt)) {
+                return "invalid norm_scale attribute";
+            }
+        } else if (key == "norm_bias") {
+            if (!ParseFloatList(val, a.norm_bias, static_cast<size_t>(patch_embed_detail::kMaxNormChannels),
+                                &norm_bias_cnt)) {
+                return "invalid norm_bias attribute";
             }
         } else if (key == "has_residual") {
             if (!ParseBoolExact(val, &a.has_residual)) {
@@ -2216,6 +2404,10 @@ const char * ParsePatchEmbedAttributes(const char * text, ParsedPatchEmbedAttrs 
     if (!saw_lws || !saw_mb || !saw_nb || !saw_kb) {
         return "missing required patch_embed geometry attributes";
     }
+    if (norm_scale_cnt != norm_bias_cnt) {
+        return "norm_scale and norm_bias attribute lengths disagree";
+    }
+    a.norm_count = static_cast<int64_t>(norm_scale_cnt);
     return nullptr;
 }
 
@@ -2273,7 +2465,7 @@ int32_t PatchEmbedPrepare(SpineCompilerRuntimeContext * rt_ctx,
                           int64_t                       output_size,
                           const char *                  attributes) {
     if (!workspace_detail::ValidSiteSlot(rt_ctx, site) || !inputs || !outputs || output_size != 1 || input_size < 4 ||
-        input_size > 11) {
+        input_size > 10) {
         std::fprintf(stderr, "PatchEmbedPrepare: invalid runtime slot or descriptor count\n");
         return -1;
     }
@@ -2305,7 +2497,7 @@ int32_t PatchEmbedPrepare(SpineCompilerRuntimeContext * rt_ctx,
     }
 
     for (int64_t i = 1; i < input_size; ++i) {
-        const bool is_residual = parsed.attrs.has_residual && (i == (parsed.attrs.has_lut ? 5 : 4));
+        const bool is_residual = parsed.attrs.has_residual && (i == 4);
         if (!is_residual && !IsCompactDescriptor(inputs[i])) {
             std::fprintf(stderr, "PatchEmbedPrepare: constant operand must be compact\n");
             return -1;
@@ -2347,7 +2539,7 @@ void PatchEmbedForward(spert::Context * ctx,
     }
     const auto & c = site->context;
     if (!c.kernels || !inputs || !outputs || output_size != 1 || input_size != c.expected_input_count ||
-        input_size < 4 || input_size > 11) {
+        input_size < 4 || input_size > 10) {
         PatchEmbedFail("invalid prepared context or live descriptor count mismatch");
     }
     if (workers < c.m_threads * c.n_threads) {
@@ -2391,7 +2583,7 @@ void PatchEmbedForward(spert::Context * ctx,
         }
     }
 
-    const DLTensor * ptrs[11]{};
+    const DLTensor * ptrs[10]{};
     for (int64_t i = 0; i < input_size; ++i) {
         ptrs[i] = &inputs[i];
     }

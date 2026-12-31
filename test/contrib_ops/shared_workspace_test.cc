@@ -1351,19 +1351,28 @@ TEST(SharedContribWorkspace, PatchEmbedWholeOperatorPrepareBindAndForward) {
     };
     DLTensor meta_out = MakeTensor(nullptr, Dtype<float>(), 3, y_shape);
 
-    const std::string ep_str = std::to_string(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
-    const std::string valid_attrs =
-        "data_format=NCHW;epilogue=" + ep_str +
-        ";has_lut=false;has_residual=false;kb=8;logical_weight_shape=16,3,4,4;mb=8;"
-        "merge_factors=;nb=16;out_dtype=undefined;output_format=NLC;perm_inner=true;precision=float";
+    const std::string ep_str      = std::to_string(EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
+    const std::string valid_attrs = "data_format=NCHW;epilogue=" + ep_str +
+                                    ";has_residual=false;kb=8;logical_weight_shape=16,3,4,4;mb=8;"
+                                    "merge_factors=;nb=16;norm_bias=;norm_scale=;out_dtype=undefined;output_format=NLC;"
+                                    "perm_inner=true;precision=float";
     const std::string bad_prec_attrs = "data_format=NCHW;epilogue=" + ep_str +
-                                       ";has_lut=false;has_residual=false;kb=8;logical_weight_shape=16,3,4,4;mb=8;"
+                                       ";has_residual=false;kb=8;logical_weight_shape=16,3,4,4;mb=8;"
                                        "merge_factors=;nb=16;output_format=NLC;perm_inner=true;precision=int8";
+    const std::string obsolete_lut_attrs = "data_format=NCHW;epilogue=" + ep_str +
+                                           ";has_lut=false;has_residual=false;kb=8;logical_weight_shape=16,3,4,4;mb=8;"
+                                           "merge_factors=;nb=16;output_format=NLC;perm_inner=true;precision=float";
+    const std::string bad_norm_len_attrs =
+        "data_format=NCHW;epilogue=" + ep_str +
+        ";has_residual=false;kb=8;logical_weight_shape=16,3,4,4;mb=8;"
+        "merge_factors=;nb=16;norm_bias=0.0;norm_scale=0.1,0.2;output_format=NLC;perm_inner=true;precision=float";
 
     Owner owner(2);
-    // Reject unknown attribute and mismatched precision.
+    // Reject unknown/obsolete attribute, mismatched precision, and mismatched norm_scale/norm_bias lengths.
     EXPECT_EQ(whole::PatchEmbedPrepare(&owner.runtime, 0, meta_in, 4, &meta_out, 1, "unknown=1"), -1);
     EXPECT_EQ(whole::PatchEmbedPrepare(&owner.runtime, 0, meta_in, 4, &meta_out, 1, bad_prec_attrs.c_str()), -1);
+    EXPECT_EQ(whole::PatchEmbedPrepare(&owner.runtime, 0, meta_in, 4, &meta_out, 1, obsolete_lut_attrs.c_str()), -1);
+    EXPECT_EQ(whole::PatchEmbedPrepare(&owner.runtime, 0, meta_in, 4, &meta_out, 1, bad_norm_len_attrs.c_str()), -1);
 
     ASSERT_EQ(whole::PatchEmbedPrepare(&owner.runtime, 0, meta_in, 4, &meta_out, 1, valid_attrs.c_str()), 0);
     ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
@@ -1426,7 +1435,7 @@ TEST(SharedContribWorkspace, PatchEmbedWholeOperatorPrepareBindAndForward) {
         DLTensor          meta_out2 = MakeTensor(nullptr, Dtype<float>(), 3, y2_shape);
         const std::string attrs2 =
             "data_format=NCHW;epilogue=" + ep_str +
-            ";has_lut=false;has_residual=false;kb=8;logical_weight_shape=48,3,4,4;mb=8;"
+            ";has_residual=false;kb=8;logical_weight_shape=48,3,4,4;mb=8;"
             "merge_factors=;nb=16;out_dtype=undefined;output_format=NLC;perm_inner=true;precision=float";
 
         Owner owner2(2);
@@ -1465,6 +1474,53 @@ TEST(SharedContribWorkspace, PatchEmbedWholeOperatorPrepareBindAndForward) {
                 });
             },
             "smaller than prepared partition");
+    }
+
+    // UINT8 NHWC input with per-channel norm_scale/norm_bias attributes through PatchEmbedPrepare + Forward.
+    {
+        int64_t  u8_shape[]{ kN, kH, kW, kIc };
+        int64_t  u8_w_shape[]{ 1, kNc, kKc, kKb, kNb };
+        DLTensor u8_meta_in[]{
+            MakeTensor(nullptr, ::spacemit::core::dtype::kUInt8, 4, u8_shape),
+            MakeTensor(nullptr, Dtype<float>(), 5, u8_w_shape),
+            MakeTensor(nullptr, Dtype<float>(), 1, oc_shape),
+            MakeTensor(nullptr, Dtype<float>(), 1, p_shape),
+        };
+        const std::string u8_attrs = "data_format=NHWC;epilogue=" + ep_str +
+                                     ";has_residual=false;kb=8;logical_weight_shape=16,3,4,4;mb=8;"
+                                     "merge_factors=;nb=16;norm_bias=-1.0,-0.5,0.25;norm_scale=0.0625,0.125,0.25;"
+                                     "out_dtype=undefined;output_format=NLC;perm_inner=true;precision=float";
+        Owner u8_owner(2);
+        ASSERT_EQ(whole::PatchEmbedPrepare(&u8_owner.runtime, 0, u8_meta_in, 4, &meta_out, 1, u8_attrs.c_str()), 0);
+        ASSERT_EQ(whole::BindContribOperatorWorkspace(&u8_owner.runtime, 6001), 0);
+
+        std::vector<uint8_t> x_u8(kN * kH * kW * kIc);
+        for (size_t i = 0; i < x_u8.size(); ++i) {
+            x_u8[i] = static_cast<uint8_t>((i % 3 == 0) ? 32 : (i % 3 == 1 ? 12 : 4));
+        }
+        // Per-channel normalized values: ch0: 32*0.0625 - 1 = 1.0, ch1: 12*0.125 - 0.5 = 1.0, ch2: 4*0.25 + 0.25 = 1.25.
+        // Sum over 4*4 patch: 16 * (1.0 + 1.0 + 1.25) = 52.0.
+        std::vector<float> y_u8(kN * 4 * kOc, -99.0f);
+        DLTensor           u8_live_in[]{
+            MakeTensor(x_u8.data(), ::spacemit::core::dtype::kUInt8, 4, u8_shape),
+            MakeTensor(w.data(), Dtype<float>(), 5, u8_w_shape),
+            MakeTensor(bias.data(), Dtype<float>(), 1, oc_shape),
+            MakeTensor(pad.data(), Dtype<float>(), 1, p_shape),
+        };
+        DLTensor u8_live_out = MakeTensor(y_u8.data(), Dtype<float>(), 3, y_shape);
+
+        spert::Stream stream_u8(spert::default_backend(), 2);
+        ASSERT_TRUE(stream_u8.valid());
+        ASSERT_TRUE(LaunchWorkers(stream_u8, 2, [&](spert::Context * worker) {
+            whole::PatchEmbedForward(worker, u8_owner.slot, u8_live_in, 4, &u8_live_out, 1);
+        }));
+        for (int64_t tok = 0; tok < 4; ++tok) {
+            for (int64_t o = 0; o < kOc; ++o) {
+                const float expected = 52.0f * 0.25f * static_cast<float>(o + 1) + 0.5f;
+                EXPECT_NEAR(y_u8[static_cast<size_t>(tok * kOc + o)], expected, 1e-4f)
+                    << "u8 tok=" << tok << " o=" << o;
+            }
+        }
     }
 }
 

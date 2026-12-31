@@ -14,7 +14,7 @@ namespace {
 namespace pe = mlir::speir::speoperator::patch_embed_detail;
 using detail::Multiply;
 
-constexpr size_t kPatchEmbedMmt4dPirSlots = 11U;
+constexpr size_t kPatchEmbedMmt4dPirSlots = 10U;
 
 bool ExactSameInPlaceLayout(const TensorLayout & a, const TensorLayout & b) {
     if (a.shape != b.shape || a.element_bytes != b.element_bytes || a.strides.size() != b.strides.size()) {
@@ -44,18 +44,27 @@ pe::Attributes ParseAttributes(const OperatorItem & item) {
     SPINE_EXPECT((merge.size() % 2) == 0 && static_cast<int64_t>(merge.size() / 2) <= pe::kMaxMergeDepth,
                  "patch_embed_mmt4d invalid merge_factors");
 
-    a.oc           = logical_w[0];
-    a.ic           = logical_w[1];
-    a.ph           = logical_w[2];
-    a.pw           = logical_w[3];
-    a.mb           = item.GetIntAttribute("mb");
-    a.nb           = item.GetIntAttribute("nb");
-    a.kb           = item.GetIntAttribute("kb");
-    a.perm_inner   = item.GetBoolAttribute("perm_inner", false);
-    a.nhwc         = (df == "NHWC");
-    a.has_lut      = item.GetBoolAttribute("has_lut", false);
-    a.has_residual = item.GetBoolAttribute("has_residual", false);
-    a.epilogue     = static_cast<size_t>(item.GetIntAttribute("epilogue", EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP));
+    a.oc                  = logical_w[0];
+    a.ic                  = logical_w[1];
+    a.ph                  = logical_w[2];
+    a.pw                  = logical_w[3];
+    a.mb                  = item.GetIntAttribute("mb");
+    a.nb                  = item.GetIntAttribute("nb");
+    a.kb                  = item.GetIntAttribute("kb");
+    a.perm_inner          = item.GetBoolAttribute("perm_inner", false);
+    a.nhwc                = (df == "NHWC");
+    a.has_residual        = item.GetBoolAttribute("has_residual", false);
+    a.epilogue            = static_cast<size_t>(item.GetIntAttribute("epilogue", EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP));
+    const auto norm_scale = item.GetFloatsAttribute("norm_scale", {});
+    const auto norm_bias  = item.GetFloatsAttribute("norm_bias", {});
+    SPINE_EXPECT(
+        norm_scale.size() == norm_bias.size() && static_cast<int64_t>(norm_scale.size()) <= pe::kMaxNormChannels,
+        "patch_embed_mmt4d invalid norm_scale/norm_bias");
+    a.norm_count = static_cast<int64_t>(norm_scale.size());
+    for (int64_t i = 0; i < a.norm_count; ++i) {
+        a.norm_scale[i] = norm_scale[static_cast<size_t>(i)];
+        a.norm_bias[i]  = norm_bias[static_cast<size_t>(i)];
+    }
     if (of == "NLC") {
         a.output_kind = 0;
     } else if (of == "LC") {
@@ -90,12 +99,12 @@ void ValidatePirSlots(const OperatorItem &                 item,
     const bool   expect_scale      = selection.is_int8;
     const bool   expect_corr       = selection.is_int8 && !selection.is_hp;
     const bool   expect_out_zp     = selection.is_int8 && !selection.is_hp && !selection.is_dequant;
-    SPINE_EXPECT(
-        inputs.size() == kPatchEmbedMmt4dPirSlots && item.HasInput(0) && item.HasInput(1) && item.HasInput(2) &&
-            item.HasInput(3) && item.HasInput(4) == cur.has_lut && item.HasInput(5) == cur.has_residual &&
-            item.HasInput(6) == expect_scale && item.HasInput(7) == expect_corr && item.HasInput(8) == expect_out_zp &&
-            item.HasInput(9) == fused_input_quant && item.HasInput(10) == fused_input_quant,
-        "patch_embed_mmt4d requires 11 fixed positional slots matching precision/epilogue/has_lut/has_residual");
+    SPINE_EXPECT(inputs.size() == kPatchEmbedMmt4dPirSlots && item.HasInput(0) && item.HasInput(1) &&
+                     item.HasInput(2) && item.HasInput(3) && item.HasInput(4) == cur.has_residual &&
+                     item.HasInput(5) == expect_scale && item.HasInput(6) == expect_corr &&
+                     item.HasInput(7) == expect_out_zp && item.HasInput(8) == fused_input_quant &&
+                     item.HasInput(9) == fused_input_quant,
+                 "patch_embed_mmt4d requires 10 fixed positional slots matching precision/epilogue/has_residual");
 }
 
 DLTensor MakeDescriptor(const SpineTensorInfo & info,
@@ -125,7 +134,7 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
                             const NativeKernelOptions &          options) {
         const auto attrs = ParseAttributes(item);
         SPINE_EXPECT(inputs.size() == kPatchEmbedMmt4dPirSlots && item.HasInput(0) && item.HasInput(1),
-                     "patch_embed_mmt4d requires 11 fixed positional slots");
+                     "patch_embed_mmt4d requires 10 fixed positional slots");
         const bool prec_is_int8 = (item.GetStringAttribute("precision", "float") == "int8");
         SPINE_EXPECT(prec_is_int8 == (inputs[1].dtype == core::dtype::kInt8),
                      "patch_embed_mmt4d precision attribute disagrees with packed weight dtype");
@@ -151,17 +160,21 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
         SPINE_EXPECT(prec_is_int8 == selection_.is_int8 && next.ph == cur.ph && next.pw == cur.pw &&
                          next.ic == cur.ic && next.oc == cur.oc && next.mb == cur.mb && next.nb == cur.nb &&
                          next.kb == cur.kb && next.perm_inner == cur.perm_inner && next.nhwc == cur.nhwc &&
-                         next.has_lut == cur.has_lut && next.has_residual == cur.has_residual &&
+                         next.has_residual == cur.has_residual && next.norm_count == cur.norm_count &&
                          next.epilogue == cur.epilogue && next.output_kind == cur.output_kind &&
                          next.merge_depth == cur.merge_depth,
                      "patch_embed_mmt4d redispatch changes immutable selection");
+        for (int64_t i = 0; i < cur.norm_count; ++i) {
+            SPINE_EXPECT(next.norm_scale[i] == cur.norm_scale[i] && next.norm_bias[i] == cur.norm_bias[i],
+                         "patch_embed_mmt4d redispatch changes norm_scale/norm_bias");
+        }
         for (int64_t i = 0; i < cur.merge_depth; ++i) {
             SPINE_EXPECT(next.merge_h[i] == cur.merge_h[i] && next.merge_w[i] == cur.merge_w[i],
                          "patch_embed_mmt4d redispatch changes merge_factors");
         }
         ValidatePirSlots(item, inputs, selection_);
 
-        // Compact the 11 fixed PIR slots into the shared contrib_ops non-null ABI.
+        // Compact the 10 fixed PIR slots into the shared contrib_ops non-null ABI.
         active_pir_slots_.clear();
         active_pir_slots_.push_back(0);
         active_pir_slots_.push_back(1);
@@ -182,7 +195,7 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
             TensorBytes(inputs[pir_slot]);
             layouts_[k] = detail::Layout(inputs[pir_slot]);
             in_desc[k]  = MakeDescriptor(inputs[pir_slot], &in_shapes[k], &in_strides[k]);
-            if (pir_slot != 0 && pir_slot != 5) {
+            if (pir_slot != 0 && pir_slot != 4) {
                 SPINE_EXPECT(layouts_[k].Compact(), "patch_embed_mmt4d prepared operand at slot {} must be compact",
                              pir_slot);
             }
@@ -206,7 +219,7 @@ class SpinePatchEmbedDispatch final : public ComputeDispatch {
              spert::Context *                context) const override {
         detail::ValidateWorker(worker_id, worker_num, workers_);
         SPINE_EXPECT(worker_num == workers_, "patch_embed_mmt4d worker count mismatch");
-        SPINE_EXPECT(inputs.size() == kPatchEmbedMmt4dPirSlots, "patch_embed_mmt4d expects 11 fixed PIR input slots");
+        SPINE_EXPECT(inputs.size() == kPatchEmbedMmt4dPirSlots, "patch_embed_mmt4d expects 10 fixed PIR input slots");
 
         std::array<const DLTensor *, kPatchEmbedMmt4dPirSlots> compact_inputs{};
         const size_t                                           n_active = active_pir_slots_.size();

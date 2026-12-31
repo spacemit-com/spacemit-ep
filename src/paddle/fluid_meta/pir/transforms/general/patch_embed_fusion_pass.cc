@@ -207,6 +207,15 @@ bool SameStaticOrSymbolicDim(::pir::Value                             a,
     return ::pir::ArrayAttribute::get(ctx, elems);
 }
 
+::pir::ArrayAttribute MakeFloatArrayAttr(::pir::IrContext * ctx, const std::vector<float> & values) {
+    std::vector<::pir::Attribute> elems;
+    elems.reserve(values.size());
+    for (float v : values) {
+        elems.push_back(::pir::FloatAttribute::get(ctx, v));
+    }
+    return ::pir::ArrayAttribute::get(ctx, elems);
+}
+
 bool IsFloatOrHalf(::pir::Type t) {
     return t && (t.isa<::pir::Float16Type>() || t.isa<::pir::Float32Type>());
 }
@@ -332,14 +341,13 @@ float RoundCompute(float v, bool is_fp16) {
 }
 
 // Pure read-only match result for optional upstream preprocessing (NCHW
-// Transpose, FP32->FP16 Cast, and UINT8 affine normalization LUT). Constant
-// materialization is deferred until after the entire PatchEmbed match passes.
+// Transpose, FP32->FP16 Cast, and UINT8 affine normalization scale/bias).
 struct UpstreamPlan {
     ::pir::Value                    x;
     std::string                     data_format;
-    bool                            has_lut{ false };
-    int64_t                         lut_rows{ 0 };
-    std::vector<uint8_t>            lut_bytes;
+    bool                            absorbed_u8_norm{ false };
+    std::vector<float>              norm_scale;
+    std::vector<float>              norm_bias;
     bool                            absorbed_any{ false };
     std::vector<::pir::Operation *> ops_to_cleanup;
 };
@@ -352,8 +360,8 @@ bool MatchUint8NormChain(::pir::Value                      cur,
                          const std::vector<::pir::Value> * outputs,
                          const TensorDataContext &         constants,
                          ::pir::Value *                    u8_input,
-                         int64_t *                         lut_rows_out,
-                         std::vector<uint8_t> *            lut_bytes_out,
+                         std::vector<float> *              norm_scale_out,
+                         std::vector<float> *              norm_bias_out,
                          std::vector<::pir::Operation *> * consumed) {
     std::vector<AffineStep>         rev_steps;
     std::vector<::pir::Operation *> chain_ops;
@@ -481,71 +489,93 @@ bool MatchUint8NormChain(::pir::Value                      cur,
         return false;
     }
 
-    const bool    out_fp16 = out_compute_dtype.isa<::pir::Float16Type>();
-    const int64_t rows     = any_per_channel ? channels : 1;
-    std::vector<uint8_t> lut_bytes(static_cast<size_t>(rows) * 256U *
-                                   (out_fp16 ? sizeof(::phi::dtype::float16) : sizeof(float)));
+    constexpr int64_t kMaxNormChannels = 16;
+    const bool        out_fp16         = out_compute_dtype.isa<::pir::Float16Type>();
+    const int64_t     rows             = any_per_channel ? channels : 1;
+    if (rows > kMaxNormChannels) {
+        return false;
+    }
+
+    std::vector<float> scales(static_cast<size_t>(rows));
+    std::vector<float> biases(static_cast<size_t>(rows));
+    bool               is_identity = true;
     for (int64_t r = 0; r < rows; ++r) {
-        for (int u = 0; u < 256; ++u) {
-            float val = static_cast<float>(u);
-            for (auto it = rev_steps.rbegin(); it != rev_steps.rend(); ++it) {
-                const bool s_fp16 = it->is_fp16;
-                if (it->kind == AffineStep::Kind::kCast) {
-                    val = RoundCompute(val, s_fp16);
-                    continue;
+        double scale = 1.0;
+        double bias  = 0.0;
+        for (auto it = rev_steps.rbegin(); it != rev_steps.rend(); ++it) {
+            if (it->kind == AffineStep::Kind::kCast) {
+                if (!std::isfinite(RoundCompute(static_cast<float>(bias), it->is_fp16)) ||
+                    !std::isfinite(RoundCompute(static_cast<float>(255.0 * scale + bias), it->is_fp16))) {
+                    return false;
                 }
-                if (it->kind == AffineStep::Kind::kScale) {
-                    const float sc = RoundCompute(static_cast<float>(it->rhs[0]), s_fp16);
-                    const float bi = RoundCompute(static_cast<float>(it->bias), s_fp16);
-                    if (it->bias_after_scale) {
-                        val = RoundCompute(RoundCompute(val * sc, s_fp16) + bi, s_fp16);
-                    } else {
-                        val = RoundCompute(RoundCompute(val + bi, s_fp16) * sc, s_fp16);
-                    }
-                    continue;
-                }
-                const float c =
-                    RoundCompute(static_cast<float>(it->rhs[it->per_channel ? static_cast<size_t>(r) : 0]), s_fp16);
-                switch (it->kind) {
-                    case AffineStep::Kind::kAdd:
-                        val = RoundCompute(val + c, s_fp16);
-                        break;
-                    case AffineStep::Kind::kSubRhs:
-                        val = RoundCompute(val - c, s_fp16);
-                        break;
-                    case AffineStep::Kind::kSubLhs:
-                        val = RoundCompute(c - val, s_fp16);
-                        break;
-                    case AffineStep::Kind::kMul:
-                        val = RoundCompute(val * c, s_fp16);
-                        break;
-                    case AffineStep::Kind::kDivRhs:
-                        if (c == 0.0f) {
-                            return false;
-                        }
-                        val = RoundCompute(val / c, s_fp16);
-                        break;
-                    case AffineStep::Kind::kScale:
-                    case AffineStep::Kind::kCast:
-                        break;
-                }
+                continue;
             }
-            val = RoundCompute(val, out_fp16);
-            if (!std::isfinite(val)) {
+            if (it->kind == AffineStep::Kind::kScale) {
+                const double sc = it->rhs[0];
+                const double bi = it->bias;
+                if (!std::isfinite(sc) || !std::isfinite(bi)) {
+                    return false;
+                }
+                if (it->bias_after_scale) {
+                    scale *= sc;
+                    bias = bias * sc + bi;
+                } else {
+                    bias = (bias + bi) * sc;
+                    scale *= sc;
+                }
+                continue;
+            }
+            const double c = it->rhs[it->per_channel ? static_cast<size_t>(r) : 0];
+            if (!std::isfinite(c)) {
                 return false;
             }
-            const size_t idx = static_cast<size_t>(r) * 256U + static_cast<size_t>(u);
-            if (out_fp16) {
-                const ::phi::dtype::float16 h(val);
-                std::memcpy(lut_bytes.data() + idx * sizeof(h), &h, sizeof(h));
-            } else {
-                std::memcpy(lut_bytes.data() + idx * sizeof(val), &val, sizeof(val));
+            switch (it->kind) {
+                case AffineStep::Kind::kAdd:
+                    bias += c;
+                    break;
+                case AffineStep::Kind::kSubRhs:
+                    bias -= c;
+                    break;
+                case AffineStep::Kind::kSubLhs:
+                    scale = -scale;
+                    bias  = c - bias;
+                    break;
+                case AffineStep::Kind::kMul:
+                    scale *= c;
+                    bias *= c;
+                    break;
+                case AffineStep::Kind::kDivRhs:
+                    if (c == 0.0) {
+                        return false;
+                    }
+                    scale /= c;
+                    bias /= c;
+                    break;
+                case AffineStep::Kind::kScale:
+                case AffineStep::Kind::kCast:
+                    break;
             }
+        }
+        const float sf = static_cast<float>(scale);
+        const float bf = static_cast<float>(bias);
+        if (!std::isfinite(sf) || !std::isfinite(bf) || !std::isfinite(RoundCompute(bf, out_fp16)) ||
+            !std::isfinite(RoundCompute(255.0f * sf + bf, out_fp16))) {
+            return false;
+        }
+        scales[static_cast<size_t>(r)] = sf;
+        biases[static_cast<size_t>(r)] = bf;
+        if (sf != 1.0f || bf != 0.0f) {
+            is_identity = false;
         }
     }
 
-    *lut_rows_out  = rows;
-    *lut_bytes_out = std::move(lut_bytes);
+    if (is_identity) {
+        norm_scale_out->clear();
+        norm_bias_out->clear();
+    } else {
+        *norm_scale_out = std::move(scales);
+        *norm_bias_out  = std::move(biases);
+    }
     consumed->insert(consumed->end(), chain_ops.begin(), chain_ops.end());
     return true;
 }
@@ -575,19 +605,19 @@ UpstreamPlan PlanUpstream(::pir::Value                      input,
         }
     }
 
-    // Step 2: Absorb UINT8 affine norm chain (including Scale and u8->f32->f16) -> 256-entry LUT.
+    // Step 2: Absorb UINT8 affine norm chain (including Scale and u8->f32->f16) -> norm_scale/norm_bias.
     ::pir::Value                    u8_in;
-    int64_t                         lut_rows = 0;
-    std::vector<uint8_t>            lut_bytes;
-    std::vector<::pir::Operation *> lut_ops;
+    std::vector<float>              norm_scale;
+    std::vector<float>              norm_bias;
+    std::vector<::pir::Operation *> norm_ops;
     if (MatchUint8NormChain(res.x, block, res.data_format, channels, compute_dtype, outputs, constants, &u8_in,
-                            &lut_rows, &lut_bytes, &lut_ops)) {
-        res.x            = u8_in;
-        res.has_lut      = true;
-        res.lut_rows     = lut_rows;
-        res.lut_bytes    = std::move(lut_bytes);
-        res.absorbed_any = true;
-        res.ops_to_cleanup.insert(res.ops_to_cleanup.end(), lut_ops.begin(), lut_ops.end());
+                            &norm_scale, &norm_bias, &norm_ops)) {
+        res.x                = u8_in;
+        res.absorbed_u8_norm = true;
+        res.norm_scale       = std::move(norm_scale);
+        res.norm_bias        = std::move(norm_bias);
+        res.absorbed_any     = true;
+        res.ops_to_cleanup.insert(res.ops_to_cleanup.end(), norm_ops.begin(), norm_ops.end());
         return res;
     }
 
@@ -715,21 +745,11 @@ Int8UpstreamPlan PlanInt8Upstream(::pir::Value                      input,
     return res;
 }
 
-::pir::Value MaterializeLut(UpstreamPlan & plan, ::pir::Type compute_dtype, ::pir::Block & block, TensorDataContext & constants) {
-    if (!plan.has_lut) {
-        return {};
-    }
-    auto * ctx  = ::pir::IrContext::Instance();
-    auto   type = DenseTensorType::get(ctx, compute_dtype, ::common::make_ddim({ plan.lut_rows, 256 }));
-    return constants.RegisterConstant(block, type, std::move(plan.lut_bytes), "patch_embed_norm_lut");
-}
-
 ::pir::Operation * BuildPatchEmbedOp(::pir::Operation *           anchor,
                                      ::pir::Block &               block,
                                      ::pir::Value                 x,
                                      ::pir::Value                 weight,
                                      ::pir::Value                 bias,
-                                     ::pir::Value                 norm_lut,
                                      const std::vector<int64_t> & patch_size,
                                      const std::vector<int64_t> & merge_factors,
                                      int64_t                      temporal_repeat,
@@ -737,15 +757,17 @@ Int8UpstreamPlan PlanInt8Upstream(::pir::Value                      input,
                                      const std::string &          weight_format,
                                      const std::string &          output_format,
                                      ::pir::Type                  out_dtype,
-                                     const std::string &          precision = "float",
-                                     ::pir::Value                 x_scale   = {},
-                                     ::pir::Value                 x_zp      = {},
-                                     ::pir::Value                 w_scale   = {},
-                                     ::pir::Value                 w_zp      = {},
-                                     ::pir::Value                 out_scale = {},
-                                     ::pir::Value                 out_zp    = {}) {
-    auto * ctx = anchor->ir_context();
-    std::vector<::pir::Value> operands(10);
+                                     const std::vector<float> &   norm_scale = {},
+                                     const std::vector<float> &   norm_bias  = {},
+                                     const std::string &          precision  = "float",
+                                     ::pir::Value                 x_scale    = {},
+                                     ::pir::Value                 x_zp       = {},
+                                     ::pir::Value                 w_scale    = {},
+                                     ::pir::Value                 w_zp       = {},
+                                     ::pir::Value                 out_scale  = {},
+                                     ::pir::Value                 out_zp     = {}) {
+    auto *                    ctx = anchor->ir_context();
+    std::vector<::pir::Value> operands(9);
     operands[0] = x;
     operands[1] = weight;
     operands[2] = bias;
@@ -755,7 +777,6 @@ Int8UpstreamPlan PlanInt8Upstream(::pir::Value                      input,
     operands[6] = w_zp;
     operands[7] = out_scale;
     operands[8] = out_zp;
-    operands[9] = norm_lut;
 
     ::pir::AttributeMap attrs;
     attrs["patch_size"]      = MakeInt64ArrayAttr(ctx, patch_size);
@@ -766,6 +787,8 @@ Int8UpstreamPlan PlanInt8Upstream(::pir::Value                      input,
     attrs["weight_format"]   = ::pir::StrAttribute::get(ctx, weight_format);
     attrs["output_format"]   = ::pir::StrAttribute::get(ctx, output_format);
     attrs["precision"]       = ::pir::StrAttribute::get(ctx, precision);
+    attrs["norm_scale"]      = MakeFloatArrayAttr(ctx, norm_scale);
+    attrs["norm_bias"]       = MakeFloatArrayAttr(ctx, norm_bias);
     attrs["out_dtype"]       = ::paddle::dialect::DataTypeAttribute::get(ctx, ToPhiDataType(out_dtype));
 
     std::vector<::pir::Type> in_types;
@@ -1042,14 +1065,14 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *                       conv,
     std::vector<::pir::Operation *> upstream_cleanup;
 
     if (!is_int8) {
-        auto       up                     = PlanUpstream(x_in, data_format, ic, compute_dtype, block, outputs, constants);
-        const bool absorbed_layout_or_lut = (up.data_format != data_format) || up.has_lut;
-        if (!absorbed_layout_or_lut && !has_downstream_flatten && ic >= 8) {
+        auto       up                      = PlanUpstream(x_in, data_format, ic, compute_dtype, block, outputs, constants);
+        const bool absorbed_layout_or_norm = (up.data_format != data_format) || up.absorbed_u8_norm;
+        if (!absorbed_layout_or_norm && !has_downstream_flatten && ic >= 8) {
             return false;
         }
-        const ::pir::Value norm_lut = MaterializeLut(up, compute_dtype, block, constants);
-        pe = BuildPatchEmbedOp(replace_anchor, block, up.x, w_in, bias, norm_lut, { ph, pw }, {},
-                               /*temporal_repeat=*/1, up.data_format, "OIHW", output_format, out_dtype);
+        pe = BuildPatchEmbedOp(replace_anchor, block, up.x, w_in, bias, { ph, pw }, {},
+                               /*temporal_repeat=*/1, up.data_format, "OIHW", output_format, out_dtype, up.norm_scale,
+                               up.norm_bias);
         upstream_cleanup = std::move(up.ops_to_cleanup);
     } else {
         auto       up = PlanInt8Upstream(x_in, data_format, x_scale, x_zp, block, outputs, constants);
@@ -1057,8 +1080,8 @@ bool TryFuseConv2dPatchEmbed(::pir::Operation *                       conv,
         if (!absorbed_layout_or_quant && !has_downstream_flatten && ic >= 8) {
             return false;
         }
-        pe = BuildPatchEmbedOp(replace_anchor, block, up.x, w_in, bias, /*norm_lut=*/{}, { ph, pw }, {},
-                               /*temporal_repeat=*/1, up.data_format, "OIHW", output_format, out_dtype, "int8",
+        pe = BuildPatchEmbedOp(replace_anchor, block, up.x, w_in, bias, { ph, pw }, {},
+                               /*temporal_repeat=*/1, up.data_format, "OIHW", output_format, out_dtype, {}, {}, "int8",
                                x_scale, x_zp, w_scale, w_zp, out_scale, out_zp);
         upstream_cleanup = std::move(up.ops_to_cleanup);
     }
@@ -1482,10 +1505,9 @@ bool TryFuseMatmulPatchEmbed(::pir::Operation *          mm,
         return false;
     }
 
-    const ::pir::Value norm_lut      = MaterializeLut(up, compute_dtype, block, constants);
-    const std::string  weight_format = (temporal_repeat > 1) ? "OITHW" : "OIHW";
-    auto * pe = BuildPatchEmbedOp(mm, block, up.x, norm_weight, bias, norm_lut, { ph, pw }, merge_factors,
-                                  temporal_repeat, up.data_format, weight_format, "LC", compute_dtype);
+    const std::string weight_format = (temporal_repeat > 1) ? "OITHW" : "OIHW";
+    auto * pe = BuildPatchEmbedOp(mm, block, up.x, norm_weight, bias, { ph, pw }, merge_factors, temporal_repeat,
+                                  up.data_format, weight_format, "LC", compute_dtype, up.norm_scale, up.norm_bias);
     CopySourceProvenance(mm->result(0), pe->result(0));
     ReplaceValueAndOutputs(mm->result(0), pe->result(0), outputs);
 

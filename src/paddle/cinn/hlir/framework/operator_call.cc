@@ -38,10 +38,10 @@ constexpr OperatorCallSpec kOperators[] = {
     // feature and the fill value (the activation zero point).
     { "pd_op.permute_expand_single_axis", "mlir::speir::speoperator", "PermuteExpandSingleAxisForward",
      "PermuteExpandSingleAxisPrepare",                                                                                            4, 2, 2, 1, GroupExecutionKind::kWholeOperator },
-    // Target-specialized fused patch embedding (4 required + up to 7 optional
+    // Target-specialized fused patch embedding (4 required + up to 6 optional
     // non-null compacted descriptors).
     { "pd_op.patch_embed_mmt4d",          "mlir::speir::speoperator", "PatchEmbedForward",              "PatchEmbedPrepare",
-      4, 4, 11, 1, GroupExecutionKind::kWholeOperator },
+      4, 4, 10, 1, GroupExecutionKind::kWholeOperator },
 };
 
 void Require(bool condition, const char * reason) {
@@ -173,22 +173,39 @@ std::string SerializeAttribute(const std::string & key, const ::pir::Attribute &
     if (auto dtype = value.dyn_cast<::paddle::dialect::DataTypeAttribute>()) {
         return key + "=" + ::phi::DataTypeToString(dtype.data());
     }
-    // One-dimensional integer arrays (a padding list, a shape) are part of the
-    // same contract: comma-separated, so the `;` separator stays unambiguous.
+    // One-dimensional integer or finite float arrays are part of the same
+    // contract: comma-separated, so the `;` separator stays unambiguous.
     if (auto array = value.dyn_cast<::pir::ArrayAttribute>()) {
-        std::string text = key + "=";
-        for (size_t i = 0; i < array.size(); ++i) {
-            auto element = array.at(i).dyn_cast<::pir::Int64Attribute>();
-            Require(static_cast<bool>(element),
-                    ("whole-operator attribute '" + key + "' array must hold int64 elements").c_str());
-            if (i) {
-                text += ",";
+        std::ostringstream text;
+        text.imbue(std::locale::classic());
+        text << key << "=";
+        if (array.size() > 0 && array.at(0).isa<::pir::FloatAttribute>()) {
+            text << std::setprecision(std::numeric_limits<float>::max_digits10);
+            for (size_t i = 0; i < array.size(); ++i) {
+                auto element = array.at(i).dyn_cast<::pir::FloatAttribute>();
+                Require(static_cast<bool>(element) && std::isfinite(element.data()),
+                        ("whole-operator attribute '" + key + "' array must hold finite float32 elements").c_str());
+                if (i) {
+                    text << ",";
+                }
+                text << element.data();
             }
-            text += std::to_string(element.data());
+        } else {
+            for (size_t i = 0; i < array.size(); ++i) {
+                auto element = array.at(i).dyn_cast<::pir::Int64Attribute>();
+                Require(static_cast<bool>(element),
+                        ("whole-operator attribute '" + key + "' array must hold int64 or float32 elements").c_str());
+                if (i) {
+                    text << ",";
+                }
+                text << element.data();
+            }
         }
-        return text;
+        return text.str();
     }
-    Require(false, ("whole-operator attribute '" + key + "' must be float32, int64, bool, string or an int64 array").c_str());
+    Require(false,
+            ("whole-operator attribute '" + key + "' must be float32, int64, bool, string or an int64/float32 array")
+                .c_str());
     return std::string();
 }
 

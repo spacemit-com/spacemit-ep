@@ -398,10 +398,10 @@ class ConvAddFusionPass final : public ::pir::Pass {
 
         auto * ctx      = add->ir_context();
         auto   operands = producer->operands_source();
-        if (operands.size() != 11U) {
+        if (operands.size() != 10U) {
             return false;
         }
-        operands[5] = residual;
+        operands[4] = residual;
         const auto read_int_vec = [&](const char * key) {
             std::vector<int64_t> out;
             if (const auto arr = producer->attribute<::pir::ArrayAttribute>(key)) {
@@ -416,12 +416,24 @@ class ConvAddFusionPass final : public ::pir::Pass {
             }
             return out;
         };
+        const auto read_float_vec = [&](const char * key) {
+            std::vector<float> out;
+            if (const auto arr = producer->attribute<::pir::ArrayAttribute>(key)) {
+                out.reserve(arr.size());
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (const auto f = arr.at(i).dyn_cast<::pir::FloatAttribute>()) {
+                        out.push_back(f.data());
+                    } else if (const auto d = arr.at(i).dyn_cast<::pir::DoubleAttribute>()) {
+                        out.push_back(static_cast<float>(d.data()));
+                    }
+                }
+            }
+            return out;
+        };
         const auto read_str = [&](const char * key, const std::string & def) {
             const auto s = producer->attribute<::pir::StrAttribute>(key);
             return s ? s.AsString() : def;
         };
-        const bool has_lut =
-            producer->attribute<::pir::BoolAttribute>("has_lut") && producer->attribute<::pir::BoolAttribute>("has_lut").data();
         ::phi::DataType out_phi_dtype = ::phi::DataType::UNDEFINED;
         if (const auto od = producer->attribute<::paddle::dialect::DataTypeAttribute>("out_dtype")) {
             out_phi_dtype = od.data();
@@ -430,9 +442,9 @@ class ConvAddFusionPass final : public ::pir::Pass {
         builder.set_insertion_point(add);
         auto fused = builder.Build<::paddle::dialect::PatchEmbedMmt4dOp>(
             operands[0], operands[1], operands[2], operands[3], operands[4], operands[5], operands[6], operands[7],
-            operands[8], operands[9], operands[10], read_int_vec("logical_weight_shape"), read_int_vec("merge_factors"),
+            operands[8], operands[9], read_int_vec("logical_weight_shape"), read_int_vec("merge_factors"),
             read_str("data_format", "NHWC"), read_str("output_format", "NLC"), mb, nb, kb, perm_inner, epilogue,
-            prec_str, has_lut, /*has_residual=*/true, out_phi_dtype);
+            prec_str, /*has_residual=*/true, read_float_vec("norm_scale"), read_float_vec("norm_bias"), out_phi_dtype);
         ::pir::CopySourceProvenance(add->result(0), fused.result(0));
         ::pir::ReplaceValueAndOutputs(add->result(0), fused.result(0), &outputs);
         add->Erase();

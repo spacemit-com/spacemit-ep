@@ -51,6 +51,20 @@ std::string ReadStrAttr(const pir::Operation * op, const std::string & name) {
     return attr ? attr.AsString() : "";
 }
 
+std::vector<float> ReadFloatArrayAttr(const pir::Operation * op, const std::string & name) {
+    std::vector<float> out;
+    const auto         attr = op->attribute(name);
+    if (!attr) {
+        return out;
+    }
+    if (const auto arr = attr.dyn_cast<pir::ArrayAttribute>()) {
+        for (size_t i = 0; i < arr.size(); ++i) {
+            out.push_back(arr.at(i).dyn_cast<pir::FloatAttribute>().data());
+        }
+    }
+    return out;
+}
+
 bool ReadBoolAttr(const pir::Operation * op, const std::string & name) {
     const auto attr = op->attribute<pir::BoolAttribute>(name);
     return attr ? attr.data() : false;
@@ -277,7 +291,8 @@ TEST(PatchEmbedFusion, Pattern1VitFp16FusesAndSpecializesOnlyForDefault) {
         ASSERT_EQ(pe_ops.size(), 1U);
         EXPECT_EQ(ReadStrAttr(pe_ops[0], "data_format"), "NCHW");
         EXPECT_EQ(ReadStrAttr(pe_ops[0], "output_format"), "NLC");
-        EXPECT_FALSE(ReadBoolAttr(pe_ops[0], "has_lut"));
+        EXPECT_TRUE(ReadFloatArrayAttr(pe_ops[0], "norm_scale").empty());
+        EXPECT_TRUE(ReadFloatArrayAttr(pe_ops[0], "norm_bias").empty());
         EXPECT_FALSE(ReadBoolAttr(pe_ops[0], "has_residual"));
         EXPECT_TRUE(opt.OwnedByInit(pe_ops[0]->operand_source(1)));
         EXPECT_EQ(opt.Prepared("pd_op.matmul_mmt4d_pack_weight").size(), 1U);
@@ -443,12 +458,13 @@ TEST(PatchEmbedFusion, Pattern2MiniCpmDynamicLutAndResidualFusion) {
         EXPECT_EQ(ReadStrAttr(pe, "output_format"), "LC");
         EXPECT_EQ(ReadInt64ArrayAttr(pe, "patch_size"), (std::vector<int64_t>{ 14, 14 }));
         EXPECT_EQ(ReadInt64ArrayAttr(pe, "merge_factors"), (std::vector<int64_t>{ 2, 2, 2, 2 }));
-        ASSERT_GE(pe->num_operands(), 10U);
-        ASSERT_TRUE(static_cast<bool>(pe->operand_source(9)));
-        const auto lut = imported.tensor_data.Read(pe->operand_source(9));
-        ASSERT_EQ(lut.size(), 256U);
-        EXPECT_NEAR(lut[0], -1.0, 1e-3);
-        EXPECT_NEAR(lut[255], 1.0, 1e-3);
+        ASSERT_EQ(pe->num_operands(), 9U);
+        const auto norm_scale = ReadFloatArrayAttr(pe, "norm_scale");
+        const auto norm_bias  = ReadFloatArrayAttr(pe, "norm_bias");
+        ASSERT_EQ(norm_scale.size(), 1U);
+        ASSERT_EQ(norm_bias.size(), 1U);
+        EXPECT_NEAR(norm_scale[0], 1.0f / 127.5f, 1e-6f);
+        EXPECT_NEAR(norm_bias[0], -1.0f, 1e-6f);
         EXPECT_TRUE(FindOps(*imported.program, "pd_op.matmul").empty());
     }
 
@@ -458,9 +474,11 @@ TEST(PatchEmbedFusion, Pattern2MiniCpmDynamicLutAndResidualFusion) {
         OptimizedGraph opt(std::move(graph), data, /*default_consumer=*/true);
         const auto     pe_ops = opt.Forward("pd_op.patch_embed_mmt4d");
         ASSERT_EQ(pe_ops.size(), 1U);
-        EXPECT_TRUE(ReadBoolAttr(pe_ops[0], "has_lut"));
+        EXPECT_EQ(ReadFloatArrayAttr(pe_ops[0], "norm_scale").size(), 1U);
+        EXPECT_EQ(ReadFloatArrayAttr(pe_ops[0], "norm_bias").size(), 1U);
         EXPECT_TRUE(ReadBoolAttr(pe_ops[0], "has_residual"));
-        EXPECT_EQ(pe_ops[0]->num_operands(), 11U);
+        EXPECT_EQ(pe_ops[0]->num_operands(), 10U);
+        EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(4)));
         EXPECT_TRUE(opt.Forward("pd_op.add").empty());
         EXPECT_EQ(opt.Prepared("pd_op.conv2d_mmt4d_pack_weight").size(), 1U);
         opt.ExpectInitIndependentOfInputs();
@@ -538,6 +556,13 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
         }
         return pir::ArrayAttribute::get(ctx, elems);
     };
+    auto mk_farr = [&](const std::vector<float> & vals) {
+        std::vector<pir::Attribute> elems;
+        for (float v : vals) {
+            elems.push_back(pir::FloatAttribute::get(ctx, v));
+        }
+        return pir::ArrayAttribute::get(ctx, elems);
+    };
 
     auto base_attrs = [&]() {
         pir::AttributeMap a;
@@ -549,12 +574,14 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
         a["weight_format"]   = pir::StrAttribute::get(ctx, "OIHW");
         a["output_format"]   = pir::StrAttribute::get(ctx, "NLC");
         a["precision"]       = pir::StrAttribute::get(ctx, "float");
+        a["norm_scale"]      = mk_farr({});
+        a["norm_bias"]       = mk_farr({});
         return a;
     };
 
     // 1. Non-divisible static H/W (20 % 14 != 0) must throw.
     {
-        std::vector<pir::Type> ins(10);
+        std::vector<pir::Type> ins(9);
         ins[0] = mk(f16, { 1, 20, 28, 3 });
         ins[1] = mk(f16, { 16, 3, 14, 14 });
         EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, base_attrs(), false), std::exception);
@@ -564,19 +591,37 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
     {
         auto attrs             = base_attrs();
         attrs["merge_factors"] = mk_arr({ 2, 2, 2 });
-        std::vector<pir::Type> ins(10);
+        std::vector<pir::Type> ins(9);
         ins[0] = mk(f16, { 1, 56, 56, 3 });
         ins[1] = mk(f16, { 16, 3, 14, 14 });
         EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, attrs, false), std::exception);
     }
 
-    // 3. norm_lut with float input must throw.
+    // 3. norm_scale/norm_bias with float input, mismatched length, non-finite float, or bad channel count must throw.
     {
-        std::vector<pir::Type> ins(10);
+        auto attrs          = base_attrs();
+        attrs["norm_scale"] = mk_farr({ 1.0f / 127.5f });
+        attrs["norm_bias"]  = mk_farr({ -1.0f });
+        std::vector<pir::Type> ins(9);
         ins[0] = mk(f32, { 1, 28, 28, 3 });
         ins[1] = mk(f32, { 16, 3, 14, 14 });
-        ins[9] = mk(f32, { 1, 256 });
-        EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, base_attrs(), false), std::exception);
+        EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, attrs, false), std::exception);
+
+        // Mismatched lengths on UINT8 input must throw.
+        ins[0]              = mk(u8, { 1, 28, 28, 3 });
+        attrs["norm_scale"] = mk_farr({ 1.0f, 1.0f, 1.0f });
+        attrs["norm_bias"]  = mk_farr({ 0.0f });
+        EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, attrs, false), std::exception);
+
+        // Channel count != 1 and != ic must throw.
+        attrs["norm_scale"] = mk_farr({ 1.0f, 1.0f });
+        attrs["norm_bias"]  = mk_farr({ 0.0f, 0.0f });
+        EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, attrs, false), std::exception);
+
+        // Non-finite scale must throw.
+        attrs["norm_scale"] = mk_farr({ std::numeric_limits<float>::infinity() });
+        attrs["norm_bias"]  = mk_farr({ 0.0f });
+        EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, attrs, false), std::exception);
     }
 
     // 4. NHWC output with non-empty merge_factors must throw.
@@ -584,14 +629,15 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
         auto attrs             = base_attrs();
         attrs["merge_factors"] = mk_arr({ 2, 2 });
         attrs["output_format"] = pir::StrAttribute::get(ctx, "NHWC");
-        std::vector<pir::Type> ins(10);
+        attrs["norm_scale"]    = mk_farr({ 1.0f / 127.5f });
+        attrs["norm_bias"]     = mk_farr({ -1.0f });
+        std::vector<pir::Type> ins(9);
         ins[0] = mk(u8, { 1, 56, 56, 3 });
         ins[1] = mk(f16, { 16, 3, 14, 14 });
-        ins[9] = mk(f16, { 1, 256 });
         EXPECT_THROW(paddle::dialect::ValidatePatchEmbed(ins, attrs, false), std::exception);
     }
 
-    // 5. Malformed 2-input precision=="int8" must throw (requires full 10-slot QDQ schema).
+    // 5. Malformed 2-input precision=="int8" must throw (requires full 9-slot QDQ schema).
     {
         auto attrs                = base_attrs();
         attrs["precision"]        = pir::StrAttribute::get(ctx, "int8");
@@ -606,19 +652,19 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
         attrs["patch_size"]    = mk_arr({ 1, 4 });
         attrs["strides"]       = mk_arr({ 1, 4 });
         attrs["merge_factors"] = mk_arr({ 2, 1 });
-        std::vector<pir::Type> ins(10);
+        std::vector<pir::Type> ins(9);
         ins[0]         = mk(f32, { 1, 4, 8, 3 });
         ins[1]         = mk(f32, { 16, 3, 1, 4 });
         const auto res = paddle::dialect::ValidatePatchEmbed(ins, attrs, true);
         EXPECT_EQ(res.out_dims, (std::vector<int64_t>{ 1, 8, 16 }));
     }
 
-    // 7. PatchEmbedMmt4d rejects FP16 prepared bias on float, mismatched 11-slot flags,
+    // 7. PatchEmbedMmt4d rejects FP16 prepared bias on float, mismatched 10-slot flags,
     // and invalid INT8 epilogue/slot combinations; generated PatchEmbedMmt4dOp builder
-    // works across all 4 float (lut, residual) combinations and INT8 HP/ordinary modes.
+    // works across all 4 float (norm, residual) combinations and INT8 HP/ordinary modes.
     {
         const auto i8        = pir::Int8Type::get(ctx);
-        auto       mmt_attrs = [&](bool has_lut, bool has_res, const std::string & prec = "float", int64_t ep = 136,
+        auto       mmt_attrs = [&](bool has_norm, bool has_res, const std::string & prec = "float", int64_t ep = 136,
                              phi::DataType od = phi::DataType::UNDEFINED) {
             pir::AttributeMap a;
             a["logical_weight_shape"] = mk_arr({ 16, 3, 4, 4 });
@@ -631,8 +677,9 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
             a["perm_inner"]           = pir::BoolAttribute::get(ctx, false);
             a["epilogue"]             = pir::Int64Attribute::get(ctx, ep);
             a["precision"]            = pir::StrAttribute::get(ctx, prec);
-            a["has_lut"]              = pir::BoolAttribute::get(ctx, has_lut);
             a["has_residual"]         = pir::BoolAttribute::get(ctx, has_res);
+            a["norm_scale"]           = has_norm ? mk_farr({ 1.0f / 127.5f }) : mk_farr({});
+            a["norm_bias"]            = has_norm ? mk_farr({ -1.0f }) : mk_farr({});
             if (od != phi::DataType::UNDEFINED) {
                 a["out_dtype"] = paddle::dialect::DataTypeAttribute::get(ctx, od);
             }
@@ -641,7 +688,7 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
 
         // FP16 prepared bias must be rejected for float precision.
         {
-            std::vector<pir::Type> ins(11);
+            std::vector<pir::Type> ins(10);
             ins[0] = mk(f16, { 1, 8, 8, 3 });
             ins[1] = mk(f16, { 1, 1, 6, 32, 8 });
             ins[2] = mk(f16, { 16 });  // invalid: prepared bias must be FP32
@@ -649,15 +696,16 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
             EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(ins, mmt_attrs(false, false), true), std::exception);
         }
 
-        // Residual-only must occupy slot 5, never slot 4.
+        // Residual flag must match slot 4 presence.
         {
-            std::vector<pir::Type> ins(11);
+            std::vector<pir::Type> ins(10);
             ins[0] = mk(f16, { 1, 8, 8, 3 });
             ins[1] = mk(f16, { 1, 1, 6, 32, 8 });
             ins[2] = mk(f32, { 16 });
             ins[3] = mk(f16, { 48 });
-            ins[4] = mk(f16, { 1, 4, 16 });  // wrong slot for residual
             EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(ins, mmt_attrs(false, true), true), std::exception);
+            ins[4] = mk(f16, { 1, 4, 16 });
+            EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(ins, mmt_attrs(false, false), true), std::exception);
         }
 
         // INT8 schema negative checks: temporal_repeat > 1 on patch_embed, missing x_scale on f32 x,
@@ -667,7 +715,7 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
             attrs["precision"]       = pir::StrAttribute::get(ctx, "int8");
             attrs["temporal_repeat"] = pir::Int64Attribute::get(ctx, 2);
             attrs["weight_format"]   = pir::StrAttribute::get(ctx, "OITHW");
-            std::vector<pir::Type> ins(10);
+            std::vector<pir::Type> ins(9);
             ins[0] = mk(i8, { 1, 8, 8, 3 });
             ins[1] = mk(i8, { 16, 3, 2, 4, 4 });
             ins[3] = mk(f32, { 1 });
@@ -682,28 +730,28 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
             // Ordinary INT8 requant with FP32 x but missing x_scale/x_zp MUST throw.
             const int64_t ep_req =
                 paddle::dialect::SpineEpilogue::kAddBiasRelu | paddle::dialect::SpineEpilogue::kRequant;
-            std::vector<pir::Type> ins(11);
+            std::vector<pir::Type> ins(10);
             ins[0] = mk(f32, { 1, 8, 8, 3 });
             ins[1] = mk(i8, { 1, 1, 3, 32, 16 });
             ins[2] = mk(f32, { 16 });
             ins[3] = mk(i8, { 48 });
-            ins[6] = mk(f32, { 16 });
-            ins[7] = mk(pir::Int32Type::get(ctx), { 1, 32 });
-            ins[8] = mk(i8, { 1 });
+            ins[5] = mk(f32, { 16 });
+            ins[6] = mk(pir::Int32Type::get(ctx), { 1, 32 });
+            ins[7] = mk(i8, { 1 });
             EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(
                              ins, mmt_attrs(false, false, "int8", ep_req, phi::DataType::INT8), true),
                          std::exception);
 
             // Adding scalar x_scale & x_zp makes it valid.
-            ins[9]         = mk(f32, { 1 });
-            ins[10]        = mk(i8, { 1 });
+            ins[8]         = mk(f32, { 1 });
+            ins[9]         = mk(i8, { 1 });
             const auto res = paddle::dialect::ValidatePatchEmbedMmt4d(
                 ins, mmt_attrs(false, false, "int8", ep_req, phi::DataType::INT8), true);
             EXPECT_EQ(res.out_dims, (std::vector<int64_t>{ 1, 4, 16 }));
             EXPECT_TRUE(res.out_dtype.isa<pir::Int8Type>());
 
             // INT8 output with has_residual=true MUST throw.
-            ins[5] = mk(i8, { 1, 4, 16 });
+            ins[4] = mk(i8, { 1, 4, 16 });
             EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(
                              ins, mmt_attrs(false, true, "int8", ep_req, phi::DataType::INT8), true),
                          std::exception);
@@ -713,42 +761,44 @@ TEST(PatchEmbedFusion, SchemaValidationRejectsInvalidContracts) {
             const int64_t ep_hp_deq = paddle::dialect::SpineEpilogue::kHpDequant |
                                       paddle::dialect::SpineEpilogue::kHpAddBias |
                                       paddle::dialect::SpineEpilogue::kRelu;
-            std::vector<pir::Type> ins(11);
+            std::vector<pir::Type> ins(10);
             ins[0]         = mk(i8, { 1, 8, 8, 3 });
             ins[1]         = mk(i8, { 1, 1, 3, 32, 16 });
             ins[2]         = mk(f16, { 16 });
             ins[3]         = mk(i8, { 48 });
-            ins[6]         = mk(f16, { 16 });
+            ins[5]         = mk(f16, { 16 });
             const auto res = paddle::dialect::ValidatePatchEmbedMmt4d(
                 ins, mmt_attrs(false, false, "int8", ep_hp_deq, phi::DataType::FLOAT32), true);
             EXPECT_TRUE(res.out_dtype.isa<pir::Float32Type>());
 
-            ins[7] = mk(pir::Int32Type::get(ctx), { 1, 32 });
+            ins[6] = mk(pir::Int32Type::get(ctx), { 1, 32 });
             EXPECT_THROW(paddle::dialect::ValidatePatchEmbedMmt4d(
                              ins, mmt_attrs(false, false, "int8", ep_hp_deq, phi::DataType::FLOAT32), true),
                          std::exception);
         }
 
-        // Build all 4 combinations with generated PatchEmbedMmt4dOp builder (11 fixed slots).
+        // Build all 4 combinations with generated PatchEmbedMmt4dOp builder (10 fixed slots).
         paddle::dialect::RegisterOperatorDialect();
-        for (bool has_lut : { false, true }) {
+        for (bool has_norm : { false, true }) {
             for (bool has_res : { false, true }) {
                 pir::Program prog(ctx);
                 pir::Builder builder(ctx, prog.block());
-                auto         x   = prog.block()->AddArg(mk(has_lut ? pir::Type(u8) : pir::Type(f16), { 1, 8, 8, 3 }));
+                auto         x   = prog.block()->AddArg(mk(has_norm ? pir::Type(u8) : pir::Type(f16), { 1, 8, 8, 3 }));
                 auto         w   = prog.block()->AddArg(mk(f16, { 1, 1, 6, 32, 8 }));
                 auto         b   = prog.block()->AddArg(mk(f32, { 16 }));
                 auto         p   = prog.block()->AddArg(mk(f16, { 48 }));
-                pir::Value   lut = has_lut ? prog.block()->AddArg(mk(f16, { 1, 256 })) : pir::Value{};
                 pir::Value   res = has_res ? prog.block()->AddArg(mk(f16, { 1, 4, 16 })) : pir::Value{};
-                auto         op  = builder.Build<paddle::dialect::PatchEmbedMmt4dOp>(
-                    x, w, b, p, lut, res, pir::Value{}, pir::Value{}, pir::Value{}, pir::Value{}, pir::Value{},
+                std::vector<float> ns = has_norm ? std::vector<float>{ 1.0f / 127.5f } : std::vector<float>{};
+                std::vector<float> nb = has_norm ? std::vector<float>{ -1.0f } : std::vector<float>{};
+                auto               op = builder.Build<paddle::dialect::PatchEmbedMmt4dOp>(
+                    x, w, b, p, res, pir::Value{}, pir::Value{}, pir::Value{}, pir::Value{}, pir::Value{},
                     std::vector<int64_t>{ 16, 3, 4, 4 }, std::vector<int64_t>{}, std::string("NHWC"),
                     std::string("NLC"), int64_t(16), int64_t(32), int64_t(8), false, int64_t(136), std::string("float"),
-                    has_lut, has_res, phi::DataType::FLOAT16);
-                EXPECT_EQ(op->num_operands(), 11U);
-                EXPECT_EQ(static_cast<bool>(op->operand_source(4)), has_lut);
-                EXPECT_EQ(static_cast<bool>(op->operand_source(5)), has_res);
+                    has_res, ns, nb, phi::DataType::FLOAT16);
+                EXPECT_EQ(op->num_operands(), 10U);
+                EXPECT_EQ(static_cast<bool>(op->operand_source(4)), has_res);
+                EXPECT_EQ(ReadFloatArrayAttr(op, "norm_scale"), ns);
+                EXPECT_EQ(ReadFloatArrayAttr(op, "norm_bias"), nb);
                 EXPECT_EQ(pir::ValueDims(op.result(0)), (std::vector<int64_t>{ 1, 4, 16 }));
             }
         }
@@ -864,12 +914,14 @@ TEST(PatchEmbedFusion, CodexCounterexamplesAndGeneralizations) {
         const auto pe_ops = FindOps(*imported.program, "pd_op.patch_embed");
         ASSERT_EQ(pe_ops.size(), 1U);
         EXPECT_EQ(ReadInt64ArrayAttr(pe_ops[0], "patch_size"), (std::vector<int64_t>{ 1, 4 }));
-        ASSERT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(9)));
-        EXPECT_EQ(pir::ValueDims(pe_ops[0]->operand_source(9)), (std::vector<int64_t>{ 3, 256 }));
-        const auto lut = imported.tensor_data.Read(pe_ops[0]->operand_source(9));
-        EXPECT_NEAR(lut[0 * 256 + 120], 0.0, 1e-3);
-        EXPECT_NEAR(lut[1 * 256 + 189], 1.0, 1e-3);
-        EXPECT_NEAR(lut[2 * 256 + 66], -1.0, 1e-3);
+        const auto norm_scale = ReadFloatArrayAttr(pe_ops[0], "norm_scale");
+        const auto norm_bias  = ReadFloatArrayAttr(pe_ops[0], "norm_bias");
+        ASSERT_EQ(norm_scale.size(), 3U);
+        ASSERT_EQ(norm_bias.size(), 3U);
+        EXPECT_NEAR(norm_scale[0], 1.0f / 64.0f, 1e-6f);
+        EXPECT_NEAR(norm_bias[0], -120.0f / 64.0f, 1e-6f);
+        EXPECT_NEAR(norm_scale[1] * 189.0f + norm_bias[1], 1.0f, 1e-5f);
+        EXPECT_NEAR(norm_scale[2] * 66.0f + norm_bias[2], -1.0f, 1e-5f);
     }
 }
 
@@ -949,24 +1001,24 @@ TEST(PatchEmbedFusion, Int8VitRequantSwinDequantHpAndNegativeControls) {
             EXPECT_TRUE(FindOps(*imported.program, "pd_op.conv2d").empty());
         }
 
-        // Full Default specialization lowers to 11-slot patch_embed_mmt4d with K3 HP 32x32x16 when scale is HP-safe
+        // Full Default specialization lowers to 10-slot patch_embed_mmt4d with K3 HP 32x32x16 when scale is HP-safe
         // (0.02 * 0.01 / 0.05 = 0.004 in [2^-8, 65504/(127^2*768)=0.00529]).
         {
             auto [g, d] = make_vit_int8(0.01f);
             OptimizedGraph opt(std::move(g), d, /*default_consumer=*/true);
             const auto     pe_ops = opt.Forward("pd_op.patch_embed_mmt4d");
             ASSERT_EQ(pe_ops.size(), 1U);
-            EXPECT_EQ(pe_ops[0]->num_operands(), 11U);
+            EXPECT_EQ(pe_ops[0]->num_operands(), 10U);
             EXPECT_EQ(ReadStrAttr(pe_ops[0], "precision"), "int8");
             EXPECT_EQ(ReadStrAttr(pe_ops[0], "data_format"), "NCHW");
-            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(6)));   // quant_scale
-            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(9)));   // x_scale
-            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(10)));  // x_zp
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(5)));  // quant_scale
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(8)));  // x_scale
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(9)));  // x_zp
             EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("mb").data(), 32);
             EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("nb").data(), 32);
             EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("kb").data(), 16);
-            EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(7)));  // HP folds correction into bias
-            EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(8)));  // HP folds out_zp into bias
+            EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(6)));  // HP folds correction into bias
+            EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(7)));  // HP folds out_zp into bias
             EXPECT_FALSE(opt.Prepared("pd_op.colsum_colscale_hp").empty());
             EXPECT_FALSE(opt.Prepared("pd_op.matmul_mmt4d_pack_weight").empty());
         }
@@ -980,8 +1032,8 @@ TEST(PatchEmbedFusion, Int8VitRequantSwinDequantHpAndNegativeControls) {
             EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("mb").data(), 16);
             EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("nb").data(), 32);
             EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("kb").data(), 16);
-            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(7)));  // quant_correction
-            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(8)));  // quant_out_zp
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(6)));  // quant_correction
+            EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(7)));  // quant_out_zp
             EXPECT_FALSE(opt.Prepared("pd_op.col_sum").empty());
             EXPECT_FALSE(opt.Prepared("pd_op.col_scale").empty());
         }
@@ -1058,7 +1110,7 @@ TEST(PatchEmbedFusion, Int8VitRequantSwinDequantHpAndNegativeControls) {
         EXPECT_TRUE(pir::ValueDtype(pe_ops[0]->operand_source(0)).isa<pir::Float32Type>());
         EXPECT_TRUE(pir::ValueDtype(pe_ops[0]->result(0)).isa<pir::Float32Type>());
         EXPECT_TRUE(pe_ops[0]->attribute<pir::BoolAttribute>("has_residual").data());
-        EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(5)));
+        EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(4)));
         EXPECT_TRUE(opt.Forward("pd_op.add").empty());
     }
 
@@ -1144,7 +1196,7 @@ TEST(PatchEmbedFusion, Int8VitRequantSwinDequantHpAndNegativeControls) {
         const auto     pe_ops = opt.Forward("pd_op.patch_embed_mmt4d");
         ASSERT_EQ(pe_ops.size(), 1U);
         EXPECT_FALSE(pe_ops[0]->attribute<pir::BoolAttribute>("has_residual").data());
-        EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(5)));
+        EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(4)));
         EXPECT_EQ(opt.Forward("pd_op.add").size(), 1U);
     }
 }

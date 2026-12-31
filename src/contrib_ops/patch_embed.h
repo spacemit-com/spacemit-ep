@@ -12,7 +12,8 @@
 
 namespace mlir::speir::speoperator::patch_embed_detail {
 
-inline constexpr int64_t kMaxMergeDepth = 8;
+inline constexpr int64_t kMaxMergeDepth   = 8;
+inline constexpr int64_t kMaxNormChannels = 16;
 
 enum class PackMode : uint8_t {
     kGeneric                = 0,
@@ -30,9 +31,11 @@ struct Attributes {
     int64_t kb{ 0 };
     bool    perm_inner{ false };
     bool    nhwc{ true };           // true = NHWC (K-order HWC), false = NCHW (K-order CHW)
-    bool    has_lut{ false };       // UINT8 pixel normalization LUT operand present
     bool    has_residual{ false };  // Fused same-shape residual Add operand present
-    int64_t merge_depth{ 0 };       // Number of [mh_i, mw_i] block-merge levels
+    int64_t norm_count{ 0 };        // 0 = none, 1 = scalar affine, C = per-channel affine (UINT8 x only)
+    float   norm_scale[kMaxNormChannels]{};
+    float   norm_bias[kMaxNormChannels]{};
+    int64_t merge_depth{ 0 };  // Number of [mh_i, mw_i] block-merge levels
     int64_t merge_h[kMaxMergeDepth]{};
     int64_t merge_w[kMaxMergeDepth]{};
     int64_t mh{ 1 };
@@ -80,6 +83,7 @@ struct Context {
     bool            is_dequant{ false };
     bool            hp_bias{ false };
     bool            fused_input_quant{ false };
+    bool            use_fp16_norm_fma{ false };
     bool            use_hw_tcm{ false };
     bool            compact_io{ true };
     PackMode        pack_mode{ PackMode::kGeneric };
@@ -103,9 +107,7 @@ struct Context {
     int64_t         k{ 0 };
     int64_t         kc{ 0 };
     int64_t         nc{ 0 };
-    int64_t         lut_rows{ 0 };
     int64_t         expected_input_count{ 0 };
-    int64_t         lut_slot{ -1 };
     int64_t         residual_slot{ -1 };
     int64_t         quant_scale_slot{ -1 };
     int64_t         quant_corr_slot{ -1 };
@@ -136,7 +138,6 @@ struct Context {
     size_t tcm_bias_offset{ 0 };
     size_t tcm_scale_offset{ 0 };
     size_t tcm_corr_offset{ 0 };
-    size_t tcm_lut_offset{ 0 };
     size_t tcm_bytes{ 0 };
 
     // Per-worker DDR fallback + optional L2-resident packed-A cache layout.
@@ -145,7 +146,6 @@ struct Context {
     size_t ddr_bias_offset{ 0 };
     size_t ddr_scale_offset{ 0 };
     size_t ddr_corr_offset{ 0 };
-    size_t ddr_lut_offset{ 0 };
     size_t ddr_a_cache_offset{ 0 };
     size_t worker_bytes{ 0 };
 };

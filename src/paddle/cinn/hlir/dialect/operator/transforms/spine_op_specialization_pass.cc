@@ -755,8 +755,7 @@ class OpSpecializationPass : public ::pir::Pass {
 
     bool ProveInt8HpScaleSafety(::pir::Operation * op) {
         const bool is_patch_embed = op->name() == "pd_op.patch_embed";
-        const size_t expected_ops = is_patch_embed ? 10U : 9U;
-        if (ReadStrOrDefault(op, "precision", "float") != "int8" || op->num_operands() != expected_ops ||
+        if (ReadStrOrDefault(op, "precision", "float") != "int8" || op->num_operands() != 9U ||
             !::pir::GraphTensors(*this)) { return false; }
         const auto shape = ValueShape(op->operand_source(1));
         auto & context = *::pir::GraphTensors(*this);
@@ -924,8 +923,8 @@ class OpSpecializationPass : public ::pir::Pass {
             return prepared;
         }
         const bool is_patch_embed = op->name() == "pd_op.patch_embed";
-        PADDLE_ENFORCE_EQ(op->num_operands() == 9U || (is_patch_embed && op->num_operands() == 10U), true,
-                          ::common::errors::InvalidArgument("int8 dense operation requires nine operands (ten for patch_embed)"));
+        PADDLE_ENFORCE_EQ(op->num_operands(), 9U,
+                          ::common::errors::InvalidArgument("int8 dense operation requires nine operands"));
         PADDLE_ENFORCE_EQ(::pir::GraphTensors(*this) != nullptr, true,
                           ::common::errors::InvalidArgument("int8 specialization requires initializer data context"));
         auto &     context = *::pir::GraphTensors(*this);
@@ -1655,10 +1654,9 @@ class OpSpecializationPass : public ::pir::Pass {
                           ::common::errors::Unimplemented("patch_embed specialization supports float and int8 only"));
 
         builder.set_insertion_point(op);
-        const ::pir::Value x        = op->operand_source(0);
-        ::pir::Value       weight   = op->operand_source(1);
-        const ::pir::Value bias     = op->num_operands() > 2 ? op->operand_source(2) : ::pir::Value{};
-        const ::pir::Value norm_lut = op->num_operands() > 9 ? op->operand_source(9) : ::pir::Value{};
+        const ::pir::Value x      = op->operand_source(0);
+        ::pir::Value       weight = op->operand_source(1);
+        const ::pir::Value bias   = op->num_operands() > 2 ? op->operand_source(2) : ::pir::Value{};
 
         const auto merge_factors = ReadIntVecOrDefault(op, "merge_factors", {});
         PADDLE_ENFORCE_LE(merge_factors.size() / 2, static_cast<size_t>(8),
@@ -1780,7 +1778,22 @@ class OpSpecializationPass : public ::pir::Pass {
             }
         }
 
-        const bool has_lut = static_cast<bool>(norm_lut);
+        const auto read_float_vec = [&](const char * key) {
+            std::vector<float> out;
+            if (const auto arr = op->attribute<::pir::ArrayAttribute>(key)) {
+                out.reserve(arr.size());
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (const auto f = arr.at(i).dyn_cast<::pir::FloatAttribute>()) {
+                        out.push_back(f.data());
+                    } else if (const auto d = arr.at(i).dyn_cast<::pir::DoubleAttribute>()) {
+                        out.push_back(static_cast<float>(d.data()));
+                    }
+                }
+            }
+            return out;
+        };
+        const auto      norm_scale    = read_float_vec("norm_scale");
+        const auto      norm_bias     = read_float_vec("norm_bias");
         ::phi::DataType out_phi_dtype = ::phi::DataType::UNDEFINED;
         if (const auto od = op->attribute("out_dtype")) {
             if (const auto dta = od.dyn_cast<::paddle::dialect::DataTypeAttribute>()) {
@@ -1788,10 +1801,10 @@ class OpSpecializationPass : public ::pir::Pass {
             }
         }
         auto algorithm = builder.Build<::paddle::dialect::PatchEmbedMmt4dOp>(
-            x, packed_weight, prepared_bias, pad, norm_lut, ::pir::Value{}, quant_scale, quant_correction,
-            quant_out_zp, x_scale, x_zp, std::vector<int64_t>{ schema.oc, schema.ic, schema.ph, schema.pw },
-            merge_factors, schema.data_format, schema.output_format, tile.mb, tile.nb, tile.kb, tile.perm_inner,
-            epilogue, precision, has_lut, /*has_residual=*/false, out_phi_dtype);
+            x, packed_weight, prepared_bias, pad, ::pir::Value{}, quant_scale, quant_correction, quant_out_zp, x_scale,
+            x_zp, std::vector<int64_t>{ schema.oc, schema.ic, schema.ph, schema.pw }, merge_factors, schema.data_format,
+            schema.output_format, tile.mb, tile.nb, tile.kb, tile.perm_inner, epilogue, precision,
+            /*has_residual=*/false, norm_scale, norm_bias, out_phi_dtype);
         ::pir::CopySourceProvenance(op->result(0), algorithm.result(0));
         ::pir::ReplaceValueAndOutputs(op->result(0), algorithm.result(0), outputs);
         op->Erase();
