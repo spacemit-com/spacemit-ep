@@ -1388,17 +1388,83 @@ TEST(SharedContribWorkspace, PatchEmbedWholeOperatorPrepareBindAndForward) {
     };
     DLTensor live_out = MakeTensor(y.data(), Dtype<float>(), 3, y_shape);
 
-    spert::Stream stream(spert::default_backend(), 2);
-    ASSERT_TRUE(stream.valid());
-    ASSERT_TRUE(LaunchWorkers(stream, 2, [&](spert::Context * worker) {
-        whole::PatchEmbedForward(worker, owner.slot, live_in, 4, &live_out, 1);
-    }));
+    {
+        spert::Stream stream(spert::default_backend(), 2);
+        ASSERT_TRUE(stream.valid());
+        ASSERT_TRUE(LaunchWorkers(stream, 2, [&](spert::Context * worker) {
+            whole::PatchEmbedForward(worker, owner.slot, live_in, 4, &live_out, 1);
+        }));
+    }
 
     for (int64_t tok = 0; tok < 4; ++tok) {
         for (int64_t o = 0; o < kOc; ++o) {
             const float expected = static_cast<float>(kK) * 0.25f * static_cast<float>(o + 1) + 0.5f;
             EXPECT_NEAR(y[static_cast<size_t>(tok * kOc + o)], expected, 1e-4f) << "tok=" << tok << " o=" << o;
         }
+    }
+
+    // Reject num_threads == 0 during Prepare (prevents unbound zero-worker workspace UB).
+    Owner zero_owner(0);
+    EXPECT_EQ(whole::PatchEmbedPrepare(&zero_owner.runtime, 0, meta_in, 4, &meta_out, 1, valid_attrs.c_str()), -1);
+
+    // 2-worker partition (64 tokens -> m_blocks=8, m_threads=2, n_threads=1) succeeds on Grid(2)
+    // and fails fast on a smaller live Grid(1) rather than leaving tokens 32..63 unwritten.
+    {
+        constexpr int64_t kH2 = 32, kW2 = 32, kOc2 = 48, kTok2 = (kH2 / kP) * (kW2 / kP);
+        constexpr int64_t kNc2 = (kOc2 + kNb - 1) / kNb;
+        int64_t           x2_shape[]{ kN, kIc, kH2, kW2 };
+        int64_t           w2_shape[]{ kNc2, kKc, kKb, kNb };
+        int64_t           oc2_shape[]{ kOc2 };
+        int64_t           y2_shape[]{ kN, kTok2, kOc2 };
+
+        DLTensor meta_in2[]{
+            MakeTensor(nullptr, Dtype<float>(), 4, x2_shape),
+            MakeTensor(nullptr, Dtype<float>(), 4, w2_shape),
+            MakeTensor(nullptr, Dtype<float>(), 1, oc2_shape),
+            MakeTensor(nullptr, Dtype<float>(), 1, p_shape),
+        };
+        DLTensor          meta_out2 = MakeTensor(nullptr, Dtype<float>(), 3, y2_shape);
+        const std::string attrs2 =
+            "data_format=NCHW;epilogue=" + ep_str +
+            ";has_lut=false;has_residual=false;kb=8;logical_weight_shape=48,3,4,4;mb=8;"
+            "merge_factors=;nb=16;out_dtype=undefined;output_format=NLC;perm_inner=true;precision=float";
+
+        Owner owner2(2);
+        ASSERT_EQ(whole::PatchEmbedPrepare(&owner2.runtime, 0, meta_in2, 4, &meta_out2, 1, attrs2.c_str()), 0);
+        ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner2.runtime, 6000), 0);
+
+        std::vector<float> x2(kN * kIc * kH2 * kW2, 1.0f);
+        std::vector<float> w2(kNc2 * kKc * kNb * kKb, 1.0f);
+        std::vector<float> b2(kOc2, 0.0f);
+        std::vector<float> y2(kN * kTok2 * kOc2, -99.0f);
+        DLTensor           live_in2[]{
+            MakeTensor(x2.data(), Dtype<float>(), 4, x2_shape),
+            MakeTensor(w2.data(), Dtype<float>(), 4, w2_shape),
+            MakeTensor(b2.data(), Dtype<float>(), 1, oc2_shape),
+            MakeTensor(pad.data(), Dtype<float>(), 1, p_shape),
+        };
+        DLTensor live_out2 = MakeTensor(y2.data(), Dtype<float>(), 3, y2_shape);
+
+        {
+            spert::Stream stream2(spert::default_backend(), 2);
+            ASSERT_TRUE(stream2.valid());
+            ASSERT_TRUE(LaunchWorkers(stream2, 2, [&](spert::Context * worker) {
+                whole::PatchEmbedForward(worker, owner2.slot, live_in2, 4, &live_out2, 1);
+            }));
+        }
+        for (float v : y2) {
+            EXPECT_NEAR(v, static_cast<float>(kK), 1e-4f);
+        }
+
+        GTEST_FLAG_SET(death_test_style, "threadsafe");
+        EXPECT_DEATH(
+            {
+                spert::Stream s1(spert::default_backend(), 1);
+                LaunchWorkers(s1, 1, [&](spert::Context * worker) {
+                    whole::PatchEmbedForward(worker, owner2.slot, live_in2, 4, &live_out2, 1);
+                });
+            },
+            "smaller than prepared partition");
     }
 }
 

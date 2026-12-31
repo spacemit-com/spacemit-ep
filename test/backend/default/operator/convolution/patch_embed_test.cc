@@ -1498,6 +1498,13 @@ TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts
         pe::Selection sel{};
         ASSERT_EQ(pe::Select(attrs, kInt8, kInt8, arch, &sel), nullptr);
 
+        spert::Stream cc_stream(spert::default_backend(), 1);
+        ASSERT_TRUE(cc_stream.valid());
+        auto run_on_cc = [&](auto && fn) {
+            auto f = cc_stream.launch(spert::Grid(1), [&](spert::Context *) { fn(); });
+            ASSERT_TRUE(f.valid() && f.sync() == spert::Status::Ok);
+        };
+
         // Generic run (pitched I/O -> PackMode::kGeneric).
         const std::array<DLTensor, 9> gen_descs{ x_pitched.view, w_t, b_t, pad_t, qs_t, cs_t, oz_t, xs_t, xz_t };
         mlir::speir::speoperator::workspace_detail::Prepared<pe::Context> gen_prep{};
@@ -1508,7 +1515,10 @@ TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts
         const std::array<DLTensor *, 9> gen_ptrs{
             &x_pitched.view, &w_t, &b_t, &pad_t, &qs_t, &cs_t, &oz_t, &xs_t, &xz_t
         };
-        pe::Forward(gen_prep.context, gen_ptrs.data(), y_pitched.view, 0, 1, spert::SharedBufferView{}, gen_ws.data());
+        run_on_cc([&]() {
+            pe::Forward(gen_prep.context, gen_ptrs.data(), y_pitched.view, 0, 1, spert::SharedBufferView{},
+                        gen_ws.data());
+        });
         x_pitched.ExpectGuardsIntact();
         y_pitched.ExpectGuardsIntact();
         const auto gen_out = y_pitched.ReadLogical();
@@ -1526,12 +1536,15 @@ TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts
                 std::vector<uint8_t>            dir_ws(dir_prep.worker_bytes * static_cast<size_t>(workers), 0);
                 std::vector<uint8_t>            fake_tcm(tcm_sz, 0);
                 const std::array<DLTensor *, 9> dir_ptrs{ &x_t, &w_t, &b_t, &pad_t, &qs_t, &cs_t, &oz_t, &xs_t, &xz_t };
-                for (int64_t wid = 0; wid < workers; ++wid) {
-                    spert::SharedBufferView sv = tcm_sz ? spert::SharedBufferView{ fake_tcm.data(), fake_tcm.size() } :
-                                                          spert::SharedBufferView{};
-                    pe::Forward(dir_prep.context, dir_ptrs.data(), y_t, wid, workers, sv,
-                                dir_ws.data() + static_cast<size_t>(wid) * dir_prep.worker_bytes);
-                }
+                run_on_cc([&]() {
+                    for (int64_t wid = 0; wid < workers; ++wid) {
+                        spert::SharedBufferView sv = tcm_sz ?
+                                                         spert::SharedBufferView{ fake_tcm.data(), fake_tcm.size() } :
+                                                         spert::SharedBufferView{};
+                        pe::Forward(dir_prep.context, dir_ptrs.data(), y_t, wid, workers, sv,
+                                    dir_ws.data() + static_cast<size_t>(wid) * dir_prep.worker_bytes);
+                    }
+                });
                 ASSERT_EQ(y_dir.size(), gen_out.size());
                 for (size_t i = 0; i < y_dir.size(); ++i) {
                     EXPECT_EQ(static_cast<int>(y_dir[i]), static_cast<int>(gen_out[i]))
@@ -1630,12 +1643,19 @@ TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts
         std::array<int64_t, 3> y_dims{ kN, 2, kOc };
         DLTensor               y_t = core::MakeTensor(y_buf.data(), kF32, 3, y_dims.data());
 
+        spert::Stream cc_stream2(spert::default_backend(), 1);
+        ASSERT_TRUE(cc_stream2.valid());
+        auto run_on_cc2 = [&](auto && fn) {
+            auto f = cc_stream2.launch(spert::Grid(1), [&](spert::Context *) { fn(); });
+            ASSERT_TRUE(f.valid() && f.sync() == spert::Status::Ok);
+        };
+
         const std::array<DLTensor, 9> descs{ x_pit.view, w_t, b_t, pad_t, y_t, ds_t, cs_t, xs_t, xz_t };
         mlir::speir::speoperator::workspace_detail::Prepared<pe::Context> prep{};
         ASSERT_EQ(pe::BindPlan(sel, descs.data(), descs.size(), y_t, /*workers=*/1, &prep, 0), nullptr);
         std::vector<uint8_t>            ws(prep.worker_bytes, 0);
         const std::array<DLTensor *, 9> ptrs{ &x_pit.view, &w_t, &b_t, &pad_t, &y_t, &ds_t, &cs_t, &xs_t, &xz_t };
-        pe::Forward(prep.context, ptrs.data(), y_t, 0, 1, spert::SharedBufferView{}, ws.data());
+        run_on_cc2([&]() { pe::Forward(prep.context, ptrs.data(), y_t, 0, 1, spert::SharedBufferView{}, ws.data()); });
 
         x_pit.ExpectGuardsIntact();
         for (int64_t tok = 0; tok < 2; ++tok) {
@@ -1662,10 +1682,14 @@ TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts
         std::vector<double> half_d(half_ties.begin(), half_ties.end());
         x_pit.Fill(half_d);
         std::fill(y_buf.begin(), y_buf.end(), 0.0f);
-        const int saved_rm = std::fegetround();
-        ASSERT_EQ(std::fesetround(FE_UPWARD), 0);
-        pe::Forward(prep.context, ptrs.data(), y_t, 0, 1, spert::SharedBufferView{}, ws.data());
-        std::fesetround(saved_rm);
+        int set_rm_rc = -1;
+        run_on_cc2([&]() {
+            const int saved_rm = std::fegetround();
+            set_rm_rc          = std::fesetround(FE_UPWARD);
+            pe::Forward(prep.context, ptrs.data(), y_t, 0, 1, spert::SharedBufferView{}, ws.data());
+            std::fesetround(saved_rm);
+        });
+        ASSERT_EQ(set_rm_rc, 0);
         for (int64_t tok = 0; tok < 2; ++tok) {
             for (int64_t o = 0; o < kOc; ++o) {
                 const int64_t kh  = o / kIc;
@@ -1819,14 +1843,23 @@ TEST(OperatorPatchEmbed, ReducedTcmRuntimeFallbackAndFullWorkerAPin) {
          3, kF, y_shape, nullptr, 0
     };
 
+    spert::Stream cc_stream(spert::default_backend(), 1);
+    ASSERT_TRUE(cc_stream.valid());
+    auto run_on_cc = [&](auto && fn) {
+        auto f = cc_stream.launch(spert::Grid(1), [&](spert::Context *) { fn(); });
+        ASSERT_TRUE(f.valid() && f.sync() == spert::Status::Ok);
+    };
+
     // 1. Reference DDR-only plan.
     ws_det::Prepared<pe::Context> ddr_prep{};
     ASSERT_EQ(pe::BindPlan(sel, ins, 4, out_ref, /*workers=*/2, &ddr_prep, /*shared_mem_bytes=*/0), nullptr);
     std::vector<uint8_t> ddr_ws(2U * ddr_prep.worker_bytes, 0);
-    for (int64_t tid = 0; tid < 2; ++tid) {
-        pe::Forward(ddr_prep.context, ins_p, out_ref, tid, 2, { nullptr, 0 },
-                    ddr_ws.data() + static_cast<size_t>(tid) * ddr_prep.worker_bytes);
-    }
+    run_on_cc([&]() {
+        for (int64_t tid = 0; tid < 2; ++tid) {
+            pe::Forward(ddr_prep.context, ins_p, out_ref, tid, 2, { nullptr, 0 },
+                        ddr_ws.data() + static_cast<size_t>(tid) * ddr_prep.worker_bytes);
+        }
+    });
 
     // 2. Plan with full TCM (stages fixed + A + >=2 B blocks), then execute under reduced runtime shared buffers:
     //    (a) full TCM, (b) shrunk to 1 B block, (c) shrunk to fixed + A only (B streamed from DDR).
@@ -1851,10 +1884,12 @@ TEST(OperatorPatchEmbed, ReducedTcmRuntimeFallbackAndFullWorkerAPin) {
         };
         std::vector<uint8_t> ws(2U * full_prep.worker_bytes, 0);
         std::vector<uint8_t> tcm(sz, 0);
-        for (int64_t tid = 0; tid < 2; ++tid) {
-            pe::Forward(full_prep.context, ins_p, out_got, tid, 2, { tcm.data(), tcm.size() },
-                        ws.data() + static_cast<size_t>(tid) * full_prep.worker_bytes);
-        }
+        run_on_cc([&]() {
+            for (int64_t tid = 0; tid < 2; ++tid) {
+                pe::Forward(full_prep.context, ins_p, out_got, tid, 2, { tcm.data(), tcm.size() },
+                            ws.data() + static_cast<size_t>(tid) * full_prep.worker_bytes);
+            }
+        });
         EXPECT_EQ(y_got, y_ref);
     }
 
@@ -1876,10 +1911,12 @@ TEST(OperatorPatchEmbed, ReducedTcmRuntimeFallbackAndFullWorkerAPin) {
     };
     std::vector<uint8_t> ws_pin_a(2U * pin_a_prep.worker_bytes, 0);
     std::vector<uint8_t> tcm_pin_a(pin_a_prep.context.tcm_bytes + 64U, 0);
-    for (int64_t tid = 0; tid < 2; ++tid) {
-        pe::Forward(pin_a_prep.context, ins_p, out_pin_a, tid, 2, { tcm_pin_a.data(), tcm_pin_a.size() },
-                    ws_pin_a.data() + static_cast<size_t>(tid) * pin_a_prep.worker_bytes);
-    }
+    run_on_cc([&]() {
+        for (int64_t tid = 0; tid < 2; ++tid) {
+            pe::Forward(pin_a_prep.context, ins_p, out_pin_a, tid, 2, { tcm_pin_a.data(), tcm_pin_a.size() },
+                        ws_pin_a.data() + static_cast<size_t>(tid) * pin_a_prep.worker_bytes);
+        }
+    });
     EXPECT_EQ(y_pin_a, y_ref);
 }
 

@@ -1737,7 +1737,15 @@ void Forward(const Context &          ctx,
              int64_t                  worker_num,
              spert::SharedBufferView  shared,
              void *                   worker_workspace) {
-    if (ctx.m_blocks == 0 || worker_id >= ctx.m_threads * ctx.n_threads) {
+    if (ctx.m_blocks == 0) {
+        return;
+    }
+    if (worker_num < ctx.m_threads * ctx.n_threads) {
+        std::fprintf(stderr, "PatchEmbedForward: live worker grid (%lld) is smaller than prepared partition (%lld)\n",
+                     static_cast<long long>(worker_num), static_cast<long long>(ctx.m_threads * ctx.n_threads));
+        std::abort();
+    }
+    if (worker_id < 0 || worker_id >= ctx.m_threads * ctx.n_threads) {
         return;
     }
 
@@ -1772,8 +1780,13 @@ void Forward(const Context &          ctx,
 
     // Fallback: if workspace is nullptr (e.g. caller provided aligned shared
     // buffer only and no DDR cache), serve all buffers from aligned shared.
-    uint8_t * base_scratch = ddr ? ddr : static_cast<uint8_t *>(local.data);
-    uint8_t * a_raw        = has_tcm ? (tcm + ctx.tcm_a_raw_offset) : (base_scratch + ctx.ddr_a_raw_offset);
+    uint8_t *  base_scratch      = ddr ? ddr : static_cast<uint8_t *>(local.data);
+    const bool need_ddr_fallback = !has_tcm || !ctx.stage_a_in_tcm;
+    if (need_ddr_fallback && (!base_scratch || (!ddr && local.size < ctx.worker_bytes))) {
+        std::fprintf(stderr, "PatchEmbedForward: insufficient scratch buffer\n");
+        std::abort();
+    }
+    uint8_t * a_raw    = has_tcm ? (tcm + ctx.tcm_a_raw_offset) : (base_scratch + ctx.ddr_a_raw_offset);
     uint8_t * a_packed = (has_tcm && ctx.stage_a_in_tcm) ? (tcm + ctx.tcm_a_offset) : (base_scratch + ctx.ddr_a_offset);
     uint8_t * b_tcm    = use_b_tcm ? (tcm + ctx.tcm_b_offset) : nullptr;
     uint8_t * a_cache  = (ctx.use_a_cache && ddr) ? (ddr + ctx.ddr_a_cache_offset) : nullptr;
@@ -2306,8 +2319,12 @@ int32_t PatchEmbedPrepare(SpineCompilerRuntimeContext * rt_ctx,
         return -1;
     }
 
-    const int64_t workers          = rt_ctx->num_threads > 0 ? static_cast<int64_t>(rt_ctx->num_threads) : 1;
-    const size_t  shared_mem_bytes = spert::backend_info().shared_mem_size;
+    if (rt_ctx->num_threads == 0) {
+        std::fprintf(stderr, "PatchEmbedPrepare: num_threads must be positive\n");
+        return -1;
+    }
+    const int64_t                                           workers = static_cast<int64_t>(rt_ctx->num_threads);
+    const size_t                                            shared_mem_bytes = spert::backend_info().shared_mem_size;
     workspace_detail::Prepared<patch_embed_detail::Context> prepared{};
     if (const char * reason = patch_embed_detail::BindPlan(selection, inputs, input_size, outputs[0], workers,
                                                            &prepared, shared_mem_bytes)) {
@@ -2332,6 +2349,9 @@ void PatchEmbedForward(spert::Context * ctx,
     if (!c.kernels || !inputs || !outputs || output_size != 1 || input_size != c.expected_input_count ||
         input_size < 4 || input_size > 11) {
         PatchEmbedFail("invalid prepared context or live descriptor count mismatch");
+    }
+    if (workers < c.m_threads * c.n_threads) {
+        PatchEmbedFail("live worker grid is smaller than prepared partition");
     }
     for (int64_t i = 0; i < input_size; ++i) {
         if (!inputs[i].data) {
@@ -2376,6 +2396,9 @@ void PatchEmbedForward(spert::Context * ctx,
         ptrs[i] = &inputs[i];
     }
     const auto worker_ws = workspace_detail::Worker(*site, id);
+    if (c.worker_bytes > 0 && (!worker_ws.data || worker_ws.size < c.worker_bytes)) {
+        PatchEmbedFail("missing bound worker workspace");
+    }
     patch_embed_detail::Forward(c, ptrs, outputs[0], id, workers, ctx->shared_buffer(), worker_ws.data);
 }
 
