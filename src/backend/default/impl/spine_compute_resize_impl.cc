@@ -5,16 +5,15 @@
 #include "backend/default/operator_item.h"
 #include "core/core.h"
 #include "spe_kernel_artifacts.h"
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 
 namespace spacemit::operator_impl {
-namespace ext       = mlir::speir::spekernel_ext;
 namespace sk        = mlir::speir::spekernel;
 namespace artifacts = cinn::backends;
 
 namespace {
 using Coord                 = sk::spe_resize_op_coordinate_mode;
-using Nearest               = ext::spe_resize2d_nearest_mode;
+using Nearest               = sk::spe_resize2d_nearest_mode;
 constexpr int64_t kChannels = 32;
 
 template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch {
@@ -29,66 +28,66 @@ template <size_t Rank> class SpineResizeDispatch final : public ComputeDispatch 
             const auto ns =
                 Linear ? artifacts::SelectSpeResize1dLinearNcNs(arch, dtype, kChannels, int(coordinate)) :
                          artifacts::SelectSpeResize1dNearestNcNs(arch, dtype, kChannels, int(coordinate), int(nearest));
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
                 if constexpr (Linear) {
                     if constexpr (!std::is_same_v<T, int8_t>) {
-                        return &ext::rvv::spe_resize1d_linear_nc<T, kChannels, coordinate>;
+                        return &sk::rvv::spe_resize1d_linear_nc<T, kChannels, coordinate>;
                     }
                 } else {
-                    return &ext::rvv::spe_resize1d_nearest_nc<T, kChannels, coordinate, nearest>;
+                    return &sk::rvv::spe_resize1d_nearest_nc<T, kChannels, coordinate, nearest>;
                 }
             }
 #endif
             SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "Resize kernel artifact is unavailable");
             if constexpr (Linear) {
-                return &ext::scalar::spe_resize1d_linear_nc<T, kChannels, coordinate>;
+                return &sk::scalar::spe_resize1d_linear_nc<T, kChannels, coordinate>;
             } else {
-                return &ext::scalar::spe_resize1d_nearest_nc<T, kChannels, coordinate, nearest>;
+                return &sk::scalar::spe_resize1d_nearest_nc<T, kChannels, coordinate, nearest>;
             }
         }
         if constexpr (Rank == 2) {
             const auto ns =
                 Linear ? artifacts::SelectSpeResize2dLinearNcNs(arch, dtype, kChannels, int(coordinate)) :
                          artifacts::SelectSpeResize2dNearestNcNs(arch, dtype, kChannels, int(coordinate), int(nearest));
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
                 if constexpr (Linear) {
                     if constexpr (!std::is_same_v<T, int8_t>) {
-                        return &ext::rvv::spe_resize2d_linear_nc<T, kChannels, coordinate>;
+                        return &sk::rvv::spe_resize2d_linear_nc<T, kChannels, coordinate>;
                     }
                 } else {
-                    return &ext::rvv::spe_resize2d_nearest_nc<T, kChannels, coordinate, nearest>;
+                    return &sk::rvv::spe_resize2d_nearest_nc<T, kChannels, coordinate, nearest>;
                 }
             }
 #endif
             SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "Resize kernel artifact is unavailable");
             if constexpr (Linear) {
-                return &ext::scalar::spe_resize2d_linear_nc<T, kChannels, coordinate>;
+                return &sk::scalar::spe_resize2d_linear_nc<T, kChannels, coordinate>;
             } else {
-                return &ext::scalar::spe_resize2d_nearest_nc<T, kChannels, coordinate, nearest>;
+                return &sk::scalar::spe_resize2d_nearest_nc<T, kChannels, coordinate, nearest>;
             }
         }
         if constexpr (Rank == 3) {
             const auto ns =
                 Linear ? artifacts::SelectSpeResize3dLinearNcNs(arch, dtype, kChannels, int(coordinate)) :
                          artifacts::SelectSpeResize3dNearestNcNs(arch, dtype, kChannels, int(coordinate), int(nearest));
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
                 if constexpr (Linear) {
                     if constexpr (!std::is_same_v<T, int8_t>) {
-                        return &ext::rvv::spe_resize3d_linear_nc<T, kChannels, coordinate>;
+                        return &sk::rvv::spe_resize3d_linear_nc<T, kChannels, coordinate>;
                     }
                 } else {
-                    return &ext::rvv::spe_resize3d_nearest_nc<T, kChannels, coordinate, nearest>;
+                    return &sk::rvv::spe_resize3d_nearest_nc<T, kChannels, coordinate, nearest>;
                 }
             }
 #endif
             SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "Resize kernel artifact is unavailable");
             if constexpr (Linear) {
-                return &ext::scalar::spe_resize3d_linear_nc<T, kChannels, coordinate>;
+                return &sk::scalar::spe_resize3d_linear_nc<T, kChannels, coordinate>;
             } else {
-                return &ext::scalar::spe_resize3d_nearest_nc<T, kChannels, coordinate, nearest>;
+                return &sk::scalar::spe_resize3d_nearest_nc<T, kChannels, coordinate, nearest>;
             }
         }
     }

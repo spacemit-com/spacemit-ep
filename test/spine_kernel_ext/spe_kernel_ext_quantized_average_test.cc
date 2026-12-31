@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -14,7 +14,7 @@
 #endif
 
 namespace {
-namespace ext = mlir::speir::spekernel_ext;
+namespace sk = mlir::speir::spekernel;
 
 template <typename Fn> void RunKernel(Fn fn) {
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
@@ -70,12 +70,12 @@ template <typename O> void CheckReduce() {
                         });
                         EXPECT_EQ(actual, expected);
                     };
-                    using mlir::speir::spekernel::spe_reduce_op;
-                    check(ext::scalar::spe_reduce_quantize_nc<int8_t, O, spe_reduce_op::ReduceMean>, nc, nc_pitch);
-                    check(ext::scalar::spe_reduce_quantize_cn<int8_t, O, spe_reduce_op::ReduceMean>, cn, cn_pitch);
+                    using sk::spe_reduce_op;
+                    check(sk::scalar::spe_reduce_quantize_nc<int8_t, O, spe_reduce_op::ReduceMean>, nc, nc_pitch);
+                    check(sk::scalar::spe_reduce_quantize_cn<int8_t, O, spe_reduce_op::ReduceMean>, cn, cn_pitch);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-                    check(ext::rvv::spe_reduce_quantize_nc<int8_t, O, spe_reduce_op::ReduceMean>, nc, nc_pitch);
-                    check(ext::rvv::spe_reduce_quantize_cn<int8_t, O, spe_reduce_op::ReduceMean>, cn, cn_pitch);
+                    check(sk::rvv::spe_reduce_quantize_nc<int8_t, O, spe_reduce_op::ReduceMean>, nc, nc_pitch);
+                    check(sk::rvv::spe_reduce_quantize_cn<int8_t, O, spe_reduce_op::ReduceMean>, cn, cn_pitch);
 #endif
                 }
             }
@@ -146,9 +146,9 @@ template <int NB, int KH, int KW, int SH, int SW, int DH, int DW, size_t EPI> vo
                         });
                         EXPECT_EQ(actual, expected);
                     };
-                    check(ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, NB, KH, KW, SH, SW, DH, DW, EPI>);
+                    check(sk::scalar::spe_pool2d_avg_quantize_nc<int8_t, NB, KH, KW, SH, SW, DH, DW, EPI>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-                    check(ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, NB, KH, KW, SH, SW, DH, DW, EPI>);
+                    check(sk::rvv::spe_pool2d_avg_quantize_nc<int8_t, NB, KH, KW, SH, SW, DH, DW, EPI>);
 #endif
                 }
             }
@@ -175,11 +175,11 @@ TEST(QuantizedAverageTest, DilatedReluUsesTheOutputZeroPointForNegativeAndEmptyW
         RunKernel([&] { kernel(rows, output.data() + 1, 5, 1, 1, 2, 2, 1, 1, 2, 2, 0, .5f, -3, .25f, 11); });
         EXPECT_EQ(output, (std::array<int8_t, 4>{ 77, 11, 11, 77 }));
     };
-    check(ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>, 3);
-    check(ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>, 11);
+    check(sk::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>, 3);
+    check(sk::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>, 11);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-    check(ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>, 3);
-    check(ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>, 11);
+    check(sk::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>, 3);
+    check(sk::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>, 11);
 #endif
 }
 

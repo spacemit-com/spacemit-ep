@@ -7,11 +7,11 @@
 #include "backend/default/impl/tensor_copy_utils.h"
 #include "backend/default/operator_item.h"
 #include "spe_kernel_artifacts.h"
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 
 namespace spacemit::operator_impl {
 namespace {
-namespace ext       = mlir::speir::spekernel_ext;
+namespace sk        = mlir::speir::spekernel;
 namespace artifacts = cinn::backends;
 
 class SpineRequantizationDispatch final : public ComputeDispatch {
@@ -115,22 +115,22 @@ class SpineRequantizationDispatch final : public ComputeDispatch {
         const bool signed_type = dtype == core::dtype::kInt8;
         const auto type        = signed_type ? artifacts::SpeKernelDType::kInt8 : artifacts::SpeKernelDType::kUInt8;
         const auto ns = artifacts::SelectSpeRequantize2DNs(arch, static_cast<int>(type), static_cast<int>(type));
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-            return signed_type ? ext::rvv::spe_requantize_2d<int8_t, int8_t> :
-                                 ext::rvv::spe_requantize_2d<uint8_t, uint8_t>;
+            return signed_type ? sk::rvv::spe_requantize_2d<int8_t, int8_t> :
+                                 sk::rvv::spe_requantize_2d<uint8_t, uint8_t>;
         }
 #else
         SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "Default requantization RVV artifact unavailable");
 #endif
-        return signed_type ? ext::scalar::spe_requantize_2d<int8_t, int8_t> :
-                             ext::scalar::spe_requantize_2d<uint8_t, uint8_t>;
+        return signed_type ? sk::scalar::spe_requantize_2d<int8_t, int8_t> :
+                             sk::scalar::spe_requantize_2d<uint8_t, uint8_t>;
     }
 
-    const Function                                          function_;
-    const mlir::speir::spekernel::spe_memcpy2d_function_def copy_;
-    float                                                   input_scale_, output_scale_;
-    int32_t                                                 input_zero_, output_zero_;
+    const Function                      function_;
+    const sk::spe_memcpy2d_function_def copy_;
+    float                               input_scale_, output_scale_;
+    int32_t                             input_zero_, output_zero_;
 
     TensorLayout                input_layout_, output_layout_;
     detail::PhysicalRowSchedule rows_;

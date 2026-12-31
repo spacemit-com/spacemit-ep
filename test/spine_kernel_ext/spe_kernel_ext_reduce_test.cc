@@ -17,12 +17,12 @@
 #include <unistd.h>
 #endif
 
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 
 namespace {
+namespace sk = mlir::speir::spekernel;
 
-namespace ext = mlir::speir::spekernel_ext;
-using mlir::speir::spekernel::spe_reduce_op;
+using sk::spe_reduce_op;
 
 template <typename T> void ExpectValue(T actual, T expected, bool exact, int64_t ci) {
     if constexpr (std::is_integral_v<T>) {
@@ -107,14 +107,14 @@ template <typename T> void CheckReductions(const std::vector<T> & samples, int64
             }
         };
 
-#define CHECK_KERNELS(ARCH, LAYOUT)                                                                             \
-    if constexpr (has_l2) {                                                                                     \
-        run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceL2>, norms, false, #ARCH "_l2_" #LAYOUT); \
-    }                                                                                                           \
-    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceSum>, sums, false, #ARCH "_sum_" #LAYOUT);    \
-    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMean>, means, false, #ARCH "_avg_" #LAYOUT);  \
-    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMin>, minima, true, #ARCH "_min_" #LAYOUT);   \
-    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMax>, maxima, true, #ARCH "_max_" #LAYOUT)
+#define CHECK_KERNELS(ARCH, LAYOUT)                                                                            \
+    if constexpr (has_l2) {                                                                                    \
+        run(sk::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceL2>, norms, false, #ARCH "_l2_" #LAYOUT); \
+    }                                                                                                          \
+    run(sk::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceSum>, sums, false, #ARCH "_sum_" #LAYOUT);    \
+    run(sk::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMean>, means, false, #ARCH "_avg_" #LAYOUT);  \
+    run(sk::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMin>, minima, true, #ARCH "_min_" #LAYOUT);   \
+    run(sk::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMax>, maxima, true, #ARCH "_max_" #LAYOUT)
 
         if (nc) {
             CHECK_KERNELS(scalar, nc);
@@ -181,11 +181,11 @@ TEST(SpeReduceAllTest, ContiguousSingleColumnUsesTheSameMeanAsOneRow) {
         nc(pitched, 0, { 2 * bytes, bytes }, &result, 0, { bytes, bytes }, 1, 3);
         EXPECT_FLOAT_EQ(result, 5.0f / 3.0f);
     };
-    check(ext::scalar::spe_reduce_nc<float, float, spe_reduce_op::ReduceMean>,
-          ext::scalar::spe_reduce_cn<float, float, spe_reduce_op::ReduceMean>);
+    check(sk::scalar::spe_reduce_nc<float, float, spe_reduce_op::ReduceMean>,
+          sk::scalar::spe_reduce_cn<float, float, spe_reduce_op::ReduceMean>);
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
-    check(ext::rvv::spe_reduce_nc<float, float, spe_reduce_op::ReduceMean>,
-          ext::rvv::spe_reduce_cn<float, float, spe_reduce_op::ReduceMean>);
+    check(sk::rvv::spe_reduce_nc<float, float, spe_reduce_op::ReduceMean>,
+          sk::rvv::spe_reduce_cn<float, float, spe_reduce_op::ReduceMean>);
 #endif
 }
 
@@ -221,8 +221,8 @@ template <typename T> void CheckNcPartialSums() {
                     EXPECT_EQ(static_cast<float>(result[1 + i]), static_cast<float>(expected)) << i;
                 }
             };
-            check(ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceSum>, static_cast<T>(2 * small));
-            check(ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>, static_cast<T>((2 * small) / n));
+            check(sk::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceSum>, static_cast<T>(2 * small));
+            check(sk::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>, static_cast<T>((2 * small) / n));
         }
     }
 }
@@ -276,11 +276,11 @@ template <typename T> void CheckPreloadBounds() {
                         in[r * pitch + j] = static_cast<T>((nc ? j : r) % 7 + 1);
                     }
                 }
-                run(nc ? ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceSum> :
-                         ext::rvv::spe_reduce_cn<T, T, spe_reduce_op::ReduceSum>,
+                run(nc ? sk::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceSum> :
+                         sk::rvv::spe_reduce_cn<T, T, spe_reduce_op::ReduceSum>,
                     false);
-                run(nc ? ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean> :
-                         ext::rvv::spe_reduce_cn<T, T, spe_reduce_op::ReduceMean>,
+                run(nc ? sk::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean> :
+                         sk::rvv::spe_reduce_cn<T, T, spe_reduce_op::ReduceMean>,
                     true);
             }
         }
@@ -358,11 +358,11 @@ TEST(SpeReduceAllTest, L2PreservesInputOrderAcrossHalfRoundingBoundary) {
         kernel(input.data(), 0, { nc ? 4 : 2 * n, 2 }, &output, 0, { 2, 2 }, 1, n);
         EXPECT_EQ(static_cast<float>(output), 1121.f);
     };
-    check(ext::scalar::spe_reduce_nc<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, true);
-    check(ext::scalar::spe_reduce_cn<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, false);
+    check(sk::scalar::spe_reduce_nc<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, true);
+    check(sk::scalar::spe_reduce_cn<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, false);
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
-    check(ext::rvv::spe_reduce_nc<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, true);
-    check(ext::rvv::spe_reduce_cn<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, false);
+    check(sk::rvv::spe_reduce_nc<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, true);
+    check(sk::rvv::spe_reduce_cn<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, false);
 #endif
 }
 
@@ -385,11 +385,11 @@ TEST(SpeReduceAllTest, L2RetainsSmallBlockSumsAfterOneLargeSquare_Full) {
         cn(input.data(), 0, { n * 4, 4 }, output, 0, { 4, 4 }, 1, n);
         EXPECT_FLOAT_EQ(output[0], expected);
     };
-    check(ext::scalar::spe_reduce_nc<float, float, spe_reduce_op::ReduceL2>,
-          ext::scalar::spe_reduce_cn<float, float, spe_reduce_op::ReduceL2>);
+    check(sk::scalar::spe_reduce_nc<float, float, spe_reduce_op::ReduceL2>,
+          sk::scalar::spe_reduce_cn<float, float, spe_reduce_op::ReduceL2>);
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
-    check(ext::rvv::spe_reduce_nc<float, float, spe_reduce_op::ReduceL2>,
-          ext::rvv::spe_reduce_cn<float, float, spe_reduce_op::ReduceL2>);
+    check(sk::rvv::spe_reduce_nc<float, float, spe_reduce_op::ReduceL2>,
+          sk::rvv::spe_reduce_cn<float, float, spe_reduce_op::ReduceL2>);
 #endif
 }
 

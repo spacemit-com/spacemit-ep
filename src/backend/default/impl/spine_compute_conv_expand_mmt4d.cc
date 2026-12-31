@@ -14,11 +14,6 @@ namespace spacemit::operator_impl {
 namespace sk = mlir::speir::spekernel;
 
 namespace {
-#ifdef __riscv_v
-using sk::rvv::spe_fill_n;
-#else
-using sk::scalar::spe_fill_n;
-#endif
 using detail::Add;
 using detail::Align;
 using detail::CeilDivide;

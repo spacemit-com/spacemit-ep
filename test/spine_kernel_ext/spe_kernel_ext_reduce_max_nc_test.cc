@@ -11,7 +11,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include "core/core.h"
 #endif
@@ -57,12 +57,12 @@ template <typename T> void CheckSpatialReduction(int64_t rows) {
         }
     };
     using mlir::speir::spekernel::spe_reduce_op;
-    check(mlir::speir::spekernel_ext::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>);
+    check(mlir::speir::spekernel::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
-        check(mlir::speir::spekernel_ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>);
+        check(mlir::speir::spekernel::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>);
     });
     ASSERT_TRUE(future.valid());
     ASSERT_EQ(future.sync(), spert::Status::Ok);

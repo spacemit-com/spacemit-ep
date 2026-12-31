@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "spe_kernel_artifacts.h"
-#include "spe_kernel_ext.h"
-#include "spe_kernel_ext_common_inner.h"
+#include "spe_kernel_cxx.h"
+#include "spe_window_utils.h"
 #include "spert_arch_info.h"
 #include <array>
 #include <cfenv>
@@ -16,16 +16,16 @@
 #endif
 
 namespace {
-namespace ext       = mlir::speir::spekernel_ext;
+namespace sk        = mlir::speir::spekernel;
 namespace artifacts = cinn::backends;
 
 template <typename T, typename Check> void FloatingKernels(Check check) {
-    check(ext::scalar::spe_poolnd_avg_nc<T>, ext::scalar::spe_poolnd_max_nc<T>);
+    check(sk::scalar::spe_poolnd_avg_nc<T>, sk::scalar::spe_poolnd_max_nc<T>);
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
-        check(ext::rvv::spe_poolnd_avg_nc<T>, ext::rvv::spe_poolnd_max_nc<T>);
+        check(sk::rvv::spe_poolnd_avg_nc<T>, sk::rvv::spe_poolnd_max_nc<T>);
     });
     ASSERT_TRUE(future.valid());
     ASSERT_EQ(future.sync(), spert::Status::Ok);
@@ -33,12 +33,12 @@ template <typename T, typename Check> void FloatingKernels(Check check) {
 }
 
 template <typename Check> void QuantizedKernel(Check check) {
-    check(ext::scalar::spe_poolnd_avg_quantize_nc<int8_t>, ext::scalar::spe_poolnd_max_nc<int8_t>);
+    check(sk::scalar::spe_poolnd_avg_quantize_nc<int8_t>, sk::scalar::spe_poolnd_max_nc<int8_t>);
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
-        check(ext::rvv::spe_poolnd_avg_quantize_nc<int8_t>, ext::rvv::spe_poolnd_max_nc<int8_t>);
+        check(sk::rvv::spe_poolnd_avg_quantize_nc<int8_t>, sk::rvv::spe_poolnd_max_nc<int8_t>);
     });
     ASSERT_TRUE(future.valid());
     ASSERT_EQ(future.sync(), spert::Status::Ok);
@@ -181,11 +181,11 @@ TEST(PoolNdKernel, PrivateFinalRoundIsIndependentOfFloatingEnvironment) {
         volatile float values[]{ -3.5f, -2.5f, -1.5f, -.5f, .5f, 1.5f, 2.5f, 3.5f };
         const int      expected[]{ -1, 1, 1, 3, 3, 5, 5, 7 };
         for (int i = 0; i < 8; ++i) {
-            EXPECT_EQ(ext::QuantizeInt8Rne(values[i], 3), expected[i]);
+            EXPECT_EQ(sk::QuantizeInt8Rne(values[i], 3), expected[i]);
         }
-        EXPECT_EQ(ext::QuantizeInt8Rne(std::numeric_limits<float>::quiet_NaN(), 3), 3);
-        EXPECT_EQ(ext::QuantizeInt8Rne(std::numeric_limits<float>::infinity(), 3), 127);
-        EXPECT_EQ(ext::QuantizeInt8Rne(-std::numeric_limits<float>::infinity(), 3), -128);
+        EXPECT_EQ(sk::QuantizeInt8Rne(std::numeric_limits<float>::quiet_NaN(), 3), 3);
+        EXPECT_EQ(sk::QuantizeInt8Rne(std::numeric_limits<float>::infinity(), 3), 127);
+        EXPECT_EQ(sk::QuantizeInt8Rne(-std::numeric_limits<float>::infinity(), 3), -128);
     }
     restore();
 }
@@ -212,8 +212,7 @@ TEST(PoolNdKernel, RvvFinalConversionIgnoresWorkerRoundingMode) {
             int8_t       out[8];
             for (size_t c = 0; c < 8;) {
                 const auto vl = __riscv_vsetvl_e32m4(8 - c);
-                __riscv_vse8_v_i8m1(out + c, ext::rvv::QuantizeAverage(__riscv_vle32_v_f32m4(input + c, vl), 3, vl),
-                                    vl);
+                __riscv_vse8_v_i8m1(out + c, sk::rvv::QuantizeAverage(__riscv_vle32_v_f32m4(input + c, vl), 3, vl), vl);
                 c += vl;
             }
             for (int i = 0; i < 8; ++i) {
@@ -242,7 +241,7 @@ TEST(PoolNdKernel, ArtifactSelectorsRejectUnsupportedDtypesAndKeepScalarFallback
         EXPECT_EQ(artifacts::SelectSpePoolNdAvgNcNs(target, int(D::kFloat16)).arch, expected);
         EXPECT_EQ(artifacts::SelectSpePoolNdAvgQuantizeNcNs(target, int(D::kInt8)).arch, expected);
         EXPECT_EQ(artifacts::SelectSpePoolNdMaxNcNs(target, int(D::kFloat32)).scope,
-                  artifacts::SpeKernelScope::kSpeKernelExt);
+                  artifacts::SpeKernelScope::kSpeKernel);
     }
     EXPECT_THROW(artifacts::SelectSpePoolNdAvgNcNs({ 0, 0 }, int(D::kInt8)), std::invalid_argument);
     EXPECT_THROW(artifacts::SelectSpePoolNdAvgQuantizeNcNs({ 0, 0 }, int(D::kFloat32)), std::invalid_argument);

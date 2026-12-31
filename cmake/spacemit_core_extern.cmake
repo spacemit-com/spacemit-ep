@@ -96,6 +96,11 @@ set(SPINE_KERNEL_BUILD_TEST
 set(SPINE_KERNEL_BUILD_SHARED_LIB
     OFF
     CACHE BOOL "" FORCE)
+# IME2 pack, permute and concat call RVV kernels. Keep the user's cached IME2
+# preference intact when temporarily building without RVV.
+if(DEFINED SPINE_KERNEL_ENABLE_RVV AND NOT SPINE_KERNEL_ENABLE_RVV)
+  set(SPINE_KERNEL_ENABLE_IME2 OFF)
+endif()
 if(NOT DEFINED SPINE_KERNEL_SRC_DIR)
   if(NOT EXISTS "${SPACEMIT_THIRDPARTY_DIR}/spine-kernel/CMakeLists.txt")
     message(

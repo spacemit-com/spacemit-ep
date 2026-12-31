@@ -1,5 +1,7 @@
 # IME1 扩展内核
 
+IME1 的分 K 累加使用[主库接口](../../thirdparty/spine-kernel/doc/operators/kchunk.md)，参数 `k` 表示本次有效长度。INT8 MV 的打包与派发仍在 EP 扩展中。
+
 ## INT8 MV
 
 `spe_mv_v2<Panel<const int8_t, 1, 1>, Panel<const int8_t, 16, 8, false>, Out, Epilogue>` 在 IME1 且 VLENB=32 时读取

@@ -3,7 +3,7 @@
 #pragma once
 #include "backend/default/impl/native_kernel_utils.h"
 #include "spe_kernel_artifacts.h"
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 
 namespace spacemit::operator_impl::detail {
 class StridedIm2col {
@@ -30,29 +30,27 @@ class StridedIm2col {
         return int(std::is_same_v<T, float> ? D::kFloat32 : std::is_same_v<T, int8_t> ? D::kInt8 : D::kFloat16);
     }
 
-    using FixedFunction = decltype(&mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc<float, 3, 3, 1, 1>);
+    using FixedFunction = decltype(&mlir::speir::spekernel::scalar::spe_im2col_2d_nc<float, 3, 3, 1, 1>);
 
     template <typename T, size_t KH, size_t KW, size_t SH, size_t SW> static FixedFunction Select(uint64_t arch) {
-        namespace ext       = mlir::speir::spekernel_ext;
         namespace artifacts = cinn::backends;
         const auto ns       = artifacts::SelectSpeIm2col2dNcNs(arch, DTypeId<T>(), KH, KW, SH, SW);
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-            return ext::rvv::spe_im2col_2d_nc<T, KH, KW, SH, SW>;
+            return mlir::speir::spekernel::rvv::spe_im2col_2d_nc<T, KH, KW, SH, SW>;
         }
 #endif
         SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "specialized im2col artifact unavailable");
-        return ext::scalar::spe_im2col_2d_nc<T, KH, KW, SH, SW>;
+        return mlir::speir::spekernel::scalar::spe_im2col_2d_nc<T, KH, KW, SH, SW>;
     }
 
     template <typename T> void Initialize(uint64_t arch, const ConvKernelConfig & config) {
-        namespace ext       = mlir::speir::spekernel_ext;
         namespace artifacts = cinn::backends;
         const auto ns       = artifacts::SelectSpeIm2col2dNcCommonNs(arch, DTypeId<T>());
-        common_             = ext::scalar::spe_im2col_2d_nc_common<T>;
-#ifdef __riscv_v
+        common_             = mlir::speir::spekernel::scalar::spe_im2col_2d_nc_common<T>;
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-            common_ = ext::rvv::spe_im2col_2d_nc_common<T>;
+            common_ = mlir::speir::spekernel::rvv::spe_im2col_2d_nc_common<T>;
         } else
 #endif
             SPINE_EXPECT(ns.arch == artifacts::SpeKernelArch::kScalar, "strided im2col artifact unavailable");
@@ -162,7 +160,7 @@ class StridedIm2col {
     }
 
   private:
-    decltype(&mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc_common<float>) common_{ nullptr };
-    FixedFunction                                                                 fixed_{ nullptr };
+    decltype(&mlir::speir::spekernel::scalar::spe_im2col_2d_nc_common<float>) common_{ nullptr };
+    FixedFunction                                                             fixed_{ nullptr };
 };
 }  // namespace spacemit::operator_impl::detail

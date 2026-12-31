@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -8,9 +8,9 @@
 #include <vector>
 
 namespace {
-namespace ext                      = mlir::speir::spekernel_ext;
-using Coord                        = mlir::speir::spekernel::spe_resize_op_coordinate_mode;
-using Nearest                      = ext::spe_resize2d_nearest_mode;
+namespace sk                       = mlir::speir::spekernel;
+using Coord                        = sk::spe_resize_op_coordinate_mode;
+using Nearest                      = sk::spe_resize2d_nearest_mode;
 template <size_t Rank> using Shape = std::array<int64_t, Rank>;
 template <size_t Rank>
 using Function = void (*)(void *,
@@ -30,33 +30,33 @@ std::vector<Function<Rank>> Implementations() {
     std::vector<Function<Rank>> result;
     if constexpr (Rank == 1) {
         if constexpr (Linear) {
-            result.push_back(ext::scalar::spe_resize1d_linear_nc<T, 32, coordinate>);
+            result.push_back(sk::scalar::spe_resize1d_linear_nc<T, 32, coordinate>);
         } else {
-            result.push_back(ext::scalar::spe_resize1d_nearest_nc<T, 32, coordinate, nearest>);
+            result.push_back(sk::scalar::spe_resize1d_nearest_nc<T, 32, coordinate, nearest>);
         }
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
         if constexpr (Linear) {
             if constexpr (!std::is_same_v<T, int8_t>) {
-                result.push_back(ext::rvv::spe_resize1d_linear_nc<T, 32, coordinate>);
+                result.push_back(sk::rvv::spe_resize1d_linear_nc<T, 32, coordinate>);
             }
         } else {
-            result.push_back(ext::rvv::spe_resize1d_nearest_nc<T, 32, coordinate, nearest>);
+            result.push_back(sk::rvv::spe_resize1d_nearest_nc<T, 32, coordinate, nearest>);
         }
 #endif
     }
     if constexpr (Rank == 3) {
         if constexpr (Linear) {
-            result.push_back(ext::scalar::spe_resize3d_linear_nc<T, 32, coordinate>);
+            result.push_back(sk::scalar::spe_resize3d_linear_nc<T, 32, coordinate>);
         } else {
-            result.push_back(ext::scalar::spe_resize3d_nearest_nc<T, 32, coordinate, nearest>);
+            result.push_back(sk::scalar::spe_resize3d_nearest_nc<T, 32, coordinate, nearest>);
         }
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
         if constexpr (Linear) {
             if constexpr (!std::is_same_v<T, int8_t>) {
-                result.push_back(ext::rvv::spe_resize3d_linear_nc<T, 32, coordinate>);
+                result.push_back(sk::rvv::spe_resize3d_linear_nc<T, 32, coordinate>);
             }
         } else {
-            result.push_back(ext::rvv::spe_resize3d_nearest_nc<T, 32, coordinate, nearest>);
+            result.push_back(sk::rvv::spe_resize3d_nearest_nc<T, 32, coordinate, nearest>);
         }
 #endif
     }

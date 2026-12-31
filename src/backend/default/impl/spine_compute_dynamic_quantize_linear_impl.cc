@@ -3,6 +3,7 @@
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
 #include "backend/default/impl/spine_pointwise_kernels.h"
+#include "backend/default/impl/spine_reduce_kernels.h"
 #include "backend/default/operator_item.h"
 
 namespace spacemit::operator_impl {
@@ -18,10 +19,7 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
         input_dtype_(inputs.at(0).dtype),
         dtype_(outputs.at(0).dtype),
         min_scale_(item.GetFloatAttribute("min_scale", 0.f)),
-        minmax_(sk::get_spe_reduce_function(options.arch,
-                                            detail::FloatingType(input_dtype_),
-                                            detail::FloatingType(input_dtype_),
-                                            sk::spe_reduce_op::ReduceMinMax)),
+        minmax_(detail::SelectExtrema(options.arch, input_dtype_, sk::spe_reduce_op::ReduceMinMax)),
         quantize_(detail::SelectQuantize2D(options.arch, input_dtype_, dtype_)),
         copy_(sk::get_spe_memcpy_function(options.arch)) {
         SPINE_EXPECT(minmax_ && quantize_ && copy_, "DynamicQuantizeLinear kernels unavailable");
@@ -83,11 +81,13 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
             float      extrema[2];
             if (input_dtype_ == core::dtype::kFloat16) {
                 _spe_fp16_ half[2];
-                minmax_(input, input_.Offset(position), sizeof(_spe_fp16_), half, 0, sizeof(_spe_fp16_), count);
+                minmax_(input, input_.Offset(position), { sizeof(_spe_fp16_), sizeof(_spe_fp16_) }, half, 0,
+                        { 2 * sizeof(_spe_fp16_), sizeof(_spe_fp16_) }, 1, count);
                 extrema[0] = float(half[0]);
                 extrema[1] = float(half[1]);
             } else {
-                minmax_(input, input_.Offset(position), sizeof(float), extrema, 0, sizeof(float), count);
+                minmax_(input, input_.Offset(position), { sizeof(float), sizeof(float) }, extrema, 0,
+                        { 2 * sizeof(float), sizeof(float) }, 1, count);
             }
             local.valid &= std::isfinite(extrema[0]) && std::isfinite(extrema[1]);
             local.low  = std::min(local.low, extrema[0]);
@@ -169,7 +169,7 @@ class DynamicQuantizeDispatch final : public ComputeDispatch {
 
     const DLDataType                  input_dtype_, dtype_;
     const float                       min_scale_;
-    const sk::spe_reduce_function_def minmax_;
+    const detail::ReduceFunction      minmax_;
     const detail::Quantize2DFunction  quantize_;
     const sk::spe_memcpy_function_def copy_;
     const int64_t                     slot_bytes_{ detail::Align(sizeof(Summary)) };

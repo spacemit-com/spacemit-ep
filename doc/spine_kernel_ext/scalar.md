@@ -1,12 +1,14 @@
 通用内核的标量参考实现
 
+[主库](../../thirdparty/spine-kernel/doc/operators/INDEX.md) 提供二维算术、Q/DQ、浮点 LayerNorm 与 RMSNorm、Softmax、归约、窗口计算、Resize 和分 K 计算的标量实现。EP 保留逻辑与位运算、LogSoftmax、量化 LayerNorm 和下文的可变形卷积打包等扩展。
+
 [`spe_deform_im2col_pack_2d`](../okf-helper/references/nn.md#spe_deform_im2col_pack_2d)
 按输出像素和采样点计算四邻双线性权重，以 FP32 累加后写入 A。K 维以通道为最内轴，
 不同采样点可以共享同一 KB 块。支持 FP16 M8/M16 和 FP32 M8，KB 均为 8。
 
 QDQ 使用有符号 i8 边界和 f32 量化参数。
 
-- 逐张量 Q/DQ、二元和一元量化以及浮点一元算子使用二维扩展。逐轴 Q/DQ 沿用公开的 spekernel API。
+- 逐张量及逐轴 Q/DQ、量化一元和二元以及浮点逐点运算统一使用主库二维接口。
 - 窗口 AveragePool 在 `NONE` 模式下保留带符号均值。
   原有 `MINMAXCLIP` 模板仅应用 `mean < 0 ? 0 : mean`，保留 NaN 和负零。有界 Clip 仍显式执行。
   i8 NB32/NB128 变体以实数零填充，按计入或排除填充确定除数，先舍入再加输出零点。
@@ -127,7 +129,7 @@ data[C] 跨行复用，gamma[C] 和 beta[C] 存放每次调用只转换一次的
   参见 [Direct 特征打包约定](../okf-helper/references/nn.md#spe_direct_conv2d_pack)。
 
 为兼容 Default，二维标量实例包含 FP32/FP16 Celu 和 UINT8 到 FP16 的 Dequantize。
-Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后窄化一次。U8 DQ 在 RVV 目标上仍使用标量实现。Celu 的 RVV 路径在 alpha 非正或非有限时回退到标量实现。
+Celu 复用已有标量公式，U8 DQ 使用 FP32 缩放系数及运算，最后窄化一次。Celu 的 RVV 路径在 alpha 非正或非有限时回退到标量实现。
 精确选择规则见 pointwise_2d 的 OKF 参考。
 
 ## 稠密 K 分块累加、单次尾处理与融合 Im2col 切片打包

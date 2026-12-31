@@ -15,7 +15,7 @@ using GatherKernel = decltype(&ext::scalar::spe_gather<1, int32_t>);
 
 template <size_t bytes, typename Index> GatherKernel SelectGather(uint64_t arch, artifacts::SpeKernelDType dtype) {
     const auto ns = artifacts::SelectSpeGatherNs(arch, bytes, static_cast<int>(dtype));
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (ns.arch == artifacts::SpeKernelArch::kRvv) {
         return ext::rvv::spe_gather<bytes, Index>;
     }

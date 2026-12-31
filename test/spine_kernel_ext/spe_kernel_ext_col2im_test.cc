@@ -14,6 +14,7 @@ using mlir::speir::spekernel_ext::Panel;
 namespace ext = mlir::speir::spekernel_ext;
 
 namespace {
+namespace sk = mlir::speir::spekernel;
 using Pair   = std::array<int64_t, 2>;
 using Triple = std::array<int64_t, 3>;
 
@@ -80,10 +81,10 @@ template <typename T, int KH, int KW, int SH, int SW, int DH = 1, int DW = 1, bo
 void CheckCol2im() {
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv    = decltype(rvv_tag)::value;
-        auto           common_fn = &ext::scalar::spe_col2im_2d_nc_common<T, Out>;
+        auto           common_fn = &sk::scalar::spe_col2im_2d_nc_common<T, Out>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            common_fn = &ext::rvv::spe_col2im_2d_nc_common<T, Out>;
+            common_fn = &sk::rvv::spe_col2im_2d_nc_common<T, Out>;
         }
 #endif
         const int64_t  c = 35;
@@ -119,10 +120,10 @@ void CheckCol2im() {
                   SH, SW, DH, DW, 1, 2);
         EXPECT_EQ(actual, expected) << "common preserves partial-contribution and pitch semantics";
         if constexpr (Fixed) {
-            auto fixed_fn = &ext::scalar::spe_col2im_2d_nc<T, Out, KH, KW, SH, SW>;
+            auto fixed_fn = &sk::scalar::spe_col2im_2d_nc<T, Out, KH, KW, SH, SW>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             if constexpr (UseRvv) {
-                fixed_fn = &ext::rvv::spe_col2im_2d_nc<T, Out, KH, KW, SH, SW>;
+                fixed_fn = &sk::rvv::spe_col2im_2d_nc<T, Out, KH, KW, SH, SW>;
             }
 #endif
             actual = initial;
@@ -169,10 +170,10 @@ TEST(Col2im2dNc, RuntimeDilationAndStridePhases) {
 TEST(Col2im2dNc, HalfContributionsAccumulateWithoutHalfRounding) {
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv = decltype(rvv_tag)::value;
-        auto           fn     = &ext::scalar::spe_col2im_2d_nc<_spe_fp16_, float, 1, 4, 1, 1>;
+        auto           fn     = &sk::scalar::spe_col2im_2d_nc<_spe_fp16_, float, 1, 4, 1, 1>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            fn = &ext::rvv::spe_col2im_2d_nc<_spe_fp16_, float, 1, 4, 1, 1>;
+            fn = &sk::rvv::spe_col2im_2d_nc<_spe_fp16_, float, 1, 4, 1, 1>;
         }
 #endif
         std::vector<_spe_fp16_> col(16, static_cast<_spe_fp16_>(0.0f));
@@ -201,12 +202,12 @@ TEST(Col2im2dNc, HalfOutputRoundsEachOrderedContribution) {
     // A widened reduction rounded only at the end would incorrectly give 2.
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv    = decltype(rvv_tag)::value;
-        auto           fixed_fn  = &ext::scalar::spe_col2im_2d_nc<_spe_fp16_, _spe_fp16_, 1, 4, 1, 1>;
-        auto           common_fn = &ext::scalar::spe_col2im_2d_nc_common<_spe_fp16_, _spe_fp16_>;
+        auto           fixed_fn  = &sk::scalar::spe_col2im_2d_nc<_spe_fp16_, _spe_fp16_, 1, 4, 1, 1>;
+        auto           common_fn = &sk::scalar::spe_col2im_2d_nc_common<_spe_fp16_, _spe_fp16_>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            fixed_fn  = &ext::rvv::spe_col2im_2d_nc<_spe_fp16_, _spe_fp16_, 1, 4, 1, 1>;
-            common_fn = &ext::rvv::spe_col2im_2d_nc_common<_spe_fp16_, _spe_fp16_>;
+            fixed_fn  = &sk::rvv::spe_col2im_2d_nc<_spe_fp16_, _spe_fp16_, 1, 4, 1, 1>;
+            common_fn = &sk::rvv::spe_col2im_2d_nc_common<_spe_fp16_, _spe_fp16_>;
         }
 #endif
         constexpr int64_t       channels = 35, pitch = channels + 3;
@@ -243,10 +244,10 @@ TEST(Col2im2dNc, HalfOutputRoundsEachOrderedContribution) {
 TEST(Col2im2dNc, EmptyCallDoesNotFormPointers) {
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv = decltype(rvv_tag)::value;
-        auto           fn     = &ext::scalar::spe_col2im_2d_nc_common<float, float>;
+        auto           fn     = &sk::scalar::spe_col2im_2d_nc_common<float, float>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            fn = &ext::rvv::spe_col2im_2d_nc_common<float, float>;
+            fn = &sk::rvv::spe_col2im_2d_nc_common<float, float>;
         }
 #endif
         fn(nullptr, nullptr, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0, 0 }, 0, 0, { 0, 0 }, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0,
@@ -309,10 +310,10 @@ TEST(ConvTransposePack, Float16TransposedInnerTile) {
 template <typename T> void CheckFinalize() {
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv      = decltype(rvv_tag)::value;
-        auto           finalize_fn = &ext::scalar::spe_conv2d_transpose_finalize<T>;
+        auto           finalize_fn = &sk::scalar::spe_conv2d_transpose_finalize<T>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            finalize_fn = &ext::rvv::spe_conv2d_transpose_finalize<T>;
+            finalize_fn = &sk::rvv::spe_conv2d_transpose_finalize<T>;
         }
 #endif
         const Pair         size{ 2, 3 }, ap{ 31, 8 }, op{ 37, 10 };

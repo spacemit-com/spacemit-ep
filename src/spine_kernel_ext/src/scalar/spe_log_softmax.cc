@@ -20,12 +20,12 @@ template <typename T> double Read(const char * address) {
 // Each distribution is read completely before its output is written. Keeping
 // the logarithm in the widened domain avoids materializing an FP16 probability
 // that can underflow to zero even when its log is finite and representable.
-template <typename T, bool nc, bool logarithmic>
-void Softmax(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
-             MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
-             int64_t c,
-             int64_t n,
-             void *  workspace) {
+template <typename T, bool nc>
+void LogSoftmax(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
+                MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
+                int64_t c,
+                int64_t n,
+                void *  workspace) {
     if (c <= 0 || n <= 0) {
         return;
     }
@@ -33,9 +33,8 @@ void Softmax(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
     if constexpr (nc) {
         if (c == 1 && input_stride[0] == sizeof(T) && output_stride[0] == sizeof(T)) {
             // Keep NC's reserved first float. One CN row stages only n values.
-            return Softmax<T, false, logarithmic>(input, input_offset, input_stride, output, output_offset,
-                                                  output_stride, c, n,
-                                                  workspace ? static_cast<float *>(workspace) + 1 : nullptr);
+            return LogSoftmax<T, false>(input, input_offset, input_stride, output, output_offset, output_stride, c, n,
+                                        workspace ? static_cast<float *>(workspace) + 1 : nullptr);
         }
     }
     const auto *  source                     = static_cast<const char *>(input) + input_offset;
@@ -52,8 +51,7 @@ void Softmax(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
         for (int64_t reduction = 0; reduction < n; ++reduction) {
             maximum = std::max(maximum, Read<T>(in + reduction * input_reduction_stride));
         }
-        // Retain centered logits for LogSoftmax and shifted exponentials for
-        // Softmax. NC stages [N,C] data. CN reuses one row.
+        // NC stages [N,C] centered logits. CN reuses one row.
         float *       staged         = nullptr;
         const int64_t scratch_stride = nc ? c : 1;
         if (scratch != nullptr) {
@@ -64,20 +62,20 @@ void Softmax(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
             const double shifted = Read<T>(in + reduction * input_reduction_stride) - maximum;
             const double weight  = std::exp(shifted);
             if (staged != nullptr) {
-                staged[reduction * scratch_stride] = static_cast<float>(logarithmic ? shifted : weight);
+                staged[reduction * scratch_stride] = static_cast<float>(shifted);
             }
             sum += weight;
         }
-        const double normalizer = logarithmic ? std::log(sum) : 1.0 / sum;
+        const double normalizer = std::log(sum);
         for (int64_t reduction = 0; reduction < n; ++reduction) {
             double component;
             if (staged != nullptr) {
                 component = staged[reduction * scratch_stride];
             } else {
                 const double shifted = Read<T>(in + reduction * input_reduction_stride) - maximum;
-                component            = logarithmic ? shifted : std::exp(shifted);
+                component            = shifted;
             }
-            const T value = static_cast<T>(logarithmic ? component - normalizer : component * normalizer);
+            const T value = static_cast<T>(component - normalizer);
             spekernel::scalar::spe_memcpy(out + reduction * output_reduction_stride, &value, sizeof(T));
         }
     }
@@ -90,7 +88,7 @@ void spe_log_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
                         int64_t c,
                         int64_t n,
                         void *  workspace) {
-    Softmax<T, true, true>(input, input_offset, input_stride, output, output_offset, output_stride, c, n, workspace);
+    LogSoftmax<T, true>(input, input_offset, input_stride, output, output_offset, output_stride, c, n, workspace);
 }
 
 template <typename T>
@@ -99,36 +97,14 @@ void spe_log_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
                         int64_t c,
                         int64_t n,
                         void *  workspace) {
-    Softmax<T, false, true>(input, input_offset, input_stride, output, output_offset, output_stride, c, n, workspace);
+    LogSoftmax<T, false>(input, input_offset, input_stride, output, output_offset, output_stride, c, n, workspace);
 }
 
-template <typename T>
-void spe_softmax_nc(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
-                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
-                    int64_t c,
-                    int64_t n,
-                    void *  workspace) {
-    Softmax<T, true, false>(input, input_offset, input_stride, output, output_offset, output_stride, c, n, workspace);
-}
-
-template <typename T>
-void spe_softmax_cn(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),
-                    MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2),
-                    int64_t c,
-                    int64_t n,
-                    void *  workspace) {
-    Softmax<T, false, false>(input, input_offset, input_stride, output, output_offset, output_stride, c, n, workspace);
-}
-
-#define INSTANTIATE_SOFTMAX(T)                                                                                       \
-    template void spe_log_softmax_nc<T>(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),                                      \
-                                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t, int64_t, void *);          \
-    template void spe_log_softmax_cn<T>(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),                                      \
-                                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t, int64_t, void *);          \
-    template void spe_softmax_nc<T>(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2), MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), \
-                                    int64_t, int64_t, void *);                                                       \
-    template void spe_softmax_cn<T>(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2), MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), \
-                                    int64_t, int64_t, void *);
+#define INSTANTIATE_SOFTMAX(T)                                                                              \
+    template void spe_log_softmax_nc<T>(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),                             \
+                                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t, int64_t, void *); \
+    template void spe_log_softmax_cn<T>(MEMREF_ARGDEF_STRIDEN_CXX(T, input, 2),                             \
+                                        MEMREF_ARGDEF_STRIDEN_CXX(T, output, 2), int64_t, int64_t, void *);
 INSTANTIATE_SOFTMAX(float)
 INSTANTIATE_SOFTMAX(_spe_fp16_)
 #undef INSTANTIATE_SOFTMAX

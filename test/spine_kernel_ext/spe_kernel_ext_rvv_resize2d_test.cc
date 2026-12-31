@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT.
 //
 // spe_resize2d_{linear,nearest}_nc correctness, run on the A100 worker via
-// spert launches (the spe_kernel_ext_rvv_copy_test harness shape):
+// spert launches (the spe_kernel_rvv_copy_test harness shape):
 //   1. an independent double-precision ONNX golden reference cross-checks the
 //      scalar kernel (two independent formulations of the same semantics);
 //   2. the rvv kernel must match the scalar kernel (nearest bit-exact, linear
@@ -23,14 +23,15 @@
 #include <vector>
 
 #include "core/core.h"
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 
 namespace {
+namespace sk = mlir::speir::spekernel;
 
-using mlir::speir::spekernel::spe_resize_op_coordinate_mode;
-using mlir::speir::spekernel_ext::spe_resize2d_nearest_mode;
-namespace ext_scalar = mlir::speir::spekernel_ext::scalar;
-namespace ext_rvv    = mlir::speir::spekernel_ext::rvv;
+using sk::spe_resize2d_nearest_mode;
+using sk::spe_resize_op_coordinate_mode;
+namespace scalar = sk::scalar;
+namespace rvv    = sk::rvv;
 
 constexpr auto kAsym    = spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC;
 constexpr auto kHalf    = spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL;
@@ -325,15 +326,14 @@ TEST(SpeResize2dRvvTest, NearestF32MatchesScalarAndGolden) {
         for (bool rpf : { false, true }) {
             const auto coord     = half_pixel ? kHalf : kAsym;
             const auto mode      = rpf ? kRoundPf : kFloor;
-            const auto scalar_fn = half_pixel ?
-                                       (rpf ? &ext_scalar::spe_resize2d_nearest_nc<float, 32, kHalf, kRoundPf> :
-                                              &ext_scalar::spe_resize2d_nearest_nc<float, 32, kHalf, kFloor>) :
-                                       (rpf ? &ext_scalar::spe_resize2d_nearest_nc<float, 32, kAsym, kRoundPf> :
-                                              &ext_scalar::spe_resize2d_nearest_nc<float, 32, kAsym, kFloor>);
-            const auto rvv_fn    = half_pixel ? (rpf ? &ext_rvv::spe_resize2d_nearest_nc<float, 32, kHalf, kRoundPf> :
-                                                       &ext_rvv::spe_resize2d_nearest_nc<float, 32, kHalf, kFloor>) :
-                                                (rpf ? &ext_rvv::spe_resize2d_nearest_nc<float, 32, kAsym, kRoundPf> :
-                                                       &ext_rvv::spe_resize2d_nearest_nc<float, 32, kAsym, kFloor>);
+            const auto scalar_fn = half_pixel ? (rpf ? &scalar::spe_resize2d_nearest_nc<float, 32, kHalf, kRoundPf> :
+                                                       &scalar::spe_resize2d_nearest_nc<float, 32, kHalf, kFloor>) :
+                                                (rpf ? &scalar::spe_resize2d_nearest_nc<float, 32, kAsym, kRoundPf> :
+                                                       &scalar::spe_resize2d_nearest_nc<float, 32, kAsym, kFloor>);
+            const auto rvv_fn    = half_pixel ? (rpf ? &rvv::spe_resize2d_nearest_nc<float, 32, kHalf, kRoundPf> :
+                                                       &rvv::spe_resize2d_nearest_nc<float, 32, kHalf, kFloor>) :
+                                                (rpf ? &rvv::spe_resize2d_nearest_nc<float, 32, kAsym, kRoundPf> :
+                                                       &rvv::spe_resize2d_nearest_nc<float, 32, kAsym, kFloor>);
             ASSERT_NO_FATAL_FAILURE(CheckKernel<float>("nearest f32", scalar_fn, half_pixel, false, rpf, false));
             ASSERT_NO_FATAL_FAILURE(CheckKernel<float>("nearest f32 rvv", rvv_fn, half_pixel, false, rpf, false));
             for (const Shape & s : kShapes) {
@@ -351,14 +351,14 @@ TEST(SpeResize2dRvvTest, NearestF16MatchesScalarAndGolden) {
     for (bool half_pixel : { false, true }) {
         for (bool rpf : { false, true }) {
             const auto scalar_fn = half_pixel ?
-                                       (rpf ? &ext_scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kRoundPf> :
-                                              &ext_scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kFloor>) :
-                                       (rpf ? &ext_scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kRoundPf> :
-                                              &ext_scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kFloor>);
-            const auto rvv_fn = half_pixel ? (rpf ? &ext_rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kRoundPf> :
-                                                    &ext_rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kFloor>) :
-                                             (rpf ? &ext_rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kRoundPf> :
-                                                    &ext_rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kFloor>);
+                                       (rpf ? &scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kRoundPf> :
+                                              &scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kFloor>) :
+                                       (rpf ? &scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kRoundPf> :
+                                              &scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kFloor>);
+            const auto rvv_fn    = half_pixel ? (rpf ? &rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kRoundPf> :
+                                                       &rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kFloor>) :
+                                                (rpf ? &rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kRoundPf> :
+                                                       &rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kFloor>);
             ASSERT_NO_FATAL_FAILURE(CheckKernel<_spe_fp16_>("nearest f16", scalar_fn, half_pixel, false, rpf, false));
             ASSERT_NO_FATAL_FAILURE(CheckKernel<_spe_fp16_>("nearest f16 rvv", rvv_fn, half_pixel, false, rpf, false));
             for (const Shape & s : kShapes) {
@@ -375,15 +375,14 @@ TEST(SpeResize2dRvvTest, NearestF16MatchesScalarAndGolden) {
 TEST(SpeResize2dRvvTest, NearestI8MatchesScalarAndGolden) {
     for (bool half_pixel : { false, true }) {
         for (bool rpf : { false, true }) {
-            const auto scalar_fn = half_pixel ?
-                                       (rpf ? &ext_scalar::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kRoundPf> :
-                                              &ext_scalar::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kFloor>) :
-                                       (rpf ? &ext_scalar::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kRoundPf> :
-                                              &ext_scalar::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kFloor>);
-            const auto rvv_fn    = half_pixel ? (rpf ? &ext_rvv::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kRoundPf> :
-                                                       &ext_rvv::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kFloor>) :
-                                                (rpf ? &ext_rvv::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kRoundPf> :
-                                                       &ext_rvv::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kFloor>);
+            const auto scalar_fn = half_pixel ? (rpf ? &scalar::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kRoundPf> :
+                                                       &scalar::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kFloor>) :
+                                                (rpf ? &scalar::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kRoundPf> :
+                                                       &scalar::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kFloor>);
+            const auto rvv_fn    = half_pixel ? (rpf ? &rvv::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kRoundPf> :
+                                                       &rvv::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kFloor>) :
+                                                (rpf ? &rvv::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kRoundPf> :
+                                                       &rvv::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kFloor>);
             ASSERT_NO_FATAL_FAILURE(CheckKernel<int8_t>("nearest i8", scalar_fn, half_pixel, false, rpf, false));
             ASSERT_NO_FATAL_FAILURE(CheckKernel<int8_t>("nearest i8 rvv", rvv_fn, half_pixel, false, rpf, false));
             for (const Shape & s : kShapes) {
@@ -400,10 +399,10 @@ TEST(SpeResize2dRvvTest, NearestI8MatchesScalarAndGolden) {
 // ---- linear: rvv matches scalar (tolerance) + both match golden -------------
 TEST(SpeResize2dRvvTest, LinearF32MatchesScalarAndGolden) {
     for (bool half_pixel : { false, true }) {
-        const auto scalar_fn = half_pixel ? &ext_scalar::spe_resize2d_linear_nc<float, 32, kHalf> :
-                                            &ext_scalar::spe_resize2d_linear_nc<float, 32, kAsym>;
-        const auto rvv_fn    = half_pixel ? &ext_rvv::spe_resize2d_linear_nc<float, 32, kHalf> :
-                                            &ext_rvv::spe_resize2d_linear_nc<float, 32, kAsym>;
+        const auto scalar_fn = half_pixel ? &scalar::spe_resize2d_linear_nc<float, 32, kHalf> :
+                                            &scalar::spe_resize2d_linear_nc<float, 32, kAsym>;
+        const auto rvv_fn    = half_pixel ? &rvv::spe_resize2d_linear_nc<float, 32, kHalf> :
+                                            &rvv::spe_resize2d_linear_nc<float, 32, kAsym>;
         ASSERT_NO_FATAL_FAILURE(CheckKernel<float>("linear f32", scalar_fn, half_pixel, true, false, false));
         ASSERT_NO_FATAL_FAILURE(CheckKernel<float>("linear f32 rvv", rvv_fn, half_pixel, true, false, true));
         for (const Shape & s : kShapes) {
@@ -420,10 +419,10 @@ TEST(SpeResize2dRvvTest, LinearF32MatchesScalarAndGolden) {
 
 TEST(SpeResize2dRvvTest, LinearF16MatchesScalarAndGolden) {
     for (bool half_pixel : { false, true }) {
-        const auto scalar_fn = half_pixel ? &ext_scalar::spe_resize2d_linear_nc<_spe_fp16_, 32, kHalf> :
-                                            &ext_scalar::spe_resize2d_linear_nc<_spe_fp16_, 32, kAsym>;
-        const auto rvv_fn    = half_pixel ? &ext_rvv::spe_resize2d_linear_nc<_spe_fp16_, 32, kHalf> :
-                                            &ext_rvv::spe_resize2d_linear_nc<_spe_fp16_, 32, kAsym>;
+        const auto scalar_fn = half_pixel ? &scalar::spe_resize2d_linear_nc<_spe_fp16_, 32, kHalf> :
+                                            &scalar::spe_resize2d_linear_nc<_spe_fp16_, 32, kAsym>;
+        const auto rvv_fn    = half_pixel ? &rvv::spe_resize2d_linear_nc<_spe_fp16_, 32, kHalf> :
+                                            &rvv::spe_resize2d_linear_nc<_spe_fp16_, 32, kAsym>;
         ASSERT_NO_FATAL_FAILURE(CheckKernel<_spe_fp16_>("linear f16", scalar_fn, half_pixel, true, false, false));
         ASSERT_NO_FATAL_FAILURE(CheckKernel<_spe_fp16_>("linear f16 rvv", rvv_fn, half_pixel, true, false, true));
         for (const Shape & s : kShapes) {
@@ -440,53 +439,48 @@ TEST(SpeResize2dRvvTest, LinearF16MatchesScalarAndGolden) {
 // int8 linear rides the scalar artifact only (no rvv specialization).
 TEST(SpeResize2dRvvTest, LinearI8ScalarGolden) {
     for (bool half_pixel : { false, true }) {
-        const auto scalar_fn = half_pixel ? &ext_scalar::spe_resize2d_linear_nc<int8_t, 32, kHalf> :
-                                            &ext_scalar::spe_resize2d_linear_nc<int8_t, 32, kAsym>;
+        const auto scalar_fn = half_pixel ? &scalar::spe_resize2d_linear_nc<int8_t, 32, kHalf> :
+                                            &scalar::spe_resize2d_linear_nc<int8_t, 32, kAsym>;
         ASSERT_NO_FATAL_FAILURE(CheckKernel<int8_t>("linear i8", scalar_fn, half_pixel, true, false, false));
     }
 }
 
 TEST(SpeResize2dRvvTest, TiledViewEqualsGlobalAllModes_Full) {
     // scalar: all 18; rvv: all 16 registered shapes.
-    CheckTiledEqual<float>("s lin f32 asym", &ext_scalar::spe_resize2d_linear_nc<float, 32, kAsym>, false);
-    CheckTiledEqual<float>("s lin f32 half", &ext_scalar::spe_resize2d_linear_nc<float, 32, kHalf>, true);
-    CheckTiledEqual<_spe_fp16_>("s lin f16 asym", &ext_scalar::spe_resize2d_linear_nc<_spe_fp16_, 32, kAsym>, false);
-    CheckTiledEqual<_spe_fp16_>("s lin f16 half", &ext_scalar::spe_resize2d_linear_nc<_spe_fp16_, 32, kHalf>, true);
-    CheckTiledEqual<int8_t>("s lin i8 asym", &ext_scalar::spe_resize2d_linear_nc<int8_t, 32, kAsym>, false);
-    CheckTiledEqual<int8_t>("s lin i8 half", &ext_scalar::spe_resize2d_linear_nc<int8_t, 32, kHalf>, true);
-    CheckTiledEqual<float>("s nn f32 a f", &ext_scalar::spe_resize2d_nearest_nc<float, 32, kAsym, kFloor>, false);
-    CheckTiledEqual<float>("s nn f32 a r", &ext_scalar::spe_resize2d_nearest_nc<float, 32, kAsym, kRoundPf>, false);
-    CheckTiledEqual<float>("s nn f32 h f", &ext_scalar::spe_resize2d_nearest_nc<float, 32, kHalf, kFloor>, true);
-    CheckTiledEqual<float>("s nn f32 h r", &ext_scalar::spe_resize2d_nearest_nc<float, 32, kHalf, kRoundPf>, true);
-    CheckTiledEqual<_spe_fp16_>("s nn f16 a f", &ext_scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kFloor>,
+    CheckTiledEqual<float>("s lin f32 asym", &scalar::spe_resize2d_linear_nc<float, 32, kAsym>, false);
+    CheckTiledEqual<float>("s lin f32 half", &scalar::spe_resize2d_linear_nc<float, 32, kHalf>, true);
+    CheckTiledEqual<_spe_fp16_>("s lin f16 asym", &scalar::spe_resize2d_linear_nc<_spe_fp16_, 32, kAsym>, false);
+    CheckTiledEqual<_spe_fp16_>("s lin f16 half", &scalar::spe_resize2d_linear_nc<_spe_fp16_, 32, kHalf>, true);
+    CheckTiledEqual<int8_t>("s lin i8 asym", &scalar::spe_resize2d_linear_nc<int8_t, 32, kAsym>, false);
+    CheckTiledEqual<int8_t>("s lin i8 half", &scalar::spe_resize2d_linear_nc<int8_t, 32, kHalf>, true);
+    CheckTiledEqual<float>("s nn f32 a f", &scalar::spe_resize2d_nearest_nc<float, 32, kAsym, kFloor>, false);
+    CheckTiledEqual<float>("s nn f32 a r", &scalar::spe_resize2d_nearest_nc<float, 32, kAsym, kRoundPf>, false);
+    CheckTiledEqual<float>("s nn f32 h f", &scalar::spe_resize2d_nearest_nc<float, 32, kHalf, kFloor>, true);
+    CheckTiledEqual<float>("s nn f32 h r", &scalar::spe_resize2d_nearest_nc<float, 32, kHalf, kRoundPf>, true);
+    CheckTiledEqual<_spe_fp16_>("s nn f16 a f", &scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kFloor>, false);
+    CheckTiledEqual<_spe_fp16_>("s nn f16 a r", &scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kRoundPf>,
                                 false);
-    CheckTiledEqual<_spe_fp16_>("s nn f16 a r", &ext_scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kRoundPf>,
-                                false);
-    CheckTiledEqual<_spe_fp16_>("s nn f16 h f", &ext_scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kFloor>,
+    CheckTiledEqual<_spe_fp16_>("s nn f16 h f", &scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kFloor>, true);
+    CheckTiledEqual<_spe_fp16_>("s nn f16 h r", &scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kRoundPf>,
                                 true);
-    CheckTiledEqual<_spe_fp16_>("s nn f16 h r", &ext_scalar::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kRoundPf>,
-                                true);
-    CheckTiledEqual<int8_t>("s nn i8 a f", &ext_scalar::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kFloor>, false);
-    CheckTiledEqual<int8_t>("s nn i8 a r", &ext_scalar::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kRoundPf>, false);
-    CheckTiledEqual<int8_t>("s nn i8 h f", &ext_scalar::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kFloor>, true);
-    CheckTiledEqual<int8_t>("s nn i8 h r", &ext_scalar::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kRoundPf>, true);
-    CheckTiledEqual<float>("r lin f32 asym", &ext_rvv::spe_resize2d_linear_nc<float, 32, kAsym>, false);
-    CheckTiledEqual<float>("r lin f32 half", &ext_rvv::spe_resize2d_linear_nc<float, 32, kHalf>, true);
-    CheckTiledEqual<_spe_fp16_>("r lin f16 asym", &ext_rvv::spe_resize2d_linear_nc<_spe_fp16_, 32, kAsym>, false);
-    CheckTiledEqual<_spe_fp16_>("r lin f16 half", &ext_rvv::spe_resize2d_linear_nc<_spe_fp16_, 32, kHalf>, true);
-    CheckTiledEqual<float>("r nn f32 a f", &ext_rvv::spe_resize2d_nearest_nc<float, 32, kAsym, kFloor>, false);
-    CheckTiledEqual<float>("r nn f32 a r", &ext_rvv::spe_resize2d_nearest_nc<float, 32, kAsym, kRoundPf>, false);
-    CheckTiledEqual<float>("r nn f32 h f", &ext_rvv::spe_resize2d_nearest_nc<float, 32, kHalf, kFloor>, true);
-    CheckTiledEqual<float>("r nn f32 h r", &ext_rvv::spe_resize2d_nearest_nc<float, 32, kHalf, kRoundPf>, true);
-    CheckTiledEqual<_spe_fp16_>("r nn f16 a f", &ext_rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kFloor>,
-                                false);
-    CheckTiledEqual<_spe_fp16_>("r nn f16 a r", &ext_rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kRoundPf>,
-                                false);
-    CheckTiledEqual<_spe_fp16_>("r nn f16 h f", &ext_rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kFloor>, true);
-    CheckTiledEqual<_spe_fp16_>("r nn f16 h r", &ext_rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kRoundPf>,
-                                true);
-    CheckTiledEqual<int8_t>("r nn i8 a f", &ext_rvv::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kFloor>, false);
-    CheckTiledEqual<int8_t>("r nn i8 a r", &ext_rvv::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kRoundPf>, false);
-    CheckTiledEqual<int8_t>("r nn i8 h f", &ext_rvv::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kFloor>, true);
-    CheckTiledEqual<int8_t>("r nn i8 h r", &ext_rvv::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kRoundPf>, true);
+    CheckTiledEqual<int8_t>("s nn i8 a f", &scalar::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kFloor>, false);
+    CheckTiledEqual<int8_t>("s nn i8 a r", &scalar::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kRoundPf>, false);
+    CheckTiledEqual<int8_t>("s nn i8 h f", &scalar::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kFloor>, true);
+    CheckTiledEqual<int8_t>("s nn i8 h r", &scalar::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kRoundPf>, true);
+    CheckTiledEqual<float>("r lin f32 asym", &rvv::spe_resize2d_linear_nc<float, 32, kAsym>, false);
+    CheckTiledEqual<float>("r lin f32 half", &rvv::spe_resize2d_linear_nc<float, 32, kHalf>, true);
+    CheckTiledEqual<_spe_fp16_>("r lin f16 asym", &rvv::spe_resize2d_linear_nc<_spe_fp16_, 32, kAsym>, false);
+    CheckTiledEqual<_spe_fp16_>("r lin f16 half", &rvv::spe_resize2d_linear_nc<_spe_fp16_, 32, kHalf>, true);
+    CheckTiledEqual<float>("r nn f32 a f", &rvv::spe_resize2d_nearest_nc<float, 32, kAsym, kFloor>, false);
+    CheckTiledEqual<float>("r nn f32 a r", &rvv::spe_resize2d_nearest_nc<float, 32, kAsym, kRoundPf>, false);
+    CheckTiledEqual<float>("r nn f32 h f", &rvv::spe_resize2d_nearest_nc<float, 32, kHalf, kFloor>, true);
+    CheckTiledEqual<float>("r nn f32 h r", &rvv::spe_resize2d_nearest_nc<float, 32, kHalf, kRoundPf>, true);
+    CheckTiledEqual<_spe_fp16_>("r nn f16 a f", &rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kFloor>, false);
+    CheckTiledEqual<_spe_fp16_>("r nn f16 a r", &rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kAsym, kRoundPf>, false);
+    CheckTiledEqual<_spe_fp16_>("r nn f16 h f", &rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kFloor>, true);
+    CheckTiledEqual<_spe_fp16_>("r nn f16 h r", &rvv::spe_resize2d_nearest_nc<_spe_fp16_, 32, kHalf, kRoundPf>, true);
+    CheckTiledEqual<int8_t>("r nn i8 a f", &rvv::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kFloor>, false);
+    CheckTiledEqual<int8_t>("r nn i8 a r", &rvv::spe_resize2d_nearest_nc<int8_t, 32, kAsym, kRoundPf>, false);
+    CheckTiledEqual<int8_t>("r nn i8 h f", &rvv::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kFloor>, true);
+    CheckTiledEqual<int8_t>("r nn i8 h r", &rvv::spe_resize2d_nearest_nc<int8_t, 32, kHalf, kRoundPf>, true);
 }

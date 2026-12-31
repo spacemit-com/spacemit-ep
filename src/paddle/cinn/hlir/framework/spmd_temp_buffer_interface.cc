@@ -546,7 +546,7 @@ class SoftmaxTempBufferInterface : public SpmdTempBufferInterface {
                               ::common::errors::InvalidArgument("softmax column tile must be positive"));
             c = std::min(tile, in_shape.back());
         }
-        const int64_t elements = mlir::speir::spekernel_ext::SoftmaxWorkspaceElements(nc, c, n);
+        const int64_t elements = mlir::speir::spekernel::SoftmaxWorkspaceElements(nc, c, n);
         PADDLE_ENFORCE_LE(elements, std::numeric_limits<int64_t>::max() / sizeof(float),
                           ::common::errors::InvalidArgument("softmax workspace byte size overflows"));
         budget.temp_buffer_size = elements * sizeof(float);

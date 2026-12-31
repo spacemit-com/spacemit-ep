@@ -1,8 +1,8 @@
-# 二维逐元素扩展内核
+# 二维逐元素内核
 
 - 下文显式注册的实例状态为 `stable`，声明、实现和 artifact 表一致。硬件验证是独立的发布条件，这一状态不代表已通过 K3 性能或数值验证。
-- 作用域为 `spekernel_ext`。
-- 支持 `scalar` 和 `rvv`，命名空间为 `mlir::speir::spekernel_ext::<arch>`。
+- 主库 `spekernel` 提供一元、二元、Cast、Clip、量化、反量化及再量化。N 元、逻辑和位运算仍在 `spekernel_ext`。
+- 两个作用域都按显式实例选择 `scalar` 或 `rvv`。
 - 语义分类包括一元运算、二元运算、类型转换和逐张量量化。
 - 已交叉核对主模板声明、显式定义及精确匹配的选择器。内核测试链接 `libspacemit_core.so` 的实际导出符号。
 
@@ -141,8 +141,7 @@ Default 编译生成的存储规划可以在派发前证明这些逻辑区域互
 ## 模板实例与选择
 
 这些集合描述库中可用的实例，不能据此推断前端算子支持范围。`f16` 表示 `_spe_fp16_`。所有普通二元实例都满足 `L == R`。
-选择器拒绝不支持的组合。对于支持的组合，仅在已编译 RVV 且明确请求 RVV 时返回 RVV，否则回退到匹配的扩展 scalar 实例。
-选择器不会选择 ABI 不兼容的公共一维函数。
+选择器拒绝不支持的组合。对于支持的组合，仅在已编译 RVV 且明确请求 RVV 时返回 RVV，否则回退到匹配的scalar 实例。
 
 | 内核类别 | scalar 实例 | RVV 实例 |
 |---|---|---|
@@ -156,12 +155,12 @@ Default 编译生成的存储规划可以在派发前证明这些逻辑区域互
 | 量化二元运算 | i8 的 ADD/MUL/PReLU 和 u8 的 ADD/MUL，均为同类型 | 同左，支持所有合法广播方向 |
 | 类型转换 | 完整的 12×12 标量类型矩阵（`bool`、`i8/u8/i16/u16/i32/u32/i64/u64`、`f16/f32/f64`）。所有 `X -> bool` 均在缩窄前判断是否非零。浮点 `±0.0` 为假，非零值或 NaN 为真 | 完整的 12×12 标量类型矩阵。支持的组合使用 RVV 向量化，其余回退到标量循环 |
 | 量化 | f32 到 i8/u8/i16/i32，f16 到 i8/u8，缩放系数始终为 f32 | 同左 |
-| 反量化 | i8/u8/i16/i32 到 f32，i8/u8 到 f16，使用 f32 缩放系数 | 除 u8 到 f16 回退到扩展 scalar 实现外，其余同左 |
+| 反量化 | i8/u8/i16/i32 到 f32，i8/u8 到 f16，使用 f32 缩放系数 | 同左 |
 | 再量化 | i8 到 i8，u8 到 u8 | 同左 |
 
 选择器包括 `SelectSpeUnary2DNs`、`SelectSpeBinary2DNs`、`SelectSpeNary2DNs`、`SelectSpeCast2DNs`、`SelectSpeClip2DNs`、`SelectSpeLogicalUnary2DNs`、`SelectSpeLogicalBinary2DNs`、`SelectSpeBitwiseUnary2DNs`、`SelectSpeBitwiseBinary2DNs`、`SelectSpeUnary2DQuantizeNs`、`SelectSpeBinary2DQuantizeNs`、`SelectSpeQuantize2DNs`、`SelectSpeDequantize2DNs` 和 `SelectSpeRequantize2DNs`。
 它们依次接收架构值、各自独立的数据类型，以及可选的操作枚举。
-独立的双类型归约签名和 NC/CN 几何配置见[扩展归约](nn.md#extension-reductions)。
+独立的双类型归约签名和 NC/CN 几何配置见[二维归约](nn.md#extension-reductions)。
 
 scalar 一元运算按类型组合分为以下几组。
 
@@ -178,8 +177,8 @@ scalar 一元运算按类型组合分为以下几组。
 独立的 FP16/FP32 `Erf` 在 FP32 域分段计算，保留有符号零，正负无穷分别返回 ±1，NaN 返回 NaN。近似值与逐元素 `erff` 可能相差末位。
 FP16 `POW` 的两侧均可广播。右侧每行只有一个元素且其值为 2 时使用向量平方。一般路径以 FP32 计算幅值，负底数根据指数是否为整数及其奇偶性恢复结果。输入非有限或结果接近 FP16 舍入中点时，仅对应元素沿用 `powf` 后窄化的行为。
 大多数类型转换组合仍使用标量循环。
-f32/f32 到 f16 的混合 MUL 在 vv 形式下可回退到使用双精度中间值的扩展 scalar 实现，vs/sv 形式沿用已有向量路径。
-量化 PReLU 的标量数据与向量斜率组合使用扩展 scalar 运算，因为旧 RVV 实现不支持该方向。
+f32/f32 到 f16 的混合 MUL 在 vv 形式下可回退到使用双精度中间值的scalar 实现，vs/sv 形式沿用已有向量路径。
+量化 PReLU 的标量数据与向量斜率组合使用scalar 运算，因为旧 RVV 实现不支持该方向。
 
 RVV 二维浮点 `GeluErf` 在 `precision_mode = 0` 下按标准 GELU 计算。FP16 与 FP32 共用 FP32 多项式，FP16 在写回时窄化。
 令 `a = |x|`，`Q(a) = erfc(a / √2) / 2`，负半轴返回 `x Q(a)`，正半轴返回 `x (1 − Q(a))`，避免在负半轴用接近 1 的数相减。
@@ -234,7 +233,7 @@ RVV 保留定点乘数和移位量选择及浮点回退路径。不额外保证�
 两者按双精度计算 `value / out_scale + out_zero_point`，再按 FP32 的 `nearbyintf` 规则取整并饱和至输出范围。
 `precision_mode` 不改变这两个操作的计算方式。运行时向量宽度不足 256 位、舍入模式非最近偶数、
 缩放系数非正规正数或零点超出对应类型范围时，沿用标量实现。
-Default 的原生量化入口选择 INT8 实例。UINT8 是扩展内核实例，不改变 Default 的 QDQ 准入。
+Default 的原生量化入口选择 INT8 实例。主库也提供 UINT8 实例，不改变 Default 的 QDQ 准入。
 
 采用整数零点加法的有符号量化一元运算在转为整数后使用 I32 饱和加法加上零点。这样即使归一化后的有限值超出 I32 范围，最终仍能正确饱和到 I8，包括输出缩放系数极小或输出零点非零的情况。浮点零点加法保留已有舍入顺序。
 
@@ -250,12 +249,12 @@ Default 的原生量化入口选择 INT8 实例。UINT8 是扩展内核实例，
 除前述有符号 Sigmoid 修正外，其他一元和二元运算不变。
 Clip 使用现有 Clip ABI 和 artifact，U8 保留各架构的旧运算顺序，无须增加内核类别。
 
-逐张量扩展量化使用 f32 倒数，将归一化值舍入到最近整数，等距时取偶数，然后加整数零点并饱和。f16 量化仍使用 f32 缩放系数。
+逐张量量化使用 f32 倒数，将归一化值舍入到最近整数，等距时取偶数，然后加整数零点并饱和。f16 量化仍使用 f32 缩放系数。
 这修正了旧公共量化接口先加零点再舍入的顺序，两种顺序在零点为奇数且值恰好等距时结果不同。scalar 将舍入后的平移和限幅扩宽到双精度。
 RVV 在平移前转为整数，输出 i32 时使用扩宽的 i64 中间值。RVV 使用动态 VL，输入输出的字节行距相互独立。已有的六个量化实例及 ABI 保持不变。
-公共逐轴量化沿用旧运算方式。反量化使用原有的减法和乘法路径，或合并零点的向量路径。各编码在整个矩形内保持恒定，缩放系数必须为有限正数，零点须可由对应整数类型表示。
-公共逐轴 Q/DQ 仍为兼容接口。
-Default 对每段连续且编码一致的数据调用扩展内核，调用前将以 F16 存储的缩放系数提升到 F32，无需生成 F32/I16 数据转换张量。
+逐轴 Q/DQ 按编码轴切成单行调用。每个区段用全局轴坐标读取缩放因子和零点，传给与逐张量相同的十参数入口。
+例如输入 0.5、缩放因子 1、零点 1 得到编码 1。旧的一维接口先加零点再舍入，会得到 2。
+Default 对每段连续且编码一致的数据调用主库二维内核，调用前将以 F16 存储的缩放系数提升到 F32，无需生成 F32/I16 数据转换张量。
 
 `spe_quantize_2d` 的所有运算变体均在舍入和饱和之前将归一化值中的 NaN 映射到输出零点。正负无穷分别饱和到输出类型的上下界。
 因此，Default 将浮点归一化与独立量化内核组合时仍能保留旧量化 LayerNorm 约定。
@@ -272,7 +271,7 @@ scalar 和 RVV 在最小值、最大值运算或整数转换前均应用同一�
 ```cpp
 // Three WC section rows, each 24 contiguous fp16 channels from a parent C=64.
 // Output is compact i8. Offsets/pitches are bytes, scale is f32.
-spekernel_ext::scalar::spe_quantize_2d<_spe_fp16_, int8_t>(
+spekernel::scalar::spe_quantize_2d<_spe_fp16_, int8_t>(
     in, 16 * sizeof(_spe_fp16_), 64 * sizeof(_spe_fp16_),
     out, 0, 24, 3, 24, 0.03125f, 0);
 ```
@@ -283,9 +282,8 @@ RVV 保留连续逻辑行的加载和存储，符合条件的有符号 Add 矩�
 
 ## 来源与验证
 
-算术逻辑和私有向量辅助函数迁移自采用 MIT 许可证的 `thirdparty/spine-kernel` scalar/RVV 逐元素内核，并保留其版权声明。
-新源码直接实现计算，不会逐行调用公共一维内核。运算方式未变的内核仍以旧函数为兼容性参考。
-扩展量化对全部六个实例使用独立的 ONNX 参考结果，覆盖奇数零点下的等距舍入、跨越 VL 边界的带间距行，以及扩宽后执行的 i32 平移和饱和。
+主库实现与类型清单见 [spine-kernel 二维逐元素](../../../thirdparty/spine-kernel/doc/operators/pointwise.md)。EP 保留类型选择、参数装配和广播区段划分。
+二维量化对全部六个实例使用独立的 ONNX 参考结果，覆盖奇数零点下的等距舍入、跨越 VL 边界的带间距行，以及扩宽后执行的 i32 平移和饱和。
 
 `spacemit_ep_test_spine_kernel_ext`（`--gtest_filter='Pointwise2D*'`）检查每个注册符号的实际链接地址及选择器、带非零偏移量且行间有间隙的布局、保留操作数顺序的广播、LUT 阈值路径、Q/DQ 编码顺序和再量化分块。
 源码、头文件、选择器的一致性检查和 x86 测试不能替代重新构建后的 K3 集成与模型检查。
@@ -305,18 +303,18 @@ RVV 保留连续逻辑行的加载和存储，符合条件的有符号 Add 矩�
 输出稠密、输入不紧凑、单行调用或向量容量不足时使用现有逐行实现。最后只剩一行时也恢复该实现及其常规 VL 设置。偏移量和两个行距仍以字节计。
 编码要求、调用方的边界和对齐约束，以及 Q/DQ 禁止重叠的规则不变。此优化不针对特定 VLEN 或几何配置作性能保证。硬件验证和完整模型性能仍是独立的发布条件。
 
-### INT8 直接反量化为 FP16
+### INT8 和 UINT8 直接反量化为 FP16
 
-`spe_dequantize_2d<int8_t,_spe_fp16_>` 已注册 scalar/RVV 实例，`uint8_t,_spe_fp16_` 组合在所有目标上都使用 scalar。
+`spe_dequantize_2d<int8_t,_spe_fp16_>` 和 `spe_dequantize_2d<uint8_t,_spe_fp16_>` 均已注册 scalar 和 RVV 实例。Default 在目标和构建均支持 RVV 时选择 RVV，否则使用 scalar。
 两者均保留十参数字节行距 API、FP32 缩放系数和 int32 零点。
 以 FP32 计算 `(float(x)-float(zp))*scale`，再一次性缩窄为 FP16 输出。
 RVV 在 16 位存储前于寄存器中完成缩窄，无需 FP32 中间张量。输入输出保留独立的行距和偏移量。这样即可直接得到 FP16 反量化结果，无需单独的 Cast。
-Default 也用这些实例处理逐轴编码区段。公共兼容内核保留原有运算方式。硬件另行验证。
+Default 也用这些实例处理逐轴编码区段。
 
 ### Softplus、Log1p 与 Expm1
 
 FP32/FP16 的 scalar Softplus 先以双精度计算 `max(x,0) + log1p(exp(-abs(x)))`，再转换为输出类型。
-这样可以避免较大的有限正输入引起指数溢出，以及负值尾部的相消。公共路径和二维扩展路径共用此公式，保留原有 ABI。Softplus 无额外内核配置参数。
+这样可以避免较大的有限正输入引起指数溢出，以及负值尾部的相消。Softplus 无额外内核配置参数。
 
 三个算子都提供 FP16 和 FP32 同型 RVV 实例。没有 RVV 能力时使用标量实现。RVV 路径以 FP32 计算，
 在缩窄至 FP16 时对接近舍入中点的元素复用双精度标量实现。FP32 多项式近似可能与标量结果有末位差异。
@@ -337,7 +335,7 @@ FP16 窄化时，接近舍入中点的元素复用原标量计算。对照范围
 
 ### Default 绑定
 
-Default 在构造派发时将 Unary/Binary（含 INT8）、Cast、Q/DQ 和 Requantize 解析为这些扩展函数。
+Default 在构造派发时将 Unary/Binary（含 INT8）、Cast、Q/DQ 和 Requantize 绑定到主库二维函数。
 重新派发时保留所选函数，只更新几何参数。Binary 通过输入尺寸表示行广播和列广播，也覆盖标量位于左侧、须保留操作数顺序的运算。
 仅当两个操作数映射和独立的输出映射在整个维度边界上均保持连续或广播时，二元调度才合并相邻维度。完整张量和真正的全局标量按展平区间分配给工作线程。
 局部广播保留自身边界，INT8 与 FP32 之间的转换路径按临时缓冲区容量限制区间。Unary 和逐张量 Q/DQ 已对紧凑存储使用展平区间。

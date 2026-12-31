@@ -473,7 +473,7 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
                             }
                             selection_.kchunk.direct_acc(a, { a_h, a_mc, a_block }, w_ptr,
                                                          { w_stride, kw_kh_b, kw_ * b_block_, b_block_ }, acc,
-                                                         acc_stride, h, ow_, nt, kc_local, ic_begin == 0);
+                                                         acc_stride, h, ow_, nt, ic_valid, ic_begin == 0);
                         }
                         for (int64_t h_off = 0; h_off < h; ++h_off) {
                             auto * out_row = output_root + output_layout_.Offset(
@@ -580,12 +580,12 @@ class SpineConvDirectCommonDispatch : public ComputeDispatch {
                             if (stage_in_tcm) {
                                 selection_.kchunk.direct_acc(
                                     a, { a_h, a_mc, a_block }, w_ptr, { w_stride, kw_kh_b, kw_ * b_block_, b_block_ },
-                                    acc_tcm, local_acc_str, h, ow_, nt, kc_local, ic_begin == range.k_begin);
+                                    acc_tcm, local_acc_str, h, ow_, nt, ic_valid, ic_begin == range.k_begin);
                             } else {
                                 selection_.kchunk.direct_acc(a, { a_h, a_mc, a_block }, w_ptr,
                                                              { w_stride, kw_kh_b, kw_ * b_block_, b_block_ },
                                                              partials_base + partial_off, global_acc_stride, h, ow_, nt,
-                                                             kc_local, ic_begin == range.k_begin);
+                                                             ic_valid, ic_begin == range.k_begin);
                             }
                         }
                         if (stage_in_tcm) {

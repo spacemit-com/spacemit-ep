@@ -12,14 +12,14 @@ namespace {
 namespace ext = mlir::speir::spekernel_ext;
 
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
-#define KERNELS(name, ...)                                            \
-    std::array {                                                      \
-        &ext::scalar::name<__VA_ARGS__>, &ext::rvv::name<__VA_ARGS__> \
+#define KERNELS(scope, name, ...)                                         \
+    std::array {                                                          \
+        &scope::scalar::name<__VA_ARGS__>, &scope::rvv::name<__VA_ARGS__> \
     }
 #else
-#define KERNELS(name, ...)              \
-    std::array {                        \
-        &ext::scalar::name<__VA_ARGS__> \
+#define KERNELS(scope, name, ...)         \
+    std::array {                          \
+        &scope::scalar::name<__VA_ARGS__> \
     }
 #endif
 
@@ -61,7 +61,7 @@ template <typename I, typename O> struct Rows {
 };
 
 template <typename I, typename O> void CheckRms() {
-    for (auto kernel : KERNELS(spe_rms_norm_nc, I, O)) {
+    for (auto kernel : KERNELS(mlir::speir::spekernel, spe_rms_norm_nc, I, O)) {
         Rows<I, O> rows;
         kernel(rows.x.data(), rows.in_offset * sizeof(I), rows.input_pitch * sizeof(I), 2 * sizeof(I), rows.g.data(),
                rows.y.data(), rows.out_offset * sizeof(O), rows.output_pitch * sizeof(O), 3 * sizeof(O), rows.n, rows.c,
@@ -89,7 +89,7 @@ TEST(NormalizationNc, RmsRoundsNormalizedInputBeforeMixedAffine) {
 }
 
 template <typename I, typename O> void CheckSimplified() {
-    for (auto kernel : KERNELS(spe_simplified_layer_norm_nc, I, O)) {
+    for (auto kernel : KERNELS(mlir::speir::spekernel, spe_simplified_layer_norm_nc, I, O)) {
         Rows<I, O>         rows;
         std::vector<float> inverse(rows.n);
         for (const bool emit_inverse : { true, false }) {
@@ -123,7 +123,7 @@ TEST(NormalizationNc, SimplifiedRetainsFloatIntermediatesAndOptionalInverse) {
 }
 
 template <typename I, typename O> void CheckSkip() {
-    for (auto kernel : KERNELS(spe_skip_simplified_layer_norm_nc, I, O)) {
+    for (auto kernel : KERNELS(mlir::speir::spekernel, spe_skip_simplified_layer_norm_nc, I, O)) {
         Rows<I, O>         rows;
         std::vector<I>     skip(rows.n * rows.c), pre(rows.c), residual(rows.n * rows.c);
         std::vector<float> inverse(rows.n), mean(rows.n);
@@ -198,9 +198,10 @@ TEST(NormalizationNc, ContiguousAndStridedChannelsMatchScalar) {
         };
 
         std::fill(y_ref.begin(), y_ref.end(), T(17));
-        ext::scalar::spe_rms_norm_nc<T, T>(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(),
-                                           y_ref.data(), 0, out_row * sizeof(T), out_step * sizeof(T), n, c, 1e-5f);
-        for (auto kernel : KERNELS(spe_rms_norm_nc, T, T)) {
+        mlir::speir::spekernel::scalar::spe_rms_norm_nc<T, T>(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T),
+                                                              gamma.data(), y_ref.data(), 0, out_row * sizeof(T),
+                                                              out_step * sizeof(T), n, c, 1e-5f);
+        for (auto kernel : KERNELS(mlir::speir::spekernel, spe_rms_norm_nc, T, T)) {
             std::fill(y_test.begin(), y_test.end(), T(17));
             kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), y_test.data(), 0,
                    out_row * sizeof(T), out_step * sizeof(T), n, c, 1e-5f);
@@ -209,10 +210,10 @@ TEST(NormalizationNc, ContiguousAndStridedChannelsMatchScalar) {
 
         std::vector<float> inv_ref(n), inv_test(n);
         std::fill(y_ref.begin(), y_ref.end(), T(17));
-        ext::scalar::spe_simplified_layer_norm_nc<T, T>(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T),
-                                                        gamma.data(), y_ref.data(), 0, out_row * sizeof(T),
-                                                        out_step * sizeof(T), inv_ref.data(), n, c, 1e-5f);
-        for (auto kernel : KERNELS(spe_simplified_layer_norm_nc, T, T)) {
+        mlir::speir::spekernel::scalar::spe_simplified_layer_norm_nc<T, T>(
+            x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), y_ref.data(), 0, out_row * sizeof(T),
+            out_step * sizeof(T), inv_ref.data(), n, c, 1e-5f);
+        for (auto kernel : KERNELS(mlir::speir::spekernel, spe_simplified_layer_norm_nc, T, T)) {
             std::fill(y_test.begin(), y_test.end(), T(17));
             kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), y_test.data(), 0,
                    out_row * sizeof(T), out_step * sizeof(T), inv_test.data(), n, c, 1e-5f);
@@ -224,10 +225,10 @@ TEST(NormalizationNc, ContiguousAndStridedChannelsMatchScalar) {
 
         std::vector<T> res_ref(n * c), res_test(n * c);
         std::fill(y_ref.begin(), y_ref.end(), T(17));
-        ext::scalar::spe_skip_simplified_layer_norm_nc<T, T>(
+        mlir::speir::spekernel::scalar::spe_skip_simplified_layer_norm_nc<T, T>(
             x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), skip.data(), pre.data(), y_ref.data(),
             0, out_row * sizeof(T), out_step * sizeof(T), res_ref.data(), nullptr, inv_ref.data(), n, c, 1e-5f);
-        for (auto kernel : KERNELS(spe_skip_simplified_layer_norm_nc, T, T)) {
+        for (auto kernel : KERNELS(mlir::speir::spekernel, spe_skip_simplified_layer_norm_nc, T, T)) {
             std::fill(y_test.begin(), y_test.end(), T(17));
             kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), skip.data(), pre.data(),
                    y_test.data(), 0, out_row * sizeof(T), out_step * sizeof(T), res_test.data(), nullptr,
@@ -242,7 +243,7 @@ TEST(NormalizationNc, ContiguousAndStridedChannelsMatchScalar) {
         ext::scalar::spe_instance_norm_nc<T>(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(),
                                              beta.data(), y_ref.data(), 0, out_row * sizeof(T), out_step * sizeof(T), n,
                                              c, 1e-5f);
-        for (auto kernel : KERNELS(spe_instance_norm_nc, T)) {
+        for (auto kernel : KERNELS(ext, spe_instance_norm_nc, T)) {
             std::fill(y_test.begin(), y_test.end(), T(17));
             kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), beta.data(), y_test.data(), 0,
                    out_row * sizeof(T), out_step * sizeof(T), n, c, 1e-5f);
@@ -253,7 +254,7 @@ TEST(NormalizationNc, ContiguousAndStridedChannelsMatchScalar) {
         ext::scalar::spe_group_norm_nc<T, false>(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(),
                                                  beta.data(), y_ref.data(), 0, out_row * sizeof(T),
                                                  out_step * sizeof(T), n, c, 1e-5f);
-        for (auto kernel : KERNELS(spe_group_norm_nc, T, false)) {
+        for (auto kernel : KERNELS(ext, spe_group_norm_nc, T, false)) {
             std::fill(y_test.begin(), y_test.end(), T(17));
             kernel(x.data(), 0, in_row * sizeof(T), in_step * sizeof(T), gamma.data(), beta.data(), y_test.data(), 0,
                    out_row * sizeof(T), out_step * sizeof(T), n, c, 1e-5f);
@@ -269,7 +270,7 @@ TEST(NormalizationNc, ContiguousAndStridedChannelsMatchScalar) {
 }
 
 template <typename T> void CheckInstance() {
-    for (auto kernel : KERNELS(spe_instance_norm_nc, T)) {
+    for (auto kernel : KERNELS(ext, spe_instance_norm_nc, T)) {
         constexpr int64_t n = 2, c = 5, input_pitch = 13, output_pitch = 17;
         std::vector<T>    x(1 + n * input_pitch, T(9)), y(2 + n * output_pitch, T(17));
         std::vector<T>    gamma(c, T(.81f)), beta(c, T(.13f));
@@ -300,7 +301,7 @@ TEST(NormalizationNc, InstanceUsesCenteredVarianceWithPitchedRows) {
 }
 
 template <typename T, bool input_precision> void CheckGroup() {
-    for (auto kernel : KERNELS(spe_group_norm_nc, T, input_precision)) {
+    for (auto kernel : KERNELS(ext, spe_group_norm_nc, T, input_precision)) {
         constexpr int64_t          n = 2, c = 5, input_pitch = 13, output_pitch = 17;
         const std::array<float, c> values{ .23f, .79f, 1.37f, -.17f, 1.89f };
         std::vector<T>             x(1 + n * input_pitch, T(9)), y(2 + n * output_pitch, T(17));
@@ -378,7 +379,7 @@ TEST(NormalizationNc, IndependentSelectorsMatchFloatingInstances) {
         for (const auto * input : { "float", "_spe_fp16_" }) {
             for (const auto * output : { "float", "_spe_fp16_" }) {
                 const auto ns = selector(0, SpeKernelDTypeId(input), SpeKernelDTypeId(output));
-                EXPECT_EQ(ns.scope, SpeKernelScope::kSpeKernelExt);
+                EXPECT_EQ(ns.scope, SpeKernelScope::kSpeKernel);
                 EXPECT_EQ(ns.arch, SpeKernelArch::kScalar);
                 EXPECT_EQ(selector(rvv, SpeKernelDTypeId(input), SpeKernelDTypeId(output)).arch, SpeKernelArch::kRvv);
             }
@@ -529,11 +530,11 @@ template <typename T, bool group, bool input_precision = false, bool group_affin
                 }
             };
             if constexpr (group) {
-                for (auto kernel : KERNELS(spe_group_norm_spatial, T, input_precision, group_affine)) {
+                for (auto kernel : KERNELS(ext, spe_group_norm_spatial, T, input_precision, group_affine)) {
                     run(kernel);
                 }
             } else {
-                for (auto kernel : KERNELS(spe_instance_norm_spatial, T)) {
+                for (auto kernel : KERNELS(ext, spe_instance_norm_spatial, T)) {
                     run(kernel);
                 }
             }
@@ -575,7 +576,7 @@ TEST(NormalizationSpatial, ContiguousAndStridedInnerPitchesMatchScalarAcrossLarg
             ext::scalar::spe_group_norm_spatial<T, false, false>(
                 x.data(), 0, xs * sizeof(T), xc * sizeof(T), gamma.data(), beta.data(), y_ref.data(), 0, ys * sizeof(T),
                 yc * sizeof(T), spatial, channels, groups, 1e-5f, scratch.data());
-            for (auto kernel : KERNELS(spe_group_norm_spatial, T, false, false)) {
+            for (auto kernel : KERNELS(ext, spe_group_norm_spatial, T, false, false)) {
                 std::fill(y_test.begin(), y_test.end(), T(13));
                 kernel(x.data(), 0, xs * sizeof(T), xc * sizeof(T), gamma.data(), beta.data(), y_test.data(), 0,
                        ys * sizeof(T), yc * sizeof(T), spatial, channels, groups, 1e-5f, scratch.data());
@@ -587,7 +588,7 @@ TEST(NormalizationSpatial, ContiguousAndStridedInnerPitchesMatchScalarAcrossLarg
             ext::scalar::spe_instance_norm_spatial<T>(x.data(), 0, xs * sizeof(T), xc * sizeof(T), gamma.data(),
                                                       beta.data(), y_ref.data(), 0, ys * sizeof(T), yc * sizeof(T),
                                                       spatial, channels, 1e-5f, scratch.data());
-            for (auto kernel : KERNELS(spe_instance_norm_spatial, T)) {
+            for (auto kernel : KERNELS(ext, spe_instance_norm_spatial, T)) {
                 std::fill(y_test.begin(), y_test.end(), T(13));
                 kernel(x.data(), 0, xs * sizeof(T), xc * sizeof(T), gamma.data(), beta.data(), y_test.data(), 0,
                        ys * sizeof(T), yc * sizeof(T), spatial, channels, 1e-5f, scratch.data());
@@ -637,7 +638,7 @@ template <typename T> void CheckBatchNormSpatial() {
                 }
             }
             const auto original = x;
-            for (auto kernel : KERNELS(spe_batch_norm_spatial, T)) {
+            for (auto kernel : KERNELS(ext, spe_batch_norm_spatial, T)) {
                 std::fill(y.begin(), y.end(), T(17.f));
                 kernel(x.data(), 2 * sizeof(T), xs * sizeof(T), xc * sizeof(T), alpha.data(), beta.data(), y.data(),
                        3 * sizeof(T), ys * sizeof(T), yc * sizeof(T), spatial, channels);

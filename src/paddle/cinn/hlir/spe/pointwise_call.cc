@@ -16,7 +16,7 @@ bool IsBinary2DKernel(std::string_view name) {
 bool MatchesBinary2D(const ir::Call & call) {
     const auto   ns         = call.attrs.find("spe.name_space");
     const auto * name_space = ns == call.attrs.end() ? nullptr : std::get_if<std::string>(&ns->second);
-    if (!name_space || *name_space != "spekernel_ext" || !IsBinary2DKernel(call.name)) return false;
+    if (!name_space || name_space->empty() || !IsBinary2DKernel(call.name)) return false;
     const auto * abi = backends::GetKernelAbi(*name_space, call.name);
     if (!abi || call.read_args.size() != abi->min_reads || call.write_args.size() != 2) return false;
     // The third address triple is the output. Its write dependency must

@@ -187,15 +187,14 @@ NC 步幅以对应张量数据类型的元素数表示，基址指针已计入�
 窗口平均池化使用 `spe_pool2d_avg_quantize_nc`，沿用现有的行表、以元素为单位的步幅，以及计入或排除填充位置的除数。
 普通平均池化使用 `NONE`。旧版 `MINMAXCLIP` 实例仅实现实数域 ReLU。有界 Clip 仍显式保留，空窗口写入输出零点。
 
-NHWC 全局平均池化和 SE 使用 `spekernel_ext::spe_reduce_quantize_nc<int8_t, Out, spe_reduce_op::ReduceMean>` 对 `[H*W,C]` 归约。
+NHWC 全局平均池化和 SE 使用 `spekernel::spe_reduce_quantize_nc<int8_t, Out, spe_reduce_op::ReduceMean>` 对 `[H*W,C]` 归约。
 NCHW 全局平均池化则使用 `_cn` 对 `[C,H*W]` 归约。
 12 个读取参数包括两个以字节为步幅单位的 memref、有效输出数量 `c`、归约长度 `n=H*W` 和 `in_scale, in_zero_point, out_scale, out_zero_point`。
 全局平均池化写入 INT8，SE 使用不影响结果的输出编码参数，写入 FP16 向量。
-后续使用扩展库的二维一元、量化和二元 kernel，以及在 module_init 中完成类型转换的 FP16 MV 偏置。只有 Avg 除以空间位置总数。
+后续使用主库的二维一元、量化和二元 kernel，以及在 module_init 中完成类型转换的 FP16 MV 偏置。只有 Avg 除以空间位置总数。
 量化 Sum 融合仍仅由 Default 处理。窗口最大池化只使用 `spe_pool2d_max_nc<int8_t,...>`。
-NHWC 全局最大池化使用 `spekernel_ext::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>`，遵循与扩展库全局平均池化相同的布局约定。
+NHWC 全局最大池化使用 `spekernel::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>`，遵循与主库全局平均池化相同的布局约定。
 两种最大池化都保留输入编码。融合会将 DQ 移至最大池化之后并移除匹配的输出 Q。若输出编码不同，则保留显式 DQ/Q。
-逐张量编码选择扩展库的二维边界实现，逐轴编码选择旧版公开边界实现。
 Max 的 lowering 不含 `spe_binary_quantize`，也不涉及缩放因子或零点的算术运算。
 
 共享 Add/Mul QDQ 准入规则接受不可变的逐张量 INT8 零点，包括 -128 等非零输出零点。
@@ -204,7 +203,7 @@ Max 的 lowering 不含 `spe_binary_quantize`，也不涉及缩放因子或零�
 一元算子和 PRelu 仍要求输出零点为零。共享或可从外部观察的 DQ 值会为其他使用方保留，只移除不再使用的边界。
 
 量化二元和一元 kernel 共用二维几何参数及矩形区域完整覆盖证明。
-量化 Add 和 Multiply（包括 SE 门控）调用 `spekernel_ext::spe_binary_2d_quantize` 的标量或 RVV 产物。
+量化 Add 和 Multiply（包括 SE 门控）调用 `spekernel::spe_binary_2d_quantize` 的标量或 RVV 产物。
 19 个读取参数包括独立的字节行跨度、两个输入各自的行列数及六个编码值。`[H,1]` 操作数为每行提供不同的标量，`[1,C]` 则沿行广播。
 仿射访问与广播访问混合时拒绝折叠。扩展实现保留相应公开接口的算术和舍入行为。
 Subtract 和 Divide 没有注册公开的量化产物，因此仍用带显式 Q/DQ 的浮点运算。
@@ -216,19 +215,19 @@ Subtract 和 Divide 没有注册公开的量化产物，因此仍用带显式 Q/
 Q、Conv 和一元算子的舍入规则仍各自独立。末端使用相同缩放因子的 Add 计算结果是整数，两条路径一致。
 这是经过独立验证的测试执行模型，不保证任意 RVV 工作线程的舍入状态都是 RNU。
 
-独立的逐张量 Q/DQ 边界使用扩展库的二维 kernel，接收十个参数，包括输入和输出各自的指针、字节偏移量和字节行跨度，行列数，以及标量缩放因子和零点。
+独立的逐张量和逐轴 Q/DQ 边界使用主库的二维接口，传入输入、输出各自的指针、字节偏移和字节行距，随后是行列数及缩放因子和零点。
 FP16 Q 保留 FP32 缩放因子。逐张量 INT8 到 FP16 的 DQ 直接选择 `spe_dequantize_2d<int8_t,_spe_fp16_>`。
 标量和 RVV 实现均用 FP32 缩放因子计算，随后直接缩窄并写入 FP16 存储，无需 FP32 张量或额外 Cast。
 特化阶段保留该结果已为 FP16 的 DQ，不改变实数域 FP32 结果或其使用方。
 
-逐轴边界保留公开的十四参数 ABI（输入、缩放因子、零点和输出的 memref，随后是 n 和 c），每个连续区段使用 n=1。
+逐轴编码每个连续区段使用一行，按全局轴坐标读取标量参数。量化使用 FP32 倒数，先舍入到最近偶数再加零点。
 不支持的半精度输出 DQ 形式（包括 i32 或逐轴编码）保留显式 FP32 DQ + Cast。缩放因子和零点使用持久化编码存储。
 逐轴参数使用数据轴的全局坐标，并处理负轴规范化。`quantize_type` 区分逐张量和逐通道查找。省略轴表示逐张量编码，逐通道查找要求显式指定轴。仍不接受分块量化。
 仅改变形状的视图保留零复制存储语义，不带精度属性。
 
 ### DefaultImpl 的 Concat 再量化 ABI
 
-DefaultImpl 的 `QDQRequant` 拼接路径现在将 `kernel_requantize_function` 绑定到按运行时核心架构选定的扩展库 `spe_requantize_2d<int8_t,int8_t>`。
+DefaultImpl 的 `QDQRequant` 拼接路径现在将 `kernel_requantize_function` 绑定到按运行时核心架构选定的主库 `spe_requantize_2d<int8_t,int8_t>`。
 其 12 个参数先给出几何信息（输入和输出各自的指针、字节偏移量和字节行跨度，行数及列数），再给出两对缩放因子和零点。各输入保留自己的编码及原有的拼接外层分区。
 这个带类型的指针独立于与之不兼容的旧版 memcpy2d_quantize 指针。仅当启用该核心的 RVV kernel 时才编译 RVV 绑定，标量仍作为回退。
 复制及仅做 DQ 的拼接路径保留现有行为。
@@ -262,7 +261,7 @@ DefaultImpl 的 `QDQRequant` 拼接路径现在将 `kernel_requantize_function` 
 编码匹配的输出 Q 和实数域分支使用方保持不变。Split 的分段张量仍在原操作数槽位，所有结果形状保持不变。再次运行合法化不会增加转换。
 
 每个新插入的规范编码往返转换都必须在整个 i8 值域内保持恒等。
-证明使用 f32 DQ 算术及扩展库逐张量 Q 的 f32 倒数乘法，先按最接近值舍入，正中间取偶数，再加零点。
+证明使用 f32 DQ 算术及主库逐张量 Q 的 f32 倒数乘法，先按最接近值舍入，正中间取偶数，再加零点。
 若缩放因子使 DQ 或倒数溢出，则既不允许插入往返转换，也不允许消除匹配的 Q。规范编码未知时保留原图。
 即使 Concat 输入编码未知，仍可在不修改原有 DQ 的情况下，显式将其转换为已知的输出编码。非正或非有限的无效缩放因子会导致验证失败。
 

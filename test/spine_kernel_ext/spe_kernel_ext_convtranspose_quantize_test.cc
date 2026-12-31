@@ -15,6 +15,7 @@
 using mlir::speir::spekernel_ext::Panel;
 
 namespace {
+namespace sk  = mlir::speir::spekernel;
 namespace ext = mlir::speir::spekernel_ext;
 using Pair    = std::array<int64_t, 2>;
 using Triple  = std::array<int64_t, 3>;
@@ -35,10 +36,10 @@ template <typename Fn> void ForEachBackend(Fn fn) {
 template <int KH, int KW, int SH, int SW, int DH = 1, int DW = 1, bool Fixed = true> void CheckIntegerCol2im() {
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv    = decltype(rvv_tag)::value;
-        auto           common_fn = &ext::scalar::spe_col2im_2d_nc_common<int32_t, int32_t>;
+        auto           common_fn = &sk::scalar::spe_col2im_2d_nc_common<int32_t, int32_t>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            common_fn = &ext::rvv::spe_col2im_2d_nc_common<int32_t, int32_t>;
+            common_fn = &sk::rvv::spe_col2im_2d_nc_common<int32_t, int32_t>;
         }
 #endif
         constexpr int64_t    channels = 35;
@@ -95,10 +96,10 @@ template <int KH, int KW, int SH, int SW, int DH = 1, int DW = 1, bool Fixed = t
                   KH, KW, SH, SW, DH, DW, 1, 2);
         check(actual);
         if constexpr (Fixed) {
-            auto fixed_fn = &ext::scalar::spe_col2im_2d_nc<int32_t, int32_t, KH, KW, SH, SW>;
+            auto fixed_fn = &sk::scalar::spe_col2im_2d_nc<int32_t, int32_t, KH, KW, SH, SW>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             if constexpr (UseRvv) {
-                fixed_fn = &ext::rvv::spe_col2im_2d_nc<int32_t, int32_t, KH, KW, SH, SW>;
+                fixed_fn = &sk::rvv::spe_col2im_2d_nc<int32_t, int32_t, KH, KW, SH, SW>;
             }
 #endif
             actual = initial;
@@ -131,10 +132,10 @@ TEST(ConvTransposeQuantizedCol2im, CommonHandlesDilationAndDeferredWindows) {
     CheckIntegerCol2im<3, 2, 2, 3, 2, 2, false>();
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv = decltype(rvv_tag)::value;
-        auto           fn     = &ext::scalar::spe_col2im_2d_nc_common<int32_t, int32_t>;
+        auto           fn     = &sk::scalar::spe_col2im_2d_nc_common<int32_t, int32_t>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            fn = &ext::rvv::spe_col2im_2d_nc_common<int32_t, int32_t>;
+            fn = &sk::rvv::spe_col2im_2d_nc_common<int32_t, int32_t>;
         }
 #endif
         fn(nullptr, nullptr, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0, 0 }, 0, 0, { 0, 0 }, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0,
@@ -179,10 +180,10 @@ TEST(ConvTransposeQuantizedPack, GroupsAndBothChannelTailsRemainIndependent) {
 TEST(ConvTransposeQuantizedFinalize, RoundsBeforeOddZeroPointAndSaturatesWithoutOverflow) {
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv      = decltype(rvv_tag)::value;
-        auto           finalize_fn = &ext::scalar::spe_conv2d_transpose_finalize_quantize;
+        auto           finalize_fn = &sk::scalar::spe_conv2d_transpose_finalize_quantize;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            finalize_fn = &ext::rvv::spe_conv2d_transpose_finalize_quantize;
+            finalize_fn = &sk::rvv::spe_conv2d_transpose_finalize_quantize;
         }
 #endif
         constexpr int64_t    channels = 35;
@@ -236,10 +237,10 @@ TEST(ConvTransposeQuantizedFinalize, MultiplyAndAddHaveSeparateFloatRounding) {
     // retains the product low bits and rounds the final value to 1.
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv      = decltype(rvv_tag)::value;
-        auto           finalize_fn = &ext::scalar::spe_conv2d_transpose_finalize_quantize;
+        auto           finalize_fn = &sk::scalar::spe_conv2d_transpose_finalize_quantize;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            finalize_fn = &ext::rvv::spe_conv2d_transpose_finalize_quantize;
+            finalize_fn = &sk::rvv::spe_conv2d_transpose_finalize_quantize;
         }
 #endif
         const int32_t acc    = 257;

@@ -3,6 +3,8 @@
 `tile_compiler` 通常在 onnxruntime 会话中编译一个区域，再通过 EP 执行。本文介绍同一编译单元的另一种使用方式。
 `CompileSpineModel()` 将其写成磁盘上的部署包，加载并执行它的进程无需链接 onnxruntime 和 EP。
 
+升级到主库二维和分 K 接口后，请使用配套的 ccpkg 和 `libspacemit_core.so` 重新导出引用旧扩展符号的 EPC 包，并重新编译对应的 JIT 缓存。逐轴 QuantizeLinear 现在和逐张量路径一样，先按最近偶数规则舍入，再加零点。奇数零点下的半整数输入可能与旧包相差一个量化单位。
+
 TileCompiler 在构建主机执行 Init 并打包权重。x86 交叉构建和 RISC-V 本机构建都在创建 ORT 会话期间完成导出。
 独立运行时加载 Forward DSO，校验 ABI 并在设备上运行模型。每个模型的设备输出都应与独立参考值比较。
 真实输入的端到端验证使用 [`epc_imagenet_test` 和 `epc_test_runner`](../tools/README.md)。

@@ -78,34 +78,6 @@ void spe_conv2d_transpose_mmt4d_pack_weight(const typename Dst::raw_elem_t * wei
     }
 }
 
-template <typename T>
-void spe_conv2d_transpose_finalize(const float *          acc,
-                                   const float *          bias,
-                                   T *                    output,
-                                   std::array<int64_t, 2> output_size,
-                                   std::array<int64_t, 2> acc_stride,
-                                   std::array<int64_t, 2> output_stride,
-                                   int64_t                channels,
-                                   float                  clip_min,
-                                   float                  clip_max) {
-    for (int64_t h = 0; h < output_size[0]; ++h) {
-        for (int64_t w = 0; w < output_size[1]; ++w) {
-            for (int64_t c = 0; c < channels;) {
-                const size_t vl = __riscv_vsetvl_e32m2(channels - c);
-                auto         v  = __riscv_vle32_v_f32m2(acc + h * acc_stride[0] + w * acc_stride[1] + c, vl);
-                if (bias) {
-                    v = __riscv_vfadd_vv_f32m2(v, __riscv_vle32_v_f32m2(bias + c, vl), vl);
-                }
-                // Compare/merge preserves NaNs and matches the scalar clamp.
-                v = __riscv_vfmerge_vfm_f32m2(v, clip_min, __riscv_vmflt_vf_f32m2_b16(v, clip_min, vl), vl);
-                v = __riscv_vfmerge_vfm_f32m2(v, clip_max, __riscv_vmfgt_vf_f32m2_b16(v, clip_max, vl), vl);
-                detail::StoreFloat(output + h * output_stride[0] + w * output_stride[1] + c, v, vl);
-                c += vl;
-            }
-        }
-    }
-}
-
 template decltype(spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>)
     spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>;
 template decltype(spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 16, 8>>)
@@ -116,6 +88,4 @@ SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 16, true)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, 32, false)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, 32, true)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, 16, true)
-SPE_CONVTRANSPOSE_INSTANTIATE_FINALIZE(float)
-SPE_CONVTRANSPOSE_INSTANTIATE_FINALIZE(_spe_fp16_)
 }  // namespace mlir::speir::spekernel_ext::rvv

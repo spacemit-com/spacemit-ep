@@ -9,12 +9,13 @@
 #include "utils/utils.h"
 
 namespace spacemit::operator_impl {
-#ifndef spe_memcpy
-#ifdef __riscv_v
+// The compiler may target RVV even when the linked core omits RVV kernels.
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
+using mlir::speir::spekernel::rvv::spe_fill_n;
 using mlir::speir::spekernel::rvv::spe_memcpy;
 #else
+using mlir::speir::spekernel::scalar::spe_fill_n;
 using mlir::speir::spekernel::scalar::spe_memcpy;
-#endif
 #endif
 
 using framework::SpineTensorInfo;

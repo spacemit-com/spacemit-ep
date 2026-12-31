@@ -5,6 +5,7 @@
 #include "backend/default/impl/spine_compute_conv_mmt4d_schedule.h"
 #include "backend/default/impl/spine_compute_dense_schedule.h"
 #include "backend/default/impl/spine_compute_packed_kernels.h"
+#include "backend/default/impl/spine_pointwise_kernels.h"
 #include "backend/default/impl/spine_strided_im2col.h"
 #include "core/core.h"
 
@@ -12,11 +13,6 @@ namespace spacemit::operator_impl {
 namespace sk = mlir::speir::spekernel;
 
 namespace {
-#ifdef __riscv_v
-using sk::rvv::spe_fill_n;
-#else
-using sk::scalar::spe_fill_n;
-#endif
 using detail::Add;
 using detail::Align;
 using detail::CeilDivide;
@@ -64,11 +60,9 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
         TensorBytes(inputs[1]);
         permute_      = sk::get_spe_permute_function(options.arch, kBytes);
         permute_safe_ = sk::get_spe_permute_function(detail::PreparationArch(options.arch), kBytes);
-        multiply_add_ = sk::get_spe_binary_function(options.arch, typeid(float), typeid(float), typeid(float),
-                                                    sk::spe_binary_op::MUL_ADD, true);
-        add_          = sk::get_spe_binary_function(options.arch, typeid(float), typeid(float), typeid(float),
-                                                    sk::spe_binary_op::ADD, true);
-        clip_         = sk::get_spe_unary_function(options.arch, typeid(float), typeid(float), sk::spe_unary_op::Clip);
+        multiply_add_ = detail::SelectBinary2D(options.arch, core::dtype::kFloat32, sk::spe_binary_op::MUL_ADD);
+        add_          = detail::SelectBinary2D(options.arch, core::dtype::kFloat32, sk::spe_binary_op::ADD);
+        clip_         = detail::SelectClip2D(options.arch, core::dtype::kFloat32);
         fill_         = sk::get_spe_fill_n_function(options.arch, kBytes);
         SPINE_EXPECT(permute_ && multiply_add_ && add_ && clip_ && fill_, "native Conv reduction kernels unavailable");
     }
@@ -159,14 +153,11 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
         SPINE_EXPECT(detail::BufferData(inputs[0]) && detail::BufferData(inputs[1]) && detail::BufferData(inputs[2]) &&
                          detail::BufferData(outputs[0]) && (shared_fits || workspace),
                      "missing native Conv reduction buffers");
-        auto * scratch = shared_fits ? shared : static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_;
-        auto * result  = scratch + cn_bytes_;
-        sk::spe_unary_config clip{};
-        clip.op                      = sk::spe_unary_op::Clip;
-        clip.parameters.Clip.minimum = epilogue_.Scalar(inputs, 3, -std::numeric_limits<float>::infinity());
-        clip.parameters.Clip.maximum = epilogue_.Scalar(inputs, 4, std::numeric_limits<float>::infinity());
-        SPINE_EXPECT(!std::isnan(clip.parameters.Clip.minimum) && !std::isnan(clip.parameters.Clip.maximum) &&
-                         clip.parameters.Clip.minimum <= clip.parameters.Clip.maximum,
+        auto *      scratch = shared_fits ? shared : static_cast<uint8_t *>(workspace) + worker_id * worker_bytes_;
+        auto *      result  = scratch + cn_bytes_;
+        const float minimum = epilogue_.Scalar(inputs, 3, -std::numeric_limits<float>::infinity());
+        const float maximum = epilogue_.Scalar(inputs, 4, std::numeric_limits<float>::infinity());
+        SPINE_EXPECT(!std::isnan(minimum) && !std::isnan(maximum) && minimum <= maximum,
                      "invalid algorithm clipping bounds");
         const float zero = 0;
         for (auto position = begin; position < end;) {
@@ -178,10 +169,10 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
             fill_(result, count, const_cast<float *>(&zero));
             for (int64_t channel = 0; channel < ic_; ++channel) {
                 multiply_add_(scratch, channel * count * kBytes, kBytes, detail::BufferData(inputs[1]),
-                              channel * kBytes, kBytes, result, 0, kBytes, count, 1, count);
+                              channel * kBytes, kBytes, result, 0, kBytes, 1, count, 1, 1);
             }
-            add_(result, 0, kBytes, detail::BufferData(inputs[2]), 0, kBytes, result, 0, kBytes, count, 1, count);
-            clip_(result, 0, kBytes, result, 0, kBytes, count, &clip);
+            add_(result, 0, kBytes, detail::BufferData(inputs[2]), 0, kBytes, result, 0, kBytes, 1, count, 1, 1);
+            clip_(result, 0, kBytes, result, 0, kBytes, 1, count, &minimum, &maximum);
             if (output_layout_.Compact()) {
                 spe_memcpy(static_cast<uint8_t *>(detail::BufferData(outputs[0])) + position * kBytes, result,
                            count * kBytes);
@@ -205,8 +196,8 @@ class SpineConvReductionDispatch final : public ComputeDispatch {
     detail::AlgorithmEpilogue    epilogue_;
     int64_t                      ic_{};
     sk::spe_permute_function_def permute_, permute_safe_;
-    sk::spe_binary_function_def  multiply_add_, add_;
-    sk::spe_unary_function_def   clip_;
+    detail::Binary2DFunction     multiply_add_, add_;
+    detail::Clip2DFunction       clip_;
     sk::spe_fill_n_function_def  fill_;
 
     TensorLayout input_layout_, output_layout_;
@@ -242,9 +233,12 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         }
         pack_ =
             sk::get_spe_pack_function_v2(options.arch, detail::PackTileLayout(inputs[0].dtype, config_.mb, config_.kb));
-        im2col_ = sk::get_spe_im2col_function(options.arch, packed_.bytes, config_.kernel.size());
+        if (config_.kernel.size() != 2) {
+            im2col_ = sk::get_spe_im2col_function(options.arch, packed_.bytes, config_.kernel.size());
+        }
         physical_im2col_.Initialize(inputs[0].dtype, options.arch, config_);
-        if ((epilogue_.residual_add ? !matrix_add_kernel_ : !matrix_kernel_) || !pack_ || !im2col_) {
+        if ((epilogue_.residual_add ? !matrix_add_kernel_ : !matrix_kernel_) || !pack_ ||
+            (config_.kernel.size() != 2 && !im2col_)) {
             SPINE_THROW_INVALID_ARGUMENT("native Conv MMT4D artifact unavailable");
         }
         kchunk_1x1_ = detail::SelectMmt4dKChunkKernels(options.arch, inputs[0].dtype, output.dtype, config_.mb,
@@ -700,7 +694,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
                             b_stride = b_row_local;
                         }
                         kc_kern.mmt4d_acc(a_buf, { a_row_local, packed_.a_block }, b_ptr, { b_stride, packed_.b_block },
-                                          acc_buf, acc_stride, rows, cols, kc_local, k_begin == 0);
+                                          acc_buf, acc_stride, rows, cols, k_valid, k_begin == 0);
                     }
                     auto                         ep       = epilogue_.Bind(inputs, ni, config_.nb, metadata);
                     const int64_t                elem_idx = mi * packed_.oc + g * packed_.n + ni;
@@ -825,11 +819,11 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
                                 if (stage_in_tcm) {
                                     kc_kern.mmt4d_acc(a_buf, { a_row_local, packed_.a_block }, b_ptr,
                                                       { b_stride, packed_.b_block }, acc_tcm, local_acc_str, rows, cols,
-                                                      kc_local, k_begin == range.k_begin);
+                                                      k_valid, k_begin == range.k_begin);
                                 } else {
                                     kc_kern.mmt4d_acc(a_buf, { a_row_local, packed_.a_block }, b_ptr,
                                                       { b_stride, packed_.b_block }, cur_partials + partial_off,
-                                                      macro_acc_stride, rows, cols, kc_local, k_begin == range.k_begin);
+                                                      macro_acc_stride, rows, cols, k_valid, k_begin == range.k_begin);
                                 }
                             }
                             if (stage_in_tcm) {
@@ -925,7 +919,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
     sk::spe_mmt4d_add_function_def                 matrix_add_kernel_;
     sk::spe_pack_function_def                      pack_;
     detail::StridedIm2col                          physical_im2col_;
-    decltype(sk::get_spe_im2col_function(0, 1, 2)) im2col_;
+    decltype(sk::get_spe_im2col_function(0, 1, 1)) im2col_;
     detail::DenseKChunkKernels                     kchunk_1x1_, kchunk_im2col_;
 
     TensorLayout                input_layout_, output_layout_, residual_layout_;

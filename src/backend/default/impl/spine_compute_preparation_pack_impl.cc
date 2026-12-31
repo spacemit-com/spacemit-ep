@@ -272,13 +272,13 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
 
     template <typename T> void SelectDepthwise() {
         function_ = [this](void * input, void * output) {
-            ext::spe_conv2d_dw_pack_weight<T>(input, output, oc_, kh_, kw_, nb_);
+            sk::scalar::spe_conv2d_dw_pack_weight<T>(input, output, oc_, kh_, kw_, nb_);
         };
     }
 
     template <typename T> void SelectGdw() {
         function_ = [this](void * input, void * output) {
-            ext::spe_conv2d_gdw_pack_weight<T>(input, output, ic_, kh_, kw_, nb_, multiplier_);
+            sk::scalar::spe_conv2d_gdw_pack_weight<T>(input, output, ic_, kh_, kw_, nb_, multiplier_);
         };
     }
 

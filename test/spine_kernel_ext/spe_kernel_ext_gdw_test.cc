@@ -9,14 +9,14 @@
 #include <vector>
 
 #include "spe_kernel_artifacts.h"
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include "core/core.h"
 #endif
 
 namespace {
-namespace ext  = mlir::speir::spekernel_ext;
-using Epilogue = mlir::speir::spekernel::spe_epilogue_params_t<float>;
+namespace sk   = mlir::speir::spekernel;
+using Epilogue = sk::spe_epilogue_params_t<float>;
 
 template <typename F> void RunKernel(F fn) {
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
@@ -41,7 +41,7 @@ template <typename T> void CheckPackWeight(int64_t ic, int64_t kh, int64_t kw, i
         }
     }
     std::vector<T> packed(nc * kh * kw * mult * nb, static_cast<T>(7));
-    ext::scalar::spe_conv2d_gdw_pack_weight<T>(src.data(), packed.data(), ic, kh, kw, nb, mult);
+    sk::scalar::spe_conv2d_gdw_pack_weight<T>(src.data(), packed.data(), ic, kh, kw, nb, mult);
     for (int64_t b = 0; b < nc; ++b) {
         for (int64_t y = 0; y < kh; ++y) {
             for (int64_t x = 0; x < kw; ++x) {
@@ -144,11 +144,11 @@ void CheckFloatGdw(int kh, int kw, int sh, int sw, int dh, int dw, int oh, int o
                     EXPECT_NEAR(static_cast<float>(actual[i]), static_cast<float>(expected[i]), tol);
                 }
             };
-            verify(ext::scalar::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+            verify(sk::scalar::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             const int64_t vlen_bits = spert::backend_info(spert::default_backend()).vlen * 8;
             if (static_cast<int64_t>(NB) <= cinn::backends::GdwChannelCapacity(vlen_bits, sizeof(T) * 8)) {
-                verify(ext::rvv::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+                verify(sk::rvv::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
             }
 #endif
         }
@@ -250,11 +250,11 @@ void CheckInt8Gdw(int kh, int kw, int sh, int sw, int dh, int dw, int oh, int ow
                 });
                 EXPECT_EQ(actual, expected);
             };
-            verify(ext::scalar::spe_conv2d_gdw_nc<int8_t, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+            verify(sk::scalar::spe_conv2d_gdw_nc<int8_t, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             const int64_t vlen_bits = spert::backend_info(spert::default_backend()).vlen * 8;
             if (static_cast<int64_t>(NB) <= cinn::backends::GdwChannelCapacity(vlen_bits, 8)) {
-                verify(ext::rvv::spe_conv2d_gdw_nc<int8_t, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+                verify(sk::rvv::spe_conv2d_gdw_nc<int8_t, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
             }
 #endif
         }
@@ -337,12 +337,12 @@ TEST(GdwKernelTest, Int8GeometriesMultipliersAndWideCorrectionFallback) {
     epi.parameters.MinMaxClip.min_value         = -128;
     epi.parameters.MinMaxClip.max_value         = 127;
     std::vector<int8_t> expected(actual);
-    ext::scalar::spe_conv2d_gdw_nc<int8_t, nb, mult, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+    sk::scalar::spe_conv2d_gdw_nc<int8_t, nb, mult, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
         rows, weights.data(), expected.data() + 1, 1, 0, 0, cin, cin, 1, 1, cin * mult, cin * mult, 1, 1, 1, 1, 1, 1,
         &epi, nullptr);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     RunKernel([&] {
-        ext::rvv::spe_conv2d_gdw_nc<int8_t, nb, mult, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+        sk::rvv::spe_conv2d_gdw_nc<int8_t, nb, mult, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
             rows, weights.data(), actual.data() + 1, 1, 0, 0, cin, cin, 1, 1, cin * mult, cin * mult, 1, 1, 1, 1, 1, 1,
             &epi, nullptr);
     });

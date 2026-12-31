@@ -2,13 +2,13 @@
 
 ## 状态、作用域与架构
 
-下文的扩展入口均为 `stable` 的显式 `spekernel_ext` 接口约定，声明、scalar/RVV 实现和 artifact 选择结果一致。
+权重打包由 EP 的 `spekernel_ext` 提供。Col2Im 和浮点、量化 Finalize 使用主库 `spekernel`。
 已有的 F16/F32 和 F32/F32 语义已在 x86 scalar 和 VLEN 为 256、1024 的 RVV QEMU 上核对。
 此前的证据不覆盖新增的 F16/F16 组合。模拟器计时不能作为硬件性能证据，K3 执行和测量结果由集成流程另行报告。
 原生 INT8 新增功能已在 x86 scalar 和 K3 scalar/RVV 上做针对性检查，包括原生 IME2 输出 I32 的矩阵集成及浮点路径回归。
 详见 [ConvTranspose lowering 约定](../../tile_compiler/op_strategy.md#convtranspose)。
 
-两个命名空间分别为 `mlir::speir::spekernel_ext::{scalar,rvv}`。
+两个作用域分别在 `scalar` 和 `rvv` 子命名空间提供显式实例。
 RVV 使用动态 VL 内建函数，执行实际的向量加载、存储以及 FP16、FP32 或 I32 运算，不依赖特定 VLEN，也不调用标量数据内核。
 scalar 提供参考实现，在选定的库没有 RVV 能力时也用作回退。遇到未知的数据类型、几何配置或分块组合时，选择直接失败，以免引用不存在的符号。
 

@@ -133,6 +133,16 @@ function(spine_add_static_library target_name)
   spine_configure_target(${target_name})
 endfunction()
 
+# Check both sides of the EP/core boundary. Otherwise a reference to a kernel
+# omitted from the build can go unnoticed until the first dlopen.
+function(spine_check_riscv_kernel_links target_name)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+     AND CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64"
+     AND NOT SPACEMIT_BUILD_OHOS)
+    target_link_options(${target_name} PRIVATE "LINKER:-z,defs")
+  endif()
+endfunction()
+
 function(spine_apply_ohos_shared_link_options target_name)
   if(NOT SPACEMIT_BUILD_OHOS)
     return()

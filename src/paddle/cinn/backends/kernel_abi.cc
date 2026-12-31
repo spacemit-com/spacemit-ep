@@ -69,8 +69,8 @@ std::string CoordModeToken(const ir::Call * op) {
 
 std::string NearestModeToken(const ir::Call * op) {
     const int value = IntAttr(op, "spe.nearest_mode", 0);
-    if (value == 0) return "mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR";
-    if (value == 1) return "mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR";
+    if (value == 0) return "mlir::speir::spekernel::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR";
+    if (value == 1) return "mlir::speir::spekernel::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR";
     PADDLE_THROW(::common::errors::InvalidArgument("unsupported SPE nearest mode %d", value));
 }
 
@@ -78,15 +78,8 @@ SpeKernelNs SelectMemcpy(SpeKernelTarget arch, const ir::Call *) { return Select
 SpeKernelNs SelectMemcpy2d(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeMemcpy2dNs(arch, SpeElementBytes(StringAttr(op, "spe.dtype", "float")));
 }
-SpeKernelNs SelectMemcpy2dQuantize(SpeKernelTarget arch, const ir::Call * op) {
-    return SelectSpeMemcpy2dQuantizeNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "int8_t")));
-}
 SpeKernelNs SelectFillN(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeFillNNs(arch, IntAttr(op, "spe.element_bytes", 4));
-}
-SpeKernelNs SelectCast(SpeKernelTarget arch, const ir::Call * op) {
-    return SelectSpeCastNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
-                           SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", "float")));
 }
 SpeKernelNs SelectPermute(SpeKernelTarget arch, const ir::Call * op) {
     const int bytes = SpeElementBytes(StringAttr(op, "spe.dtype", "float"));
@@ -105,20 +98,6 @@ SpeKernelNs SelectPermute(SpeKernelTarget arch, const ir::Call * op) {
         arch.arch = vector_arch.value;
     }
     return SelectSpePermuteNs(arch, bytes);
-}
-SpeKernelNs SelectBinary(SpeKernelTarget arch, const ir::Call * op) {
-    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    // The vector-scalar instantiation (template tail parameter true) is a
-    // SEPARATE registered artifact: the selector must key on the lowering's
-    // `spe.vector_scalar` broadcast flag or the emitted call would name an
-    // instantiation that was never retained.
-    return SelectSpeBinaryNs(arch, dtype, dtype, dtype,
-                             SpeKernelBinaryOpId(StringAttr(op, "spe.semantic", "")),
-                             IntAttr(op, "spe.vector_scalar", 0) != 0);
-}
-SpeKernelNs SelectUnary(SpeKernelTarget arch, const ir::Call * op) {
-    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    return SelectSpeUnaryNs(arch, dtype, dtype, SpeKernelUnaryOpId(StringAttr(op, "spe.semantic", "")));
 }
 SpeKernelNs SelectPack(SpeKernelTarget arch, const ir::Call * op) {
     const int bytes = SpeElementBytes(StringAttr(op, "spe.dtype", "float"));
@@ -199,38 +178,14 @@ SpeKernelNs SelectResize2dNearest(SpeKernelTarget arch, const ir::Call * op) {
                                         IntAttr(op, "spe.nb", 32), IntAttr(op, "spe.coordinate_mode", 0),
                                         IntAttr(op, "spe.nearest_mode", 0));
 }
-SpeKernelNs SelectReduceAvgCn(SpeKernelTarget arch, const ir::Call * op) {
-    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    return SelectSpeReduceAvgCnNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
-}
-SpeKernelNs SelectReduceSumCn(SpeKernelTarget arch, const ir::Call * op) {
-    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    return SelectSpeReduceSumCnNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
-}
-SpeKernelNs SelectReduceMaxCn(SpeKernelTarget arch, const ir::Call * op) {
-    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    return SelectSpeReduceMaxCnNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
-}
-SpeKernelNs SelectReduceAvgNc(SpeKernelTarget arch, const ir::Call * op) {
-    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    return SelectSpeReduceAvgNcNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
-}
-SpeKernelNs SelectReduceSumNc(SpeKernelTarget arch, const ir::Call * op) {
-    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    return SelectSpeReduceSumNcNs(arch, dtype, dtype, EPILOGUE_TYPE_MINMAXCLIP);
-}
-SpeKernelNs SelectReduceMaxNc(SpeKernelTarget arch, const ir::Call * op) {
-    const int dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float"));
-    return SelectSpeReduceMaxNcNs(arch, dtype, dtype, EPILOGUE_TYPE_NONE);
-}
-SpeKernelNs SelectReduceNcExt(SpeKernelTarget arch, const ir::Call * op) {
+SpeKernelNs SelectReduceNc(SpeKernelTarget arch, const ir::Call * op) {
     const auto dtype = StringAttr(op, "spe.dtype", "float");
-    return SelectSpeReduceNcExtNs(arch, SpeKernelDTypeId(dtype), SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)),
+    return SelectSpeReduceNcNs(arch, SpeKernelDTypeId(dtype), SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)),
                                   SpeKernelReduceOpId(StringAttr(op, "spe.semantic", "")));
 }
-SpeKernelNs SelectReduceCnExt(SpeKernelTarget arch, const ir::Call * op) {
+SpeKernelNs SelectReduceCn(SpeKernelTarget arch, const ir::Call * op) {
     const auto dtype = StringAttr(op, "spe.dtype", "float");
-    return SelectSpeReduceCnExtNs(arch, SpeKernelDTypeId(dtype), SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)),
+    return SelectSpeReduceCnNs(arch, SpeKernelDTypeId(dtype), SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", dtype)),
                                   SpeKernelReduceOpId(StringAttr(op, "spe.semantic", "")));
 }
 SpeKernelNs SelectReduceQuantizeNc(SpeKernelTarget arch, const ir::Call * op) {
@@ -250,9 +205,6 @@ SpeKernelNs SelectSoftmaxNc(SpeKernelTarget arch, const ir::Call * op) {
 }
 SpeKernelNs SelectSoftmaxCn(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeSoftmaxCnNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
-}
-SpeKernelNs SelectSoftmaxExt(SpeKernelTarget arch, const ir::Call * op) {
-    return SelectSpeSoftmaxExtNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
 }
 SpeKernelNs SelectLogSoftmaxNc(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeLogSoftmaxNcNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
@@ -316,8 +268,7 @@ SpeKernelNs SelectTransposePackWeight(SpeKernelTarget arch, const ir::Call * op)
 SpeKernelNs SelectTransposeFinalize(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeConv2dTransposeFinalizeNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
 }
-// Init-phase weight pack transforms (spine_init prologue). They live in the
-// spekernel_ext namespace and always select a host-safe (scalar) artifact.
+// Init-phase weight packers always select a host-safe scalar artifact.
 SpeKernelNs SelectMmt4dPackWeight(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeConv2dMmt4dPackWeightNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
                                              IntAttr(op, "spe.nb", 1), IntAttr(op, "spe.kb", 1),
@@ -342,20 +293,6 @@ SpeKernelNs SelectGdwPackWeight(SpeKernelTarget arch, const ir::Call * op) {
     return SelectSpeConv2dGdwPackWeightNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")));
 }
 
-SpeKernelNs SelectQuantize(SpeKernelTarget arch, const ir::Call * op) {
-    return SelectSpeQuantizeNs(arch, SpeKernelDTypeId(StringAttr(op, "spe.dtype", "float")),
-                              SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", "int8_t")));
-}
-SpeKernelNs SelectBinaryQuantize(SpeKernelTarget arch, const ir::Call * op) {
-    const auto dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "int8_t"));
-    return SelectSpeBinaryQuantizeNs(arch, dtype, dtype, dtype,
-                                    SpeKernelBinaryOpId(StringAttr(op, "spe.semantic", "")),
-                                    IntAttr(op, "spe.vector_scalar", 0) != 0);
-}
-SpeKernelNs SelectUnaryQuantize(SpeKernelTarget arch, const ir::Call * op) {
-    const auto dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "int8_t"));
-    return SelectSpeUnaryQuantizeNs(arch, dtype, dtype, SpeKernelUnaryOpId(StringAttr(op, "spe.semantic", "")));
-}
 SpeKernelNs SelectMmt4dQuantize(SpeKernelTarget arch, const ir::Call * op) {
     const auto dtype = SpeKernelDTypeId(StringAttr(op, "spe.dtype", "int8_t"));
     const auto out = SpeKernelDTypeId(StringAttr(op, "spe.out_dtype", StringAttr(op, "spe.dtype", "int8_t")));
@@ -503,11 +440,6 @@ std::string Bitwise2DTemplate(const ir::Call * op) {
     return ctx.dtype + ", " + SpeBitwiseOpEnum(StringAttr(op, "spe.semantic", ""));
 }
 
-std::string UnaryTemplate(const ir::Call * op) {
-    const auto ctx = ReadTemplateContext(op);
-    return ctx.dtype + ", " + ctx.dtype + ", " + SpeUnaryOpEnum(StringAttr(op, "spe.semantic", ""));
-}
-
 std::string UnaryOutDtypeTemplate(const ir::Call * op) {
     const auto ctx = ReadTemplateContext(op);
     return ctx.dtype + ", " + ctx.out_dtype + ", " + SpeUnaryOpEnum(StringAttr(op, "spe.semantic", ""));
@@ -517,24 +449,6 @@ std::string Binary2DTemplate(const ir::Call * op) {
     const auto ctx = ReadTemplateContext(op);
     return ctx.lhs_dtype + ", " + ctx.rhs_dtype + ", " + ctx.out_dtype + ", " +
            SpeBinaryOpEnum(StringAttr(op, "spe.semantic", ""));
-}
-
-std::string BinaryTemplate(const ir::Call * op) {
-    const auto ctx = ReadTemplateContext(op);
-    std::ostringstream out;
-    out << ctx.dtype << ", " << ctx.dtype << ", " << ctx.dtype << ", "
-        << SpeBinaryOpEnum(StringAttr(op, "spe.semantic", "")) << ", "
-        << BoolToken(IntAttr(op, "spe.vector_scalar", 0));
-    return out.str();
-}
-
-std::string BinaryQuantizeTemplate(const ir::Call * op) {
-    const auto ctx = ReadTemplateContext(op);
-    std::ostringstream out;
-    out << ctx.lhs_dtype << ", " << ctx.rhs_dtype << ", " << ctx.out_dtype << ", "
-        << SpeBinaryOpEnum(StringAttr(op, "spe.semantic", "")) << ", "
-        << BoolToken(IntAttr(op, "spe.vector_scalar", 0));
-    return out.str();
 }
 
 std::string GatherTemplate(const ir::Call * op) {
@@ -549,19 +463,9 @@ std::string FillNTemplate(const ir::Call * op) {
     return std::to_string(IntAttr(op, "spe.element_bytes", 4));
 }
 
-std::string CastTemplate(const ir::Call * op) {
-    const auto ctx = ReadTemplateContext(op);
-    return ctx.dtype + ", " + StringAttr(op, "spe.out_dtype", "float");
-}
-
 std::string ColsumTemplate(const ir::Call * op) {
     const auto ctx = ReadTemplateContext(op);
     return ctx.dtype + ", " + StringAttr(op, "spe.out_dtype", "int32_t");
-}
-
-std::string QuantizeWithScaleTypeTemplate(const ir::Call * op) {
-    const auto ctx = ReadTemplateContext(op);
-    return ctx.dtype + ", float, " + ctx.out_dtype;
 }
 
 std::string PackV2Template(const ir::Call * op) {
@@ -620,19 +524,9 @@ std::string GdwNcTemplate(const ir::Call * op) {
     return out.str();
 }
 
-std::string ReduceExtTemplate(const ir::Call * op) {
+std::string ReduceTemplate(const ir::Call * op) {
     const auto ctx = ReadTemplateContext(op);
     return ctx.dtype + ", " + ctx.out_dtype + ", " + SpeReduceOpEnum(StringAttr(op, "spe.semantic", ""));
-}
-
-std::string ReduceMinMaxClipTemplate(const ir::Call * op) {
-    const auto ctx = ReadTemplateContext(op);
-    return ctx.dtype + ", " + ctx.dtype + ", EPILOGUE_TYPE_MINMAXCLIP";
-}
-
-std::string ReduceNoneTemplate(const ir::Call * op) {
-    const auto ctx = ReadTemplateContext(op);
-    return ctx.dtype + ", " + ctx.dtype + ", EPILOGUE_TYPE_NONE";
 }
 
 std::string MvTemplate(const ir::Call * op) {
@@ -703,113 +597,87 @@ std::string DirectPackWeightTemplate(const ir::Call * op) {
 }
 
 const KernelAbi kEntries[] = {
-    { "spekernel_ext", "spe_conv2d_transpose_finalize_quantize", SelectTransposeFinalizeQuantize, nullptr, 9, 9 },
-    { "spekernel_ext", "spe_col2im_2d_nc", SelectCol2im, Col2imTemplate, 14, 14 },
-    { "spekernel_ext", "spe_col2im_2d_nc_common", SelectCol2imCommon, DtypeOutDtypeTemplate, 20, 20 },
+    { "spekernel", "spe_conv2d_transpose_finalize_quantize", SelectTransposeFinalizeQuantize, nullptr, 9, 9 },
+    { "spekernel", "spe_col2im_2d_nc", SelectCol2im, Col2imTemplate, 14, 14 },
+    { "spekernel", "spe_col2im_2d_nc_common", SelectCol2imCommon, DtypeOutDtypeTemplate, 20, 20 },
     { "spekernel_ext", "spe_conv2d_transpose_mmt4d_pack_weight", SelectTransposePackWeight, Mmt4dPackWeightTemplate, 7, 7, true },
-    { "spekernel_ext", "spe_conv2d_transpose_finalize", SelectTransposeFinalize, DtypeTemplate, 9, 9 },
+    { "spekernel", "spe_conv2d_transpose_finalize", SelectTransposeFinalize, DtypeTemplate, 9, 9 },
     // Explicit byte offsets/pitches, independent dtypes and two-axis shapes.
-    { "spekernel_ext", "spe_cast_2d", SelectCast2D, DtypeOutDtypeTemplate, 8, 8 },
-    { "spekernel_ext", "spe_clip_2d", SelectClip2D, DtypeTemplate, 10, 10 },
+    { "spekernel", "spe_cast_2d", SelectCast2D, DtypeOutDtypeTemplate, 8, 8 },
+    { "spekernel", "spe_clip_2d", SelectClip2D, DtypeTemplate, 10, 10 },
     { "spekernel_ext", "spe_logical_unary_2d", SelectLogicalUnary2D, Logical2DTemplate, 8, 8 },
     { "spekernel_ext", "spe_logical_binary_2d", SelectLogicalBinary2D, Logical2DTemplate, 13, 13 },
     { "spekernel_ext", "spe_bitwise_unary_2d", SelectBitwiseUnary2D, Bitwise2DTemplate, 8, 8 },
     { "spekernel_ext", "spe_bitwise_binary_2d", SelectBitwiseBinary2D, Bitwise2DTemplate, 13, 13 },
-    { "spekernel_ext", "spe_unary_2d", SelectUnary2D, UnaryOutDtypeTemplate, 9, 9 },
-    { "spekernel_ext", "spe_binary_2d", SelectBinary2D, Binary2DTemplate, 13, 13 },
-    { "spekernel_ext", "spe_unary_2d_quantize", SelectUnary2DQuantize, UnaryOutDtypeTemplate, 13, 13 },
-    { "spekernel_ext", "spe_binary_2d_quantize", SelectBinary2DQuantize, Binary2DTemplate, 19, 19 },
-    { "spekernel_ext", "spe_quantize_2d", SelectQuantize2D, DtypeOutDtypeTemplate, 10, 10 },
-    { "spekernel_ext", "spe_dequantize_2d", SelectDequantize2D, DtypeOutDtypeTemplate, 10, 10 },
-    { "spekernel_ext", "spe_requantize_2d", SelectRequantize2D, DtypeOutDtypeTemplate, 12, 12 },
+    { "spekernel", "spe_unary_2d", SelectUnary2D, UnaryOutDtypeTemplate, 9, 9 },
+    { "spekernel", "spe_binary_2d", SelectBinary2D, Binary2DTemplate, 13, 13 },
+    { "spekernel", "spe_unary_2d_quantize", SelectUnary2DQuantize, UnaryOutDtypeTemplate, 13, 13 },
+    { "spekernel", "spe_binary_2d_quantize", SelectBinary2DQuantize, Binary2DTemplate, 19, 19 },
+    { "spekernel", "spe_quantize_2d", SelectQuantize2D, DtypeOutDtypeTemplate, 10, 10 },
+    { "spekernel", "spe_dequantize_2d", SelectDequantize2D, DtypeOutDtypeTemplate, 10, 10 },
+    { "spekernel", "spe_requantize_2d", SelectRequantize2D, DtypeOutDtypeTemplate, 12, 12 },
     { "spekernel_ext", "spe_layernorm_quantize_nc", SelectLayernormQuantizeNc, DtypeTemplate, 20, 20 },
-    { "spekernel_ext", "spe_layernorm_nc", SelectLayernormNc, DtypeTemplate, 16, 16 },
+    { "spekernel", "spe_layernorm_nc", SelectLayernormNc, DtypeTemplate, 16, 16 },
 
     // spine-kernel core namespace (spekernel).
     { "spekernel", "spe_memcpy", SelectMemcpy, EmptyTemplate, 3, 3 },
     { "spekernel", "spe_memcpy2d", SelectMemcpy2d, ElementBytesTemplate, 8, 8 },
-    // Fused int8->int8 requantization. Element-unit offsets/strides (see
-    // doc/tile_compiler/spe_kernel.md); n counts the uniform rows the lowering
-    // folds on top of the contiguous segment, and the row stride carries them.
-    { "spekernel", "spe_memcpy2d_quantize", SelectMemcpy2dQuantize, DtypeTemplate, 12, 12 },
     // Constant buffer fill (the init-time pad fill vector): dst, numel, value.
     { "spekernel", "spe_fill_n", SelectFillN, FillNTemplate, 3, 3 },
-    { "spekernel", "spe_cast", SelectCast, CastTemplate, 7, 7 },
     { "spekernel", "spe_permute", SelectPermute, ElementBytesTemplate, 8, 8 },
     { "spekernel", "spe_pack_v2", SelectPack, PackV2Template, 7, 7 },
     // Fused im2col + lhs pack v2 (in_view, in_stride, out_view, out_stride,
     // input_shape, output_shape, pad_left, pad_right, pad_top, pad_bottom,
     // output_start, output_count, pad_raw).
     { "spekernel", "spe_im2col_pack_2d_v2", SelectIm2colPack2d, Im2colPack2dV2Template, 13, 13 },
-    { "spekernel", "spe_binary", SelectBinary, BinaryTemplate, 12, 12 },
-    { "spekernel", "spe_unary", SelectUnary, UnaryTemplate, 8, 8 },
-    { "spekernel", "spe_reduce_avg_cn", SelectReduceAvgCn, ReduceMinMaxClipTemplate, 10, 10 },
-    { "spekernel", "spe_reduce_sum_cn", SelectReduceSumCn, ReduceMinMaxClipTemplate, 10, 10 },
-    { "spekernel", "spe_reduce_max_cn", SelectReduceMaxCn, ReduceNoneTemplate, 10, 10 },
-    { "spekernel", "spe_reduce_avg_nc", SelectReduceAvgNc, ReduceMinMaxClipTemplate, 10, 10 },
-    { "spekernel", "spe_reduce_sum_nc", SelectReduceSumNc, ReduceMinMaxClipTemplate, 10, 10 },
-    { "spekernel", "spe_reduce_max_nc", SelectReduceMaxNc, ReduceNoneTemplate, 10, 10 },
     { "spekernel_ext", "spe_log_softmax_nc", SelectLogSoftmaxNc, DtypeTemplate, 9, 9 },
     { "spekernel_ext", "spe_log_softmax_cn", SelectLogSoftmaxCn, DtypeTemplate, 9, 9 },
     { "spekernel", "spe_softmax_nc", SelectSoftmaxNc, DtypeTemplate, 9, 9 },
     { "spekernel", "spe_softmax_cn", SelectSoftmaxCn, DtypeTemplate, 9, 9 },
-    { "spekernel_ext", "spe_softmax_nc", SelectSoftmaxExt, DtypeTemplate, 9, 9 },
-    { "spekernel_ext", "spe_softmax_cn", SelectSoftmaxExt, DtypeTemplate, 9, 9 },
     { "spekernel", "spe_mmt4d_v2", SelectMmt4d, Mmt4dV2Template, 12, 12 },
     { "spekernel", "spe_mmt4d_add_v2", SelectMmt4dAdd, Mmt4dV2Template, 14, 14 },
     { "spekernel", "spe_direct_conv2d_v2", SelectDirect, DirectConv2dTemplate, 14, 14 },
     { "spekernel", "spe_mmt4d_quantize_v2", SelectMmt4dQuantize, Mmt4dV2Template, 12, 12 },
     { "spekernel", "spe_mmt4d_add_quantize_v2", SelectMmt4dAddQuantize, Mmt4dV2Template, 14, 14 },
     { "spekernel", "spe_direct_conv2d_quantize_v2", SelectDirectQuantize, DirectConv2dTemplate, 14, 14 },
-    // Extension kernels (spe_kernel_ext; scalar/rvv artifacts only).
-    { "spekernel", "spe_quantize", SelectQuantize, DtypeOutDtypeTemplate, 14, 14 },
-    { "spekernel", "spe_quantize_with_scale_type", SelectQuantize, QuantizeWithScaleTypeTemplate, 14, 14 },
-    { "spekernel", "spe_dequantize", SelectQuantize, DtypeOutDtypeTemplate, 14, 14 },
-    { "spekernel", "spe_binary_quantize", SelectBinaryQuantize, BinaryQuantizeTemplate, 18, 18 },
-    { "spekernel", "spe_unary_quantize", SelectUnaryQuantize, UnaryOutDtypeTemplate, 12, 12 },
     { "spekernel_ext", "spe_colsum_colscale_hp", SelectColsumColscaleHp, DtypeOutDtypeTemplate, 14, 14, true },
     { "spekernel_ext", "spe_col_scale", SelectColScale, DtypeOutDtypeTemplate, 6, 6 },
     { "spekernel_ext", "spe_colsum", SelectColsum, ColsumTemplate, 7, 7, true },
-    { "spekernel_ext", "spe_pool2d_avg_quantize_nc", SelectPoolAvgQuantize, WindowV2Template, 16, 16 },
-    { "spekernel_ext", "spe_direct_conv2d_pack", SelectDirectPack, DirectPackTemplate, 10, 10 },
-    { "spekernel_ext", "spe_im2col_2d_nc", SelectIm2col, Im2colTemplate, 11, 11 },
-    { "spekernel_ext", "spe_im2col_2d_nc_common", SelectIm2colCommon, DtypeTemplate, 17, 17 },
+    { "spekernel", "spe_pool2d_avg_quantize_nc", SelectPoolAvgQuantize, WindowV2Template, 16, 16 },
+    { "spekernel", "spe_direct_conv2d_pack", SelectDirectPack, DirectPackTemplate, 10, 10 },
+    { "spekernel", "spe_im2col_2d_nc", SelectIm2col, Im2colTemplate, 11, 11 },
+    { "spekernel", "spe_im2col_2d_nc_common", SelectIm2colCommon, DtypeTemplate, 17, 17 },
     // v2 row-table window kernels (design: pool2d-dwconv row-table ABI).
     // Runtime arity counts every C-level argument including input_rows and
     // input_row_count (dw 14 — the trailing per-channel pad vector, nullptr
     // while the pad slot carries the shared zero vector; avg 12 with
     // count_include_pad, max 11).
-    { "spekernel_ext", "spe_conv2d_dw_nc", SelectDwV2, WindowV2Template, 14, 14 },
-    { "spekernel_ext", "spe_conv2d_dw_nc_common", SelectDwCommon, DwCommonTemplate, 20, 20 },
-    { "spekernel_ext", "spe_conv2d_gdw_nc", SelectGdwNc, GdwNcTemplate, 20, 20 },
-    { "spekernel_ext", "spe_pool2d_avg_nc", SelectPoolAvgV2, WindowV2Template, 12, 12 },
-    { "spekernel_ext", "spe_pool2d_max_nc", SelectPoolMaxV2, WindowV2Template, 11, 11 },
+    { "spekernel", "spe_conv2d_dw_nc", SelectDwV2, WindowV2Template, 14, 14 },
+    { "spekernel", "spe_conv2d_dw_nc_common", SelectDwCommon, DwCommonTemplate, 20, 20 },
+    { "spekernel", "spe_conv2d_gdw_nc", SelectGdwNc, GdwNcTemplate, 20, 20 },
+    { "spekernel", "spe_pool2d_avg_nc", SelectPoolAvgV2, WindowV2Template, 12, 12 },
+    { "spekernel", "spe_pool2d_max_nc", SelectPoolMaxV2, WindowV2Template, 11, 11 },
     { "spekernel_ext", "spe_mv_v2", SelectMv, MvTemplate, 7, 7 },
     // NC reduces [n,c] over rows, CN reduces [c,n] over the trailing axis.
-    { "spekernel_ext", "spe_reduce_nc", SelectReduceNcExt, ReduceExtTemplate, 8, 8 },
-    { "spekernel_ext", "spe_reduce_cn", SelectReduceCnExt, ReduceExtTemplate, 8, 8 },
-    { "spekernel_ext", "spe_reduce_quantize_nc", SelectReduceQuantizeNc, ReduceExtTemplate, 12, 12 },
-    { "spekernel_ext", "spe_reduce_quantize_cn", SelectReduceQuantizeCn, ReduceExtTemplate, 12, 12 },
-    // Precise sigmoid/swish (Sigmoid/Swish x f32/f16; see doc/tile_compiler/
-    // spe_kernel.md). Same 8-arg OP_DECL_UNARY shape as the spekernel row —
-    // the selector is what routes those four instantiations to the ext
-    // namespace; every other unary stays on the spekernel row above.
-    { "spekernel_ext", "spe_unary", SelectUnary, UnaryTemplate, 8, 8 },
+    { "spekernel", "spe_reduce_nc", SelectReduceNc, ReduceTemplate, 8, 8 },
+    { "spekernel", "spe_reduce_cn", SelectReduceCn, ReduceTemplate, 8, 8 },
+    { "spekernel", "spe_reduce_quantize_nc", SelectReduceQuantizeNc, ReduceTemplate, 12, 12 },
+    { "spekernel", "spe_reduce_quantize_cn", SelectReduceQuantizeCn, ReduceTemplate, 12, 12 },
     // Resize2d: 11 runtime args (each std::array counts as one read arg —
     // in, out, cin, i_full, o_full, i_view, i_origin, o_start, o_size,
     // i_stride, o_stride); attrs spe.nb / spe.coordinate_mode /
     // spe.nearest_mode select the template instantiation.
     { "spekernel_ext", "spe_gather", SelectGather, GatherTemplate, 9, 9 },
-    { "spekernel_ext", "spe_resize2d_linear_nc", SelectResize2dLinear, Resize2dLinearTemplate, 11, 11 },
-    { "spekernel_ext", "spe_resize2d_nearest_nc", SelectResize2dNearest, Resize2dNearestTemplate, 11, 11 },
+    { "spekernel", "spe_resize2d_linear_nc", SelectResize2dLinear, Resize2dLinearTemplate, 11, 11 },
+    { "spekernel", "spe_resize2d_nearest_nc", SelectResize2dNearest, Resize2dNearestTemplate, 11, 11 },
     // Init-phase weight pack transforms (spine_init prologue only).
     { "spekernel_ext", "spe_conv2d_mmt4d_pack_weight", SelectMmt4dPackWeight, Mmt4dPackWeightTemplate, 10, 10, true },
     // Eleven runtime arguments: the unexpanded form plus ic_expand and
     // kw_expand, which the kernel applies while packing.
     { "spekernel_ext", "spe_conv2d_expand_mmt4d_pack_weight", SelectExpandMmt4dPackWeight, Mmt4dPackWeightTemplate, 11, 11, true },
     { "spekernel_ext", "spe_direct_conv2d_pack_weight", SelectDirectPackWeight, DirectPackWeightTemplate, 10, 10, true },
-    { "spekernel_ext", "spe_conv2d_dw_pack_weight", SelectDwPackWeight, DtypeTemplate, 6, 6, true },
-    { "spekernel_ext", "spe_conv2d_gdw_pack_weight", SelectGdwPackWeight, DtypeTemplate, 7, 7, true },
+    { "spekernel", "spe_conv2d_dw_pack_weight", SelectDwPackWeight, DtypeTemplate, 6, 6, true },
+    { "spekernel", "spe_conv2d_gdw_pack_weight", SelectGdwPackWeight, DtypeTemplate, 7, 7, true },
 };
 
 }  // namespace

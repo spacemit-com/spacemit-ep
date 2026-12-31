@@ -28,7 +28,8 @@
 namespace mlir::speir::speoperator::attention_detail {
 
 namespace {
-namespace sk = mlir::speir::spekernel;
+namespace sk        = mlir::speir::spekernel;
+namespace inventory = cinn::backends;
 
 [[noreturn]] void Fail(const char * reason) {
     std::fprintf(stderr, "AttentionForward: %s\n", reason);
@@ -115,13 +116,14 @@ template <typename T, int MB, int NB, bool Transposed> Kernels LookupAttentionKe
         result.pack_v        = result.pack_k;
         result.value_nk_view = true;
     }
-    result.copy    = sk::get_spe_memcpy2d_function(arch, sizeof(T));
-    result.softmax = sk::get_spe_softmax_nc_function(arch, typeid(T));
-    result.scale   = sk::get_spe_binary_function(arch, typeid(T), typeid(T), typeid(T), sk::spe_binary_op::MUL, true);
+    result.copy = sk::get_spe_memcpy2d_function(arch, sizeof(T));
+    constexpr auto dtype =
+        std::is_same_v<T, float> ? inventory::SpeKernelDType::kFloat32 : inventory::SpeKernelDType::kFloat16;
+    result.softmax = inventory::BindSpeSoftmax(arch, dtype, inventory::SpeSoftmaxLayout::kCn);
+    result.scale   = inventory::BindSpeFloatBinary2D(arch, dtype, sk::spe_binary_op::MUL);
     // The score and mask buffers contain native _Float16 or float elements.
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, _Float16>) {
-        result.add_mask =
-            sk::get_spe_binary_function(arch, typeid(T), typeid(T), typeid(T), sk::spe_binary_op::ADD, false);
+        result.add_mask = inventory::BindSpeFloatBinary2D(arch, dtype, sk::spe_binary_op::ADD);
     }
     if constexpr (std::is_same_v<T, _spe_fp16_> && MB == 16 && NB == 32 && !Transposed) {
         namespace ske      = mlir::speir::spekernel_ext;
@@ -153,9 +155,8 @@ template <typename T, int MB, int NB, bool Transposed> Kernels LookupAttentionKe
 }
 
 template <typename T> Kernels ResolveAttentionKernels(uint64_t arch, int64_t vector_bits) {
-    namespace inventory = cinn::backends;
-    const int  fp16     = static_cast<int>(inventory::SpeKernelDType::kFloat16);
-    const bool ime2     = std::is_same_v<T, _spe_fp16_> &&
+    const int  fp16 = static_cast<int>(inventory::SpeKernelDType::kFloat16);
+    const bool ime2 = std::is_same_v<T, _spe_fp16_> &&
                       (inventory::SelectSpeMmt4dNs(arch, fp16, fp16, fp16, 16, 32, 8, false, EPILOGUE_TYPE_NONE).arch ==
                            inventory::SpeKernelArch::kIme2 ||
                        (inventory::NativeSpeKernelCapabilities() == 0 &&
@@ -354,6 +355,12 @@ bool AddRegion(size_t capacity, size_t * cursor, size_t * offset, std::initializ
     return true;
 }
 
+// CN Softmax reuses a single FP32 row across all queries.
+bool AddSoftmaxRegion(size_t capacity, size_t * cursor, size_t * offset, int64_t sequence) {
+    const auto elements = sk::SoftmaxWorkspaceElements(false, 1, sequence);
+    return AddRegion(capacity, cursor, offset, { static_cast<uint64_t>(elements), sizeof(float) });
+}
+
 bool CanPack(const Context & c) {
     const auto & k = *c.kernels;
     if (!k.gemm || !k.pack_a || !k.pack_k || !k.pack_v || !k.copy || !k.softmax || !k.scale) {
@@ -459,7 +466,7 @@ void AddScoreMasksTile(const Context &  c,
             const int64_t offset = head_offset + (q_begin + row) * strides[2];
             if (contiguous) {
                 c.kernels->add_mask(dst, 0, element, static_cast<char *>(mask.data) + offset, 0, element, dst, 0,
-                                    element, cols, cols, cols);
+                                    element, 1, cols, 1, cols);
             } else {
                 for (int64_t col = 0; col < cols; ++col) {
                     dst[col] = static_cast<T>(float(dst[col]) + Load<T>(mask, offset + col * strides[3]));
@@ -494,7 +501,7 @@ template <typename T> Scratch Plan(const Context & c, int64_t row_limit, size_t 
             AddRegion(capacity, &cursor, &trial.a, { mc, dc, uint64_t(k.mb), uint64_t(k.kb), element }) &&
             AddRegion(capacity, &cursor, &trial.scores, { uint64_t(rows), uint64_t(c.sequence), element }) &&
             AddRegion(capacity, &cursor, &trial.p, { mc, sc, uint64_t(k.mb), uint64_t(k.kb), element }) &&
-            AddRegion(capacity, &cursor, &trial.softmax, { uint64_t(c.sequence) + 8, sizeof(float) }) &&
+            AddSoftmaxRegion(capacity, &cursor, &trial.softmax, c.sequence) &&
             AddRegion(capacity, &cursor, &trial.pad, { std::max(dc, sc), uint64_t(k.kb), element })) {
             trial.rows  = rows;
             trial.bytes = cursor;
@@ -533,7 +540,7 @@ void AddScoreMasks(const Context &  c,
             const auto offset = head_offset + (q + row) * strides[2];
             if (contiguous) {
                 c.kernels->add_mask(dst, 0, element, static_cast<char *>(mask.data) + offset, 0, element, dst, 0,
-                                    element, count, count, count);
+                                    element, 1, count, 1, count);
             } else {
                 for (int64_t col = 0; col < c.sequence; ++col) {
                     dst[col] = static_cast<T>(float(dst[col]) + Load<T>(mask, offset + col * strides[3]));
@@ -545,7 +552,7 @@ void AddScoreMasks(const Context &  c,
 
 template <typename T> void Scale(const Kernels & k, T * data, T factor, int64_t count) {
     if (factor != T(1)) {
-        k.scale(data, 0, sizeof(T), &factor, 0, sizeof(T), data, 0, sizeof(T), count, 1, count);
+        k.scale(data, 0, sizeof(T), &factor, 0, sizeof(T), data, 0, sizeof(T), 1, count, 1, 1);
     }
 }
 
@@ -605,7 +612,7 @@ void NormalizeAndPack(const Context &  c,
     const int64_t sc = CeilDiv(c.sequence, k.kb), ab = k.mb * k.kb * element;
     Scale(k, scores, static_cast<T>(c.attributes.qk_scale), rows * c.sequence);
     AddScoreMasks(c, inputs, scores, b, h, q, rows);
-    k.softmax(scores, 0, stride, scores, 0, stride, rows, c.sequence, scratch);
+    k.softmax(scores, 0, { stride, element }, scores, 0, { stride, element }, rows, c.sequence, scratch);
     k.pack_a(scores, 0, { stride, element }, packed, 0, { sc * ab, ab }, { rows, c.sequence },
              { CeilDiv(rows, k.mb), sc, k.mb, k.kb }, pad);
 }
@@ -861,7 +868,7 @@ void RunFlashSlices(const Context &   c,
                         }
                     }
                     k.pv_acc(p_packed_sub, { kc_cur * ab, ab }, v_tile, { kc_cur * bb, bb }, o_sub,
-                             { dn * k.acc_tile_bytes, k.acc_tile_bytes }, sub_rows, Dv, kc_cur, first_block);
+                             { dn * k.acc_tile_bytes, k.acc_tile_bytes }, sub_rows, Dv, valid_k, first_block);
                 }
             }
         }
@@ -1064,7 +1071,7 @@ CooperativePlan PlanCooperative(const Context & c, int64_t workers, size_t capac
             (stage_q &&
              !AddRegion(capacity, &qk, &plan.staged_q, { uint64_t(rows), uint64_t(c.qk_dimension), element })) ||
             !AddRegion(capacity, &pv, &unused, { uint64_t(blocks), mb, uint64_t(c.sequence), element }) ||
-            !AddRegion(capacity, &pv, &plan.softmax, { uint64_t(c.sequence) + 8, sizeof(float) })) {
+            !AddSoftmaxRegion(capacity, &pv, &plan.softmax, c.sequence)) {
             continue;
         }
         pv = std::max(pv, panel);

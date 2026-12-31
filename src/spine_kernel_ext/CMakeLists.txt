@@ -103,6 +103,7 @@ set_target_properties(
                             SOVERSION ${SPACEMIT_EP_SOVERSION})
 set_target_properties(${TARGET_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN"
                                                 BUILD_WITH_INSTALL_RPATH ON)
+spine_check_riscv_kernel_links(${TARGET_NAME})
 spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
@@ -110,8 +111,7 @@ if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
                              PRIVATE SPINE_KERNEL_ARTIFACTS_HAS_RVV=1)
 endif()
 if(SPINE_KERNEL_ENABLE_IME1 AND SPINE_COMPILER_SUPPORT_RISCV_SPACEMIT_IME1)
-  target_sources(${TARGET_NAME} PRIVATE src/ime1/spe_mv.cc
-                                        src/ime1/spe_dense_kchunk_i8.cc)
+  target_sources(${TARGET_NAME} PRIVATE src/ime1/spe_mv.cc)
   target_compile_definitions(${TARGET_NAME}
                              PRIVATE SPINE_KERNEL_ARTIFACTS_HAS_IME1=1)
 endif()

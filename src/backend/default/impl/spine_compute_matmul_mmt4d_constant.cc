@@ -474,7 +474,7 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                         b_stride = b_row_local;
                     }
                     kchunk_.mmt4d_acc(a_ptr, { a_stride, packed_.a_block }, b_ptr, { b_stride, packed_.b_block },
-                                      acc_buf, acc_stride, rows, cols, kc_local, k_begin == 0);
+                                      acc_buf, acc_stride, rows, cols, k_valid, k_begin == 0);
                 }
                 auto                         ep       = epilogue_.Bind(inputs, ni, config_.nb, metadata);
                 const int64_t                elem_idx = mi * packed_.n + ni;
@@ -622,11 +622,11 @@ class SpineMatmulMmt4dConstantDispatch final : public ComputeDispatch {
                                 if (stage_in_tcm) {
                                     kchunk_.mmt4d_acc(a_ptr, { a_stride, packed_.a_block }, b_ptr,
                                                       { b_stride, packed_.b_block }, acc_tcm, local_acc_str, rows, cols,
-                                                      kc_local, k_begin == range.k_begin);
+                                                      k_valid, k_begin == range.k_begin);
                                 } else {
                                     kchunk_.mmt4d_acc(a_ptr, { a_stride, packed_.a_block }, b_ptr,
                                                       { b_stride, packed_.b_block }, cur_partials + partial_offset,
-                                                      macro_acc_stride, rows, cols, kc_local, k_begin == range.k_begin);
+                                                      macro_acc_stride, rows, cols, k_valid, k_begin == range.k_begin);
                                 }
                             }
                             if (stage_in_tcm) {

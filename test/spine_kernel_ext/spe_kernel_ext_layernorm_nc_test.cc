@@ -8,14 +8,14 @@
 #include <type_traits>
 #include <vector>
 
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 
 namespace {
 
 template <typename T, typename Check> void WithKernels(Check check) {
-    check(mlir::speir::spekernel_ext::scalar::spe_layernorm_nc<T>);
+    check(mlir::speir::spekernel::scalar::spe_layernorm_nc<T>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-    check(mlir::speir::spekernel_ext::rvv::spe_layernorm_nc<T>);
+    check(mlir::speir::spekernel::rvv::spe_layernorm_nc<T>);
 #endif
 }
 

@@ -12,6 +12,7 @@
 #include "spe_kernel_ext_utils.h"
 
 namespace spacemit::operator_impl {
+namespace sk        = mlir::speir::spekernel;
 namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
 
@@ -25,23 +26,23 @@ template <typename T, bool average>
 using WindowKernel = std::conditional_t<
     average,
     std::conditional_t<std::is_same_v<T, int8_t>,
-                       decltype(&ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 2, 2, 1, 1, kPlainAverage>),
-                       decltype(&ext::scalar::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, kPlainAverage>)>,
-    decltype(&ext::scalar::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>)>;
+                       decltype(&sk::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 2, 2, 1, 1, kPlainAverage>),
+                       decltype(&sk::scalar::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, kPlainAverage>)>,
+    decltype(&sk::scalar::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>)>;
 
 template <typename T, bool average, int NB, int K, int S, int Dil>
 WindowKernel<T, average> SelectKernel(artifacts::SpeKernelArch arch) {
-#ifdef __riscv_v
+#ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     // The floating k3s2 average artifact is scalar-only. Do not reference an
     // unexported RVV instantiation even when this compilation targets RVV.
     if constexpr (!(average && !std::is_same_v<T, int8_t> && K == 3 && S == 2)) {
         if (arch == artifacts::SpeKernelArch::kRvv) {
             if constexpr (average && std::is_same_v<T, int8_t>) {
-                return ext::rvv::spe_pool2d_avg_quantize_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
+                return sk::rvv::spe_pool2d_avg_quantize_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
             } else if constexpr (average) {
-                return ext::rvv::spe_pool2d_avg_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
+                return sk::rvv::spe_pool2d_avg_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
             } else {
-                return ext::rvv::spe_pool2d_max_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
+                return sk::rvv::spe_pool2d_max_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
             }
         }
     }
@@ -50,11 +51,11 @@ WindowKernel<T, average> SelectKernel(artifacts::SpeKernelArch arch) {
         SPINE_THROW_INVALID_ARGUMENT("pool row-table artifact unavailable");
     }
     if constexpr (average && std::is_same_v<T, int8_t>) {
-        return ext::scalar::spe_pool2d_avg_quantize_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
+        return sk::scalar::spe_pool2d_avg_quantize_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
     } else if constexpr (average) {
-        return ext::scalar::spe_pool2d_avg_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
+        return sk::scalar::spe_pool2d_avg_nc<T, NB, K, K, S, S, Dil, Dil, kPlainAverage>;
     } else {
-        return ext::scalar::spe_pool2d_max_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
+        return sk::scalar::spe_pool2d_max_nc<T, NB, K, K, S, S, Dil, Dil, EPILOGUE_TYPE_NONE>;
     }
 }
 

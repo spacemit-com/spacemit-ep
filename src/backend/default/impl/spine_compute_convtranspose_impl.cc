@@ -6,12 +6,11 @@
 #include "backend/default/operator_item.h"
 #include "paddle/common/conv_transpose_geometry.h"
 #include "spe_kernel_artifacts.h"
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 
 namespace spacemit::operator_impl {
 namespace {
 namespace sk        = mlir::speir::spekernel;
-namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
 using detail::Add;
 using detail::Align;
@@ -25,9 +24,9 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
     static constexpr bool kRequantize = std::is_same_v<Output, int8_t>;
     using Col                         = std::conditional_t<kInteger, int32_t, T>;
     using Acc                         = std::conditional_t<kInteger, int32_t, float>;
-    using Col2im                      = decltype(&ext::scalar::spe_col2im_2d_nc_common<Col, Acc>);
-    using Finalize                    = decltype(&ext::scalar::spe_conv2d_transpose_finalize<T>);
-    using Quantize                    = decltype(&ext::scalar::spe_conv2d_transpose_finalize_quantize);
+    using Col2im                      = decltype(&sk::scalar::spe_col2im_2d_nc_common<Col, Acc>);
+    using Finalize                    = decltype(&sk::scalar::spe_conv2d_transpose_finalize<T>);
+    using Quantize                    = decltype(&sk::scalar::spe_conv2d_transpose_finalize_quantize);
 
   public:
     ConvTransposeDispatch(const OperatorItem &                 item,
@@ -120,26 +119,26 @@ template <typename T, typename Output = T> class ConvTransposeDispatch final : p
         const auto acc_dtype =
             static_cast<int>(kInteger ? artifacts::SpeKernelDType::kInt32 : artifacts::SpeKernelDType::kFloat32);
         const auto col_ns = artifacts::SelectSpeCol2im2dNcCommonNs(options.arch, col_dtype, acc_dtype);
-        col2im_           = ext::scalar::spe_col2im_2d_nc_common<Col, Acc>;
+        col2im_           = sk::scalar::spe_col2im_2d_nc_common<Col, Acc>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if (col_ns.arch == artifacts::SpeKernelArch::kRvv) {
-            col2im_ = ext::rvv::spe_col2im_2d_nc_common<Col, Acc>;
+            col2im_ = sk::rvv::spe_col2im_2d_nc_common<Col, Acc>;
         }
 #endif
         if constexpr (kRequantize) {
             const auto ns = artifacts::SelectSpeConv2dTransposeFinalizeQuantizeNs(options.arch);
-            quantize_     = ext::scalar::spe_conv2d_transpose_finalize_quantize;
+            quantize_     = sk::scalar::spe_conv2d_transpose_finalize_quantize;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                quantize_ = ext::rvv::spe_conv2d_transpose_finalize_quantize;
+                quantize_ = sk::rvv::spe_conv2d_transpose_finalize_quantize;
             }
 #endif
         } else if constexpr (!kInteger) {
             const auto ns = artifacts::SelectSpeConv2dTransposeFinalizeNs(options.arch, col_dtype);
-            finalize_     = ext::scalar::spe_conv2d_transpose_finalize<T>;
+            finalize_     = sk::scalar::spe_conv2d_transpose_finalize<T>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                finalize_ = ext::rvv::spe_conv2d_transpose_finalize<T>;
+                finalize_ = sk::rvv::spe_conv2d_transpose_finalize<T>;
             }
 #endif
         }

@@ -6,12 +6,6 @@
 
 namespace spacemit::operator_impl {
 namespace {
-namespace sk = mlir::speir::spekernel;
-#ifdef __riscv_v
-using sk::rvv::spe_fill_n;
-#else
-using sk::scalar::spe_fill_n;
-#endif
 
 class SpinePreparationDispatch final : public ComputeDispatch {
   public:

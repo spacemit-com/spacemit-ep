@@ -423,7 +423,7 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                                 }
                                 kchunk_.direct_acc(a_buf, { detail::Multiply(mc_r, a_mc), a_mc, a_block }, w_ptr,
                                                    { w_stride, kw_b, kw_b, b_block_ }, acc_buf,
-                                                   { 0, acc_stride[0], acc_stride[1] }, 1, out_r, nt, kc_local,
+                                                   { 0, acc_stride[0], acc_stride[1] }, 1, out_r, nt, ic_valid,
                                                    ic_begin == 0);
                             }
                             kchunk_.finalize(acc_buf, acc_stride, 0, 1, nullptr, { 0, 0 },
@@ -538,13 +538,13 @@ class SpineConv1dDirectDispatch final : public ComputeDispatch {
                                         kchunk_.direct_acc(a_buf, { detail::Multiply(mc_local, a_mc), a_mc, a_block },
                                                            w_ptr, { w_stride, kw_b, kw_b, b_block_ }, acc_tcm,
                                                            { 0, local_acc_str[0], local_acc_str[1] }, 1, mt, nt,
-                                                           kc_local, ic_begin == range.k_begin);
+                                                           ic_valid, ic_begin == range.k_begin);
                                     } else {
                                         kchunk_.direct_acc(a_buf, { detail::Multiply(mc_local, a_mc), a_mc, a_block },
                                                            w_ptr, { w_stride, kw_b, kw_b, b_block_ },
                                                            cur_partials + partial_off,
                                                            { 0, macro_acc_stride[0], macro_acc_stride[1] }, 1, mt, nt,
-                                                           kc_local, ic_begin == range.k_begin);
+                                                           ic_valid, ic_begin == range.k_begin);
                                     }
                                 }
                                 if (stage_in_tcm) {
