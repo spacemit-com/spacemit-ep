@@ -11,6 +11,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/grid_sample_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/rotary_embedding_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
@@ -279,6 +280,18 @@ Types DeformConv(const std::string & name, const Inputs & inputs, const Attrs & 
 
 Types GridSample(const std::string &, const Inputs & inputs, const Attrs & attrs, Attrs *) {
     return ValidatedResult(inputs, attrs, ValidateGridSample);
+}
+
+Types PatchEmbed(const std::string & name, const Inputs & inputs, const Attrs & attrs, Attrs *) {
+    auto * ctx = ::pir::IrContext::Instance();
+    std::vector<::pir::Type> types;
+    types.reserve(inputs.size());
+    for (const auto & v : inputs) {
+        types.push_back(v ? v.type() : ::pir::Type{});
+    }
+    const auto schema = name == "pd_op.patch_embed_mmt4d" ? ValidatePatchEmbedMmt4d(types, attrs, false) :
+                                                            ValidatePatchEmbed(types, attrs, false);
+    return { ::pir::DenseTensorType::get(ctx, schema.out_dtype, ::common::make_ddim(schema.out_dims)) };
 }
 
 Types RotaryEmbedding(const std::string &, const Inputs & inputs, const Attrs & attrs, Attrs *) {

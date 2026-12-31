@@ -332,6 +332,10 @@ class ConvAddFusionPass final : public ::pir::Pass {
             }
         }
         for (auto * add : adds) {
+            if (TryFusePatchEmbedAdd(add, 0, block, outputs, shape_analysis) ||
+                TryFusePatchEmbedAdd(add, 1, block, outputs, shape_analysis)) {
+                continue;
+            }
             if (!TryFuse(add, 0, block, outputs, context, constants, shape_analysis)) {
                 TryFuse(add, 1, block, outputs, context, constants, shape_analysis);
             }
@@ -339,6 +343,114 @@ class ConvAddFusionPass final : public ::pir::Pass {
     }
 
   private:
+    bool TryFusePatchEmbedAdd(::pir::Operation *                       add,
+                              size_t                                   side,
+                              ::pir::Block &                           block,
+                              std::vector<::pir::Value> &              outputs,
+                              const ::pir::ShapeConstraintIRAnalysis * shape_analysis) const {
+        if (add->num_results() != 1 || add->num_operands() < 2 || add->HasAttribute("activation") ||
+            add->HasAttribute("fused_activation")) {
+            return false;
+        }
+        const auto add_prec = add->attribute<::pir::StrAttribute>("precision");
+        if (add_prec && add_prec.AsString() != "float") {
+            return false;
+        }
+        for (uint32_t i = 2; i < add->num_operands(); ++i) {
+            if (add->operand_source(i)) {
+                return false;
+            }
+        }
+        const auto result   = add->operand_source(side);
+        const auto residual = add->operand_source(1 - side);
+        auto *     producer = result ? result.defining_op() : nullptr;
+        if (!producer || producer->name() != "pd_op.patch_embed_mmt4d" || !residual || result.use_count() != 1 ||
+            std::find(outputs.begin(), outputs.end(), result) != outputs.end()) {
+            return false;
+        }
+        const auto        has_res    = producer->attribute<::pir::BoolAttribute>("has_residual");
+        const auto        prec       = producer->attribute<::pir::StrAttribute>("precision");
+        const std::string prec_str   = prec ? prec.AsString() : "float";
+        const bool        is_int8    = (prec_str == "int8");
+        if ((has_res && has_res.data()) || (prec_str != "float" && !is_int8)) {
+            return false;
+        }
+        const auto dtype = ::pir::ValueDtype(add->result(0));
+        if ((!dtype.isa<::pir::Float16Type>() && !dtype.isa<::pir::Float32Type>()) ||
+            ::pir::ValueDtype(result) != dtype || ::pir::ValueDtype(residual) != dtype) {
+            return false;
+        }
+        if (!HasProvenEqualShape(result, residual, add->result(0), 2, 4, shape_analysis)) {
+            return false;
+        }
+        const int64_t mb         = ::pir::IntAttr(producer, "mb");
+        const int64_t nb         = ::pir::IntAttr(producer, "nb");
+        const int64_t kb         = ::pir::IntAttr(producer, "kb");
+        const bool    perm_inner = producer->attribute<::pir::BoolAttribute>("perm_inner") &&
+                                producer->attribute<::pir::BoolAttribute>("perm_inner").data();
+        const int64_t epilogue = ::pir::IntAttr(producer, "epilogue");
+        const int     out_kind = static_cast<int>(dtype.isa<::pir::Float16Type>() ? backends::SpeKernelDType::kFloat16 :
+                                                                                    backends::SpeKernelDType::kFloat32);
+        const int     in_kind  = is_int8 ? static_cast<int>(backends::SpeKernelDType::kInt8) : out_kind;
+        if (!backends::SupportsSpeMmt4dAdd(caps_.KernelTarget(), in_kind, out_kind, mb, nb, kb, perm_inner, epilogue)) {
+            return false;
+        }
+
+        auto * ctx      = add->ir_context();
+        auto   operands = producer->operands_source();
+        if (operands.size() != 10U) {
+            return false;
+        }
+        operands[4] = residual;
+        const auto read_int_vec = [&](const char * key) {
+            std::vector<int64_t> out;
+            if (const auto arr = producer->attribute<::pir::ArrayAttribute>(key)) {
+                out.reserve(arr.size());
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (const auto v = arr.at(i).dyn_cast<::pir::Int64Attribute>()) {
+                        out.push_back(v.data());
+                    } else if (const auto v32 = arr.at(i).dyn_cast<::pir::Int32Attribute>()) {
+                        out.push_back(v32.data());
+                    }
+                }
+            }
+            return out;
+        };
+        const auto read_float_vec = [&](const char * key) {
+            std::vector<float> out;
+            if (const auto arr = producer->attribute<::pir::ArrayAttribute>(key)) {
+                out.reserve(arr.size());
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (const auto f = arr.at(i).dyn_cast<::pir::FloatAttribute>()) {
+                        out.push_back(f.data());
+                    } else if (const auto d = arr.at(i).dyn_cast<::pir::DoubleAttribute>()) {
+                        out.push_back(static_cast<float>(d.data()));
+                    }
+                }
+            }
+            return out;
+        };
+        const auto read_str = [&](const char * key, const std::string & def) {
+            const auto s = producer->attribute<::pir::StrAttribute>(key);
+            return s ? s.AsString() : def;
+        };
+        ::phi::DataType out_phi_dtype = ::phi::DataType::UNDEFINED;
+        if (const auto od = producer->attribute<::paddle::dialect::DataTypeAttribute>("out_dtype")) {
+            out_phi_dtype = od.data();
+        }
+        ::pir::Builder builder(ctx, &block);
+        builder.set_insertion_point(add);
+        auto fused = builder.Build<::paddle::dialect::PatchEmbedMmt4dOp>(
+            operands[0], operands[1], operands[2], operands[3], operands[4], operands[5], operands[6], operands[7],
+            operands[8], operands[9], read_int_vec("logical_weight_shape"), read_int_vec("merge_factors"),
+            read_str("data_format", "NHWC"), read_str("output_format", "NLC"), mb, nb, kb, perm_inner, epilogue,
+            prec_str, /*has_residual=*/true, read_float_vec("norm_scale"), read_float_vec("norm_bias"), out_phi_dtype);
+        ::pir::CopySourceProvenance(add->result(0), fused.result(0));
+        ::pir::ReplaceValueAndOutputs(add->result(0), fused.result(0), &outputs);
+        add->Erase();
+        producer->Erase();
+        return true;
+    }
     bool TryFuse(::pir::Operation *                       add,
                  size_t                                   side,
                  ::pir::Block &                           block,

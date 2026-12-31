@@ -243,11 +243,11 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
     PADDLE_ENFORCE_GE(op->num_operands(), 2U,
                       ::common::errors::InvalidArgument("mmt4d op requires at least input and filter operands"));
 
-    // The mmt4d kernel is typed by A == B, so the input and filter share one
-    // dtype; output storage also selects the available DEQUANT contract.
-    // `filter` is not read separately because mixed A/B dtypes are unsupported.
-    const ::pir::Value input        = op->operand_source(0);
-    const auto         input_tensor = input.type().dyn_cast<::pir::DenseTensorType>();
+    // The mmt4d kernel is typed by A == B. For patch_embed the raw input may
+    // carry UINT8 or FP32 while the projection weight defines the compute dtype.
+    const bool         is_patch_embed = op->name() == "pd_op.patch_embed";
+    const ::pir::Value input          = is_patch_embed ? op->operand_source(1) : op->operand_source(0);
+    const auto         input_tensor   = input.type().dyn_cast<::pir::DenseTensorType>();
     PADDLE_ENFORCE_EQ(static_cast<bool>(input_tensor), true,
                       ::common::errors::InvalidArgument("mmt4d input must be a dense tensor"));
     const ::pir::Type dtype     = input_tensor.dtype();
@@ -281,9 +281,9 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
         }
         tile.hp_epilogue = channels > 0 && channels <= kHpMaxInputChannels &&
                            (!dtype.isa<::pir::Int8Type>() || int8_hp_scale_safe);
-    } else if (op->name() == "pd_op.matmul" && dtype.isa<::pir::Int8Type>()) {
+    } else if ((op->name() == "pd_op.matmul" || is_patch_embed) && dtype.isa<::pir::Int8Type>()) {
         // The proof includes constant RHS and the output-specific scale bounds.
-        // MatMul uses logical K in the scale proof, not Conv's IC threshold.
+        // MatMul and PatchEmbed use logical K in the scale proof, not Conv's IC threshold.
         tile.hp_epilogue = int8_hp_scale_safe;
     }
     // Precision policy participates in blocking selection; changing only the
@@ -350,7 +350,11 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, pir::Operation *
             dtype.isa<::pir::Int8Type>() ?
                 (tile.hp_epilogue ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT) :
                 (tile.hp_epilogue ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP : EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
-        return SupportsMatrixTile(caps, tile, input_kind, output_kind, op->name() == "pd_op.matmul", expanded, epilogue);
+        const bool use_matmul_pack =
+            op->name() == "pd_op.matmul" ||
+            (is_patch_embed && op->attribute<::pir::StrAttribute>("data_format") &&
+             op->attribute<::pir::StrAttribute>("data_format").AsString() == "NCHW");
+        return SupportsMatrixTile(caps, tile, input_kind, output_kind, use_matmul_pack, expanded, epilogue);
     };
     if (available()) return tile;
     if (tile.hp_epilogue) {

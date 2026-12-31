@@ -22,6 +22,7 @@
 #include "paddle/common/conv_transpose_quantization.h"
 #include "paddle/common/ddim.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_type.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/fusion_pass_utils.h"
@@ -604,6 +605,7 @@ class OpSpecializationPass : public ::pir::Pass {
         std::vector<::pir::Operation *> conv_ops;
         std::vector<::pir::Operation *> conv_transpose_ops;
         std::vector<::pir::Operation *> deform_ops;
+        std::vector<::pir::Operation *> patch_embed_ops;
         std::vector<::pir::Operation *> matmul_ops;
         std::vector<::pir::Operation *> pool_ops;
         std::vector<::pir::Operation *> transpose_ops;
@@ -627,6 +629,8 @@ class OpSpecializationPass : public ::pir::Pass {
             } else if (name == "pd_op.deform_conv2d" &&
                        policy_.deform_conv2d != OpSpecializationPolicy::DeformConvPlan::kDisabled) {
                 deform_ops.push_back(&sub);
+            } else if (name == "pd_op.patch_embed" && policy_.patch_embed) {
+                patch_embed_ops.push_back(&sub);
             } else if (IsConvTranspose(&sub)) {
                 conv_transpose_ops.push_back(&sub);
             } else if (sub.isa<MatmulOp>()) {
@@ -714,6 +718,9 @@ class OpSpecializationPass : public ::pir::Pass {
         for (auto * conv : deform_ops) {
             RewriteDeformConv2d(builder, conv, outputs);
         }
+        for (auto * pe : patch_embed_ops) {
+            RewritePatchEmbed(builder, pe, outputs);
+        }
         for (auto * conv : conv_transpose_ops) {
             RewriteConvTranspose(builder, conv, outputs);
         }
@@ -747,7 +754,8 @@ class OpSpecializationPass : public ::pir::Pass {
     };
 
     bool ProveInt8HpScaleSafety(::pir::Operation * op) {
-        if (ReadStrOrDefault(op, "precision", "float") != "int8" || op->num_operands() != 9 ||
+        const bool is_patch_embed = op->name() == "pd_op.patch_embed";
+        if (ReadStrOrDefault(op, "precision", "float") != "int8" || op->num_operands() != 9U ||
             !::pir::GraphTensors(*this)) { return false; }
         const auto shape = ValueShape(op->operand_source(1));
         auto & context = *::pir::GraphTensors(*this);
@@ -755,7 +763,10 @@ class OpSpecializationPass : public ::pir::Pass {
         const bool dequant = output.isa<::pir::Float32Type>() || output.isa<::pir::Float16Type>();
         if (dequant && (op->operand_source(7) || op->operand_source(8))) return false;
         int64_t logical_k = 1, channels = 0;
-        if (IsConv(op)) {
+        if (IsConv(op) || is_patch_embed) {
+            if (is_patch_embed && (shape.size() != 4 || ReadIntOrDefault(op, "temporal_repeat", 1) != 1)) {
+                return false;
+            }
             if (shape.size() < 3 || shape.size() > 5 || shape[0] <= 0) { return false; }
             channels = shape[0];
             for (size_t axis = 1; axis < shape.size(); ++axis) {
@@ -843,7 +854,9 @@ class OpSpecializationPass : public ::pir::Pass {
         // reselected because the ordinary epilogue also changes blocking.
         const auto candidate = hlir::framework::DecideInnerTileMMT4D(
             caps_, op, algorithm, true, disable_float16_epilogue_);
-        if (candidate.hp_epilogue && ::pir::ValueDtype(op->operand_source(0)).isa<::pir::Int8Type>() &&
+        const ::pir::Value compute_val =
+            op->name() == "pd_op.patch_embed" ? op->operand_source(1) : op->operand_source(0);
+        if (candidate.hp_epilogue && ::pir::ValueDtype(compute_val).isa<::pir::Int8Type>() &&
             !ProveInt8HpScaleSafety(op)) {
             return hlir::framework::DecideInnerTileMMT4D(caps_, op, algorithm, false, disable_float16_epilogue_);
         }
@@ -909,6 +922,7 @@ class OpSpecializationPass : public ::pir::Pass {
                 builder, 0.0, { pad_elements }, op->operand_source(0).type().dyn_cast<DenseTensorType>().dtype());
             return prepared;
         }
+        const bool is_patch_embed = op->name() == "pd_op.patch_embed";
         PADDLE_ENFORCE_EQ(op->num_operands(), 9U,
                           ::common::errors::InvalidArgument("int8 dense operation requires nine operands"));
         PADDLE_ENFORCE_EQ(::pir::GraphTensors(*this) != nullptr, true,
@@ -949,6 +963,15 @@ class OpSpecializationPass : public ::pir::Pass {
                           ::common::errors::InvalidArgument("int8 specialization requires an initializer weight"));
         for (int slot : { 0, 1, 4, 6, 8 }) {
             if (dequant && slot == 8) continue;
+            if (is_patch_embed && slot == 0) {
+                const auto type = op->operand_source(slot).type().dyn_cast<DenseTensorType>();
+                PADDLE_ENFORCE_EQ(static_cast<bool>(type) &&
+                                      (type.dtype().isa<::pir::Int8Type>() || type.dtype().isa<::pir::Float32Type>() ||
+                                       type.dtype().isa<::pir::Float16Type>()),
+                                  true,
+                                  ::common::errors::InvalidArgument("int8 patch_embed x must have i8, f32 or f16 dtype"));
+                continue;
+            }
             const auto type = op->operand_source(slot).type().dyn_cast<DenseTensorType>();
             PADDLE_ENFORCE_EQ(static_cast<bool>(type) && type.dtype().isa<::pir::Int8Type>(), true,
                               ::common::errors::InvalidArgument("int8 dense data and zero-points must have i8 dtype"));
@@ -1614,6 +1637,177 @@ class OpSpecializationPass : public ::pir::Pass {
         PreserveAlgorithmGeometry(conv, algorithm);
         ::pir::ReplaceValueAndOutputs(conv->result(0), algorithm->result(0), outputs);
         conv->Erase();
+    }
+
+    void RewritePatchEmbed(::pir::Builder & builder, ::pir::Operation * op, std::vector<::pir::Value> * outputs) {
+        auto * ctx = builder.ir_context();
+        std::vector<::pir::Type> in_types;
+        in_types.reserve(op->num_operands());
+        for (uint32_t i = 0; i < op->num_operands(); ++i) {
+            const auto v = op->operand_source(i);
+            in_types.push_back(v ? v.type() : ::pir::Type{});
+        }
+        const auto schema = ::paddle::dialect::ValidatePatchEmbed(in_types, op->attributes(), /*require_static=*/false);
+        const std::string precision = ReadStrOrDefault(op, "precision", "float");
+        const bool        is_int8   = (precision == "int8");
+        PADDLE_ENFORCE_EQ(precision == "float" || is_int8, true,
+                          ::common::errors::Unimplemented("patch_embed specialization supports float and int8 only"));
+
+        builder.set_insertion_point(op);
+        const ::pir::Value x      = op->operand_source(0);
+        ::pir::Value       weight = op->operand_source(1);
+        const ::pir::Value bias   = op->num_operands() > 2 ? op->operand_source(2) : ::pir::Value{};
+
+        const auto merge_factors = ReadIntVecOrDefault(op, "merge_factors", {});
+        PADDLE_ENFORCE_LE(merge_factors.size() / 2, static_cast<size_t>(8),
+                          ::common::errors::Unimplemented("patch_embed merge_factors depth exceeds target limit (8)"));
+
+        // Fold static temporal_repeat > 1 float weight [Cout, C, T, Ph, Pw] -> [Cout, C, Ph, Pw]
+        // by summing along T in FP32 accumulation and checking target dtype finiteness.
+        const int64_t area = ::paddle::dialect::patch_embed_detail::CheckedMul(
+            schema.ph, schema.pw, "patch_embed: ", "patch area overflows");
+        const int64_t k = ::paddle::dialect::patch_embed_detail::CheckedMul(
+            schema.ic, area, "patch_embed: ", "patch reduction K overflows");
+        if (schema.temporal_repeat > 1) {
+            auto * constants = ::pir::GraphTensors(*this);
+            PADDLE_ENFORCE_EQ(constants != nullptr && constants->IsInitializer(weight), true,
+                              ::common::errors::InvalidArgument("patch_embed temporal_repeat > 1 requires initializer weight"));
+            const auto raw = constants->Find(weight);
+            PADDLE_ENFORCE_EQ(raw.has_value(), true,
+                              ::common::errors::InvalidArgument("patch_embed temporal_repeat > 1 requires weight payload"));
+            const bool    is_fp16    = schema.compute_dtype.isa<::pir::Float16Type>();
+            const size_t  elem_bytes = is_fp16 ? sizeof(_spe_fp16_) : sizeof(float);
+            const int64_t oc         = schema.oc;
+            const int64_t ic         = schema.ic;
+            const int64_t t_rep      = schema.temporal_repeat;
+            const int64_t out_elems_i64 = ::paddle::dialect::patch_embed_detail::CheckedMul(
+                oc, k, "patch_embed: ", "folded weight element count overflows");
+            const int64_t in_elems_i64 = ::paddle::dialect::patch_embed_detail::CheckedMul(
+                out_elems_i64, t_rep, "patch_embed: ", "OITHW weight element count overflows");
+            const int64_t in_bytes_i64 = ::paddle::dialect::patch_embed_detail::CheckedMul(
+                in_elems_i64, static_cast<int64_t>(elem_bytes), "patch_embed: ", "OITHW weight byte size overflows");
+            const size_t  out_elems = static_cast<size_t>(out_elems_i64);
+            PADDLE_ENFORCE_EQ(raw->size(), static_cast<size_t>(in_bytes_i64),
+                              ::common::errors::InvalidArgument("patch_embed OITHW payload size mismatch"));
+            std::vector<uint8_t> folded(out_elems * elem_bytes);
+            for (int64_t o = 0; o < oc; ++o) {
+                for (int64_t c = 0; c < ic; ++c) {
+                    for (int64_t a = 0; a < area; ++a) {
+                        float acc = 0.0f;
+                        for (int64_t t = 0; t < t_rep; ++t) {
+                            const size_t src_idx =
+                                static_cast<size_t>((((o * ic + c) * t_rep + t) * area) + a);
+                            if (is_fp16) {
+                                _spe_fp16_ h;
+                                std::memcpy(&h, raw->data() + src_idx * sizeof(h), sizeof(h));
+                                acc += static_cast<float>(h);
+                            } else {
+                                float f;
+                                std::memcpy(&f, raw->data() + src_idx * sizeof(f), sizeof(f));
+                                acc += f;
+                            }
+                        }
+                        const size_t dst_idx = static_cast<size_t>((o * ic + c) * area + a);
+                        if (is_fp16) {
+                            const _spe_fp16_ out_h = static_cast<_spe_fp16_>(acc);
+                            PADDLE_ENFORCE_EQ(std::isfinite(static_cast<float>(out_h)), true,
+                                              ::common::errors::InvalidArgument(
+                                                  "patch_embed temporal_repeat weight fold overflows FP16"));
+                            std::memcpy(folded.data() + dst_idx * sizeof(out_h), &out_h, sizeof(out_h));
+                        } else {
+                            PADDLE_ENFORCE_EQ(std::isfinite(acc), true,
+                                              ::common::errors::InvalidArgument(
+                                                  "patch_embed temporal_repeat weight fold overflows FP32"));
+                            std::memcpy(folded.data() + dst_idx * sizeof(acc), &acc, sizeof(acc));
+                        }
+                    }
+                }
+            }
+            const auto folded_type = DenseTensorType::get(
+                ctx, schema.compute_dtype, ::common::make_ddim({ oc, ic, schema.ph, schema.pw }));
+            weight = constants->RegisterConstant(*op->GetParent(), folded_type, std::move(folded),
+                                                 "patch_embed_folded_weight");
+        }
+
+        const auto tile = is_int8 ? SelectDenseTile(op, hlir::framework::Mmt4dAlgorithm::kStandard) :
+                                    hlir::framework::DecideInnerTileMMT4D(
+                                        caps_, op, hlir::framework::Mmt4dAlgorithm::kStandard,
+                                        /*int8_hp_scale_safe=*/false, /*disable_float16_epilogue=*/true);
+
+        const int64_t kc = (k - 1) / tile.kb + 1;
+        ::pir::Value  packed_weight;
+        if (schema.data_format == "NHWC") {
+            packed_weight =
+                builder.Build<Conv2dMmt4dPackWeightOp>(weight, tile.nb, tile.kb, tile.perm_inner, 0, 0, 1).result(0);
+        } else {
+            // NCHW keeps CHW K-order [ic, kh, kw] via reshape + matmul_mmt4d_pack_weight(transB=true).
+            auto w_2d = builder.Build<::paddle::dialect::ReshapeOp>(
+                weight, std::vector<int64_t>{ schema.oc, k }).result(0);
+            packed_weight =
+                builder.Build<MatmulMmt4dPackWeightOp>(w_2d, tile.nb, tile.kb, /*transB=*/true, tile.perm_inner).result(0);
+        }
+
+        ::pir::Value prepared_bias = CastBiasToF32(builder, bias);
+        if (!prepared_bias) {
+            prepared_bias = ::paddle::dialect::BuildAssignValue(
+                builder, 0.0, { schema.oc }, ::pir::Float32Type::get(ctx));
+        }
+        ::pir::Value pad;
+        ::pir::Value quant_scale;
+        ::pir::Value quant_correction;
+        ::pir::Value quant_out_zp;
+        ::pir::Value x_scale;
+        ::pir::Value x_zp;
+        int64_t      epilogue = DenseEpilogue(/*hp_bias=*/false, "float");
+
+        if (!is_int8) {
+            pad = ::paddle::dialect::BuildAssignValue(builder, 0.0, { kc * tile.kb }, schema.compute_dtype);
+        } else {
+            const auto prepared = PrepareQuantization(
+                builder, op, prepared_bias, {}, /*output_channel_axis=*/0, /*input_channels=*/k, packed_weight,
+                tile.perm_inner ? "nc_kc_kb_nb" : "nc_kc_nb_kb", tile.hp_epilogue);
+            prepared_bias    = prepared.bias;
+            pad              = prepared.pad;
+            quant_scale      = prepared.scale;
+            quant_correction = prepared.correction;
+            quant_out_zp     = prepared.out_zp;
+            epilogue         = DenseEpilogue(tile.hp_epilogue, "int8", schema.out_dtype);
+            if (!::pir::ValueDtype(x).isa<::pir::Int8Type>()) {
+                x_scale = op->operand_source(3);
+                x_zp    = op->operand_source(4);
+            }
+        }
+
+        const auto read_float_vec = [&](const char * key) {
+            std::vector<float> out;
+            if (const auto arr = op->attribute<::pir::ArrayAttribute>(key)) {
+                out.reserve(arr.size());
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (const auto f = arr.at(i).dyn_cast<::pir::FloatAttribute>()) {
+                        out.push_back(f.data());
+                    } else if (const auto d = arr.at(i).dyn_cast<::pir::DoubleAttribute>()) {
+                        out.push_back(static_cast<float>(d.data()));
+                    }
+                }
+            }
+            return out;
+        };
+        const auto      norm_scale    = read_float_vec("norm_scale");
+        const auto      norm_bias     = read_float_vec("norm_bias");
+        ::phi::DataType out_phi_dtype = ::phi::DataType::UNDEFINED;
+        if (const auto od = op->attribute("out_dtype")) {
+            if (const auto dta = od.dyn_cast<::paddle::dialect::DataTypeAttribute>()) {
+                out_phi_dtype = dta.data();
+            }
+        }
+        auto algorithm = builder.Build<::paddle::dialect::PatchEmbedMmt4dOp>(
+            x, packed_weight, prepared_bias, pad, ::pir::Value{}, quant_scale, quant_correction, quant_out_zp, x_scale,
+            x_zp, std::vector<int64_t>{ schema.oc, schema.ic, schema.ph, schema.pw }, merge_factors, schema.data_format,
+            schema.output_format, tile.mb, tile.nb, tile.kb, tile.perm_inner, epilogue, precision,
+            /*has_residual=*/false, norm_scale, norm_bias, out_phi_dtype);
+        ::pir::CopySourceProvenance(op->result(0), algorithm.result(0));
+        ::pir::ReplaceValueAndOutputs(op->result(0), algorithm.result(0), outputs);
+        op->Erase();
     }
 
     void RewriteDeformConv2d(::pir::Builder & builder, ::pir::Operation * conv, std::vector<::pir::Value> * outputs) {

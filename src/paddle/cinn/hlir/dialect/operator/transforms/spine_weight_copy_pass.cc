@@ -53,11 +53,16 @@ class WeightCopyPass : public ::pir::Pass {
     bool CanApplyOn(::pir::Operation * op) const override { return op->isa<::pir::ModuleOp>(); }
 
     void Run(::pir::Operation * op) override {
-        if (initializers_.empty()) {
+        auto * block = &op->dyn_cast<::pir::ModuleOp>().block();
+        std::unordered_set<::pir::Value> initializer_set(initializers_.begin(), initializers_.end());
+        if (const auto * tensors = ::pir::GraphTensors(*this)) {
+            for (auto value : tensors->Initializers()) {
+                initializer_set.insert(value);
+            }
+        }
+        if (initializer_set.empty()) {
             return;
         }
-        auto * block = &op->dyn_cast<::pir::ModuleOp>().block();
-        const std::unordered_set<::pir::Value> initializer_set(initializers_.begin(), initializers_.end());
 
         // Snapshot the block before mutating it so an inserted copy is never
         // revisited as a consumer.

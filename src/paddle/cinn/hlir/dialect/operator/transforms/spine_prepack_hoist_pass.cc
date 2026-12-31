@@ -125,6 +125,11 @@ class PrepackHoistPass : public ::pir::Pass {
         }
         FoldAssignValueViewParameters(*block, outputs);
         std::unordered_set<::pir::Value>       constants = initializer_set_;
+        if (const auto * tensors = ::pir::GraphTensors(*this)) {
+            for (auto value : tensors->Initializers()) {
+                constants.insert(value);
+            }
+        }
         std::unordered_set<::pir::Operation *> candidate_set;
         std::vector<::pir::Operation *>        candidates;
         for (auto & sub : *block) {

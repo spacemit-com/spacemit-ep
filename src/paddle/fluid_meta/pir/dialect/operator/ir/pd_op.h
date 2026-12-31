@@ -42,6 +42,7 @@ enum class PdAttributeKind {
   kIntArray,
   kInt32Array,
   kInt64Array,
+  kFloatArray,
   kScalarArray,
   kDataType,
   kPlace,
@@ -373,6 +374,35 @@ inline const PdOpSchema& GetPdOpSchema(std::string_view op_name) {
       {"mode", Kind::kString},
       {"pad_value_bits", Kind::kInt64},
     }},
+    {"pd_op.patch_embed", 9, {
+      {"patch_size", Kind::kInt64Array},
+      {"strides", Kind::kInt64Array},
+      {"merge_factors", Kind::kInt64Array},
+      {"temporal_repeat", Kind::kInt64},
+      {"data_format", Kind::kString},
+      {"weight_format", Kind::kString},
+      {"output_format", Kind::kString},
+      {"precision", Kind::kString},
+      {"norm_scale", Kind::kFloatArray},
+      {"norm_bias", Kind::kFloatArray},
+      {"out_dtype", Kind::kDataType},
+    }},
+    {"pd_op.patch_embed_mmt4d", 10, {
+      {"logical_weight_shape", Kind::kInt64Array},
+      {"merge_factors", Kind::kInt64Array},
+      {"data_format", Kind::kString},
+      {"output_format", Kind::kString},
+      {"mb", Kind::kInt64},
+      {"nb", Kind::kInt64},
+      {"kb", Kind::kInt64},
+      {"perm_inner", Kind::kBool},
+      {"epilogue", Kind::kInt64},
+      {"precision", Kind::kString},
+      {"has_residual", Kind::kBool},
+      {"norm_scale", Kind::kFloatArray},
+      {"norm_bias", Kind::kFloatArray},
+      {"out_dtype", Kind::kDataType},
+    }},
     {"pd_op.pow", 8, {{"precision", Kind::kString}}},
     {"pd_op.prelu", 8, {
       {"data_format", Kind::kString},
@@ -648,6 +678,19 @@ inline ::pir::Attribute MakePdAttribute(
     PdAttributeKind kind, const std::vector<int>& values) {
   std::vector<int64_t> int64_values(values.begin(), values.end());
   return MakePdAttribute(kind, int64_values);
+}
+
+inline ::pir::Attribute MakePdAttribute(
+    PdAttributeKind kind, const std::vector<float>& values) {
+  auto* ctx = ::pir::IrContext::Instance();
+  if (kind == PdAttributeKind::kFloatArray) {
+    std::vector<::pir::Attribute> attributes;
+    attributes.reserve(values.size());
+    for (const auto value : values)
+      attributes.push_back(::pir::FloatAttribute::get(ctx, value));
+    return ::pir::ArrayAttribute::get(ctx, std::move(attributes));
+  }
+  throw std::invalid_argument("float array value does not match PD attribute");
 }
 
 inline ::pir::Attribute MakePdAttribute(
@@ -1379,6 +1422,8 @@ PD_DEFINE_GENERIC_OP(DynamicQuantizeLinearOp, "dynamic_quantize_linear");
 PD_DEFINE_GENERIC_OP(LstmRecurrenceOp, "lstm_recurrence");
 PD_DEFINE_GENERIC_OP(GegluOp, "geglu");
 PD_DEFINE_GENERIC_OP(SwigluOp, "swiglu");
+PD_DEFINE_GENERIC_OP(PatchEmbedOp, "patch_embed");
+PD_DEFINE_GENERIC_OP(PatchEmbedMmt4dOp, "patch_embed_mmt4d");
 
 #undef PD_DEFINE_GENERIC_OP
 
@@ -1547,6 +1592,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DynamicQuantizeLinearOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LstmRecurrenceOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GegluOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::PatchEmbedOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::PatchEmbedMmt4dOp)
 
 #define SPACEMIT_PD_OP_LIST(X) \
   X(AccuracyCheckOp) \
@@ -1702,4 +1749,6 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(DynamicQuantizeLinearOp) \
   X(LstmRecurrenceOp) \
   X(GegluOp) \
-  X(SwigluOp)
+  X(SwigluOp) \
+  X(PatchEmbedOp) \
+  X(PatchEmbedMmt4dOp)

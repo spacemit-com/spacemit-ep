@@ -44,6 +44,7 @@ TYPE_TO_KIND = {
     "long": "kInt64",
     "int[]": "kInt32Array",
     "int64_t[]": "kInt64Array",
+    "float[]": "kFloatArray",
     "float": "kFloat",
     "double": "kDouble",
     "bool": "kBool",
@@ -232,6 +233,7 @@ enum class PdAttributeKind {
   kIntArray,
   kInt32Array,
   kInt64Array,
+  kFloatArray,
   kScalarArray,
   kDataType,
   kPlace,
@@ -382,6 +384,19 @@ inline ::pir::Attribute MakePdAttribute(
     PdAttributeKind kind, const std::vector<int>& values) {
   std::vector<int64_t> int64_values(values.begin(), values.end());
   return MakePdAttribute(kind, int64_values);
+}
+
+inline ::pir::Attribute MakePdAttribute(
+    PdAttributeKind kind, const std::vector<float>& values) {
+  auto* ctx = ::pir::IrContext::Instance();
+  if (kind == PdAttributeKind::kFloatArray) {
+    std::vector<::pir::Attribute> attributes;
+    attributes.reserve(values.size());
+    for (const auto value : values)
+      attributes.push_back(::pir::FloatAttribute::get(ctx, value));
+    return ::pir::ArrayAttribute::get(ctx, std::move(attributes));
+  }
+  throw std::invalid_argument("float array value does not match PD attribute");
 }
 
 inline ::pir::Attribute MakePdAttribute(

@@ -14,6 +14,8 @@
 
 #include "paddle/cinn/ir/utils/ir_compare.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/grid_sample_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/permute_expand_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/yolo_decode_utils.h"
@@ -36,6 +38,10 @@ constexpr OperatorCallSpec kOperators[] = {
     // feature and the fill value (the activation zero point).
     { "pd_op.permute_expand_single_axis", "mlir::speir::speoperator", "PermuteExpandSingleAxisForward",
      "PermuteExpandSingleAxisPrepare",                                                                                            4, 2, 2, 1, GroupExecutionKind::kWholeOperator },
+    // Target-specialized fused patch embedding (4 required + up to 6 optional
+    // non-null compacted descriptors).
+    { "pd_op.patch_embed_mmt4d",          "mlir::speir::speoperator", "PatchEmbedForward",              "PatchEmbedPrepare",
+      4, 4, 10, 1, GroupExecutionKind::kWholeOperator },
 };
 
 void Require(bool condition, const char * reason) {
@@ -49,7 +55,7 @@ void Require(bool condition, const char * reason) {
 // round-trip check, and vice versa.
 bool IsOperatorDType(DLDataType dtype) {
     using namespace ::spacemit::core::dtype;
-    return dtype == kFloat16 || dtype == kFloat32 || dtype == kInt8;
+    return dtype == kFloat16 || dtype == kFloat32 || dtype == kInt8 || dtype == kUInt8 || dtype == kInt32;
 }
 
 ir::Expr Call(const char *                      name,
@@ -164,22 +170,42 @@ std::string SerializeAttribute(const std::string & key, const ::pir::Attribute &
     if (auto text = value.dyn_cast<::pir::StrAttribute>()) {
         return key + "=" + text.AsString();
     }
-    // One-dimensional integer arrays (a padding list, a shape) are part of the
-    // same contract: comma-separated, so the `;` separator stays unambiguous.
-    if (auto array = value.dyn_cast<::pir::ArrayAttribute>()) {
-        std::string text = key + "=";
-        for (size_t i = 0; i < array.size(); ++i) {
-            auto element = array.at(i).dyn_cast<::pir::Int64Attribute>();
-            Require(static_cast<bool>(element),
-                    ("whole-operator attribute '" + key + "' array must hold int64 elements").c_str());
-            if (i) {
-                text += ",";
-            }
-            text += std::to_string(element.data());
-        }
-        return text;
+    if (auto dtype = value.dyn_cast<::paddle::dialect::DataTypeAttribute>()) {
+        return key + "=" + ::phi::DataTypeToString(dtype.data());
     }
-    Require(false, ("whole-operator attribute '" + key + "' must be float32, int64, bool, string or an int64 array").c_str());
+    // One-dimensional integer or finite float arrays are part of the same
+    // contract: comma-separated, so the `;` separator stays unambiguous.
+    if (auto array = value.dyn_cast<::pir::ArrayAttribute>()) {
+        std::ostringstream text;
+        text.imbue(std::locale::classic());
+        text << key << "=";
+        if (array.size() > 0 && array.at(0).isa<::pir::FloatAttribute>()) {
+            text << std::setprecision(std::numeric_limits<float>::max_digits10);
+            for (size_t i = 0; i < array.size(); ++i) {
+                auto element = array.at(i).dyn_cast<::pir::FloatAttribute>();
+                Require(static_cast<bool>(element) && std::isfinite(element.data()),
+                        ("whole-operator attribute '" + key + "' array must hold finite float32 elements").c_str());
+                if (i) {
+                    text << ",";
+                }
+                text << element.data();
+            }
+        } else {
+            for (size_t i = 0; i < array.size(); ++i) {
+                auto element = array.at(i).dyn_cast<::pir::Int64Attribute>();
+                Require(static_cast<bool>(element),
+                        ("whole-operator attribute '" + key + "' array must hold int64 or float32 elements").c_str());
+                if (i) {
+                    text << ",";
+                }
+                text << element.data();
+            }
+        }
+        return text.str();
+    }
+    Require(false,
+            ("whole-operator attribute '" + key + "' must be float32, int64, bool, string or an int64/float32 array")
+                .c_str());
     return std::string();
 }
 
@@ -235,32 +261,48 @@ void ValidateWholeOperator(const ::pir::Operation & op, bool require_static) {
                 op.num_operands() <= static_cast<uint32_t>(spec->max_input_count) &&
                 op.num_results() == static_cast<uint32_t>(spec->output_count),
             "invalid whole-operator PIR arity");
+    const bool               allow_optional_nulls = (op.name() == "pd_op.patch_embed_mmt4d");
     std::vector<::pir::Type> inputs;
     for (uint32_t i = 0; i < op.num_operands(); ++i) {
         const auto value = op.operand_source(i);
-        Require(static_cast<bool>(value), "whole-operator input is missing");
-        inputs.push_back(value.type());
+        if (!value) {
+            Require(allow_optional_nulls, "whole-operator input is missing");
+            inputs.push_back(::pir::Type{});
+        } else {
+            inputs.push_back(value.type());
+        }
     }
     // Semantic validation belongs beside the registry, before dispatch planning.
     std::vector<int64_t> shape;
+    ::pir::Type          expected_output_dtype;
     if (op.name() == "pd_op.grid_sample") {
-        shape = paddle::dialect::ValidateGridSample(inputs, op.attributes(), require_static);
+        shape                 = paddle::dialect::ValidateGridSample(inputs, op.attributes(), require_static);
+        expected_output_dtype = inputs[0].cast<::pir::DenseTensorType>().dtype();
     } else if (op.name() == "pd_op.rotary_embedding") {
-        shape = paddle::dialect::ValidateRotaryEmbedding(inputs, op.attributes(), require_static);
+        shape                 = paddle::dialect::ValidateRotaryEmbedding(inputs, op.attributes(), require_static);
+        expected_output_dtype = inputs[0].cast<::pir::DenseTensorType>().dtype();
     } else if (op.name() == "pd_op.attention") {
-        shape = paddle::dialect::ValidateAttention(inputs, op.attributes(), require_static);
+        shape                 = paddle::dialect::ValidateAttention(inputs, op.attributes(), require_static);
+        expected_output_dtype = inputs[0].cast<::pir::DenseTensorType>().dtype();
     } else if (op.name() == "pd_op.swin_attention") {
-        shape = paddle::dialect::ValidateSwinAttention(inputs, op.attributes(), require_static);
+        shape                 = paddle::dialect::ValidateSwinAttention(inputs, op.attributes(), require_static);
+        expected_output_dtype = inputs[0].cast<::pir::DenseTensorType>().dtype();
     } else if (op.name() == "pd_op.yolo_decode") {
-        shape = paddle::dialect::ValidateYoloDecode(inputs, op.attributes(), require_static);
+        shape                 = paddle::dialect::ValidateYoloDecode(inputs, op.attributes(), require_static);
+        expected_output_dtype = inputs[0].cast<::pir::DenseTensorType>().dtype();
     } else if (op.name() == "pd_op.permute_expand_single_axis") {
-        shape = paddle::dialect::ValidatePermuteExpandSingleAxis(inputs, op.attributes(), require_static);
+        shape                 = paddle::dialect::ValidatePermuteExpandSingleAxis(inputs, op.attributes(), require_static);
+        expected_output_dtype = inputs[0].cast<::pir::DenseTensorType>().dtype();
+    } else if (op.name() == "pd_op.patch_embed_mmt4d") {
+        const auto schema     = paddle::dialect::ValidatePatchEmbedMmt4d(inputs, op.attributes(), require_static);
+        shape                 = schema.out_dims;
+        expected_output_dtype = schema.out_dtype;
     } else {
         Require(false, "whole operator has no PIR validator");
     }
     const auto output = op.result(0).type().dyn_cast<::pir::DenseTensorType>();
     Require(output && output.dims().size() == static_cast<int>(shape.size()) &&
-                output.dtype() == inputs[0].cast<::pir::DenseTensorType>().dtype(),
+                output.dtype() == expected_output_dtype,
             "whole-operator result rank or dtype violates its schema");
     for (size_t i = 0; i < shape.size(); ++i)
         Require((!require_static && (output.dims()[i] < 0 || shape[i] < 0)) || output.dims()[i] == shape[i],
@@ -303,7 +345,8 @@ ir::Expr MakeTensorDescriptor(ir::Expr              base,
 }
 
 ir::Expr MakeTensorDescriptorFromView(const SpineBufferView & view, std::string local_name) {
-    Require(view.dtype == common::F16() || view.dtype == common::F32() || view.dtype == common::I8(),
+    Require(view.dtype == common::F16() || view.dtype == common::F32() || view.dtype == common::I8() ||
+                view.dtype == common::UI8() || view.dtype == common::I32(),
             "unsupported view dtype");
     Require(view.shape.size() == view.strides_elements.size(), "invalid bufferized view rank");
     std::vector<ir::Expr> shape;
@@ -320,6 +363,8 @@ ir::Expr MakeTensorDescriptorFromView(const SpineBufferView & view, std::string 
     }
     const auto dtype = view.dtype == common::F16() ? ::spacemit::core::dtype::kFloat16 :
                        view.dtype == common::I8()  ? ::spacemit::core::dtype::kInt8 :
+                       view.dtype == common::UI8() ? ::spacemit::core::dtype::kUInt8 :
+                       view.dtype == common::I32() ? ::spacemit::core::dtype::kInt32 :
                                                      ::spacemit::core::dtype::kFloat32;
     return MakeTensorDescriptor(ir::Expr(view.tensor), std::move(shape), std::move(strides), dtype,
                                 std::move(local_name));

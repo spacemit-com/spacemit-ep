@@ -1,6 +1,6 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **203 个 `pd_op.*`**。其中 **154** 个由 `ops.yaml` 生成，**44** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **209 个 `pd_op.*`**。其中 **155** 个由 `ops.yaml` 生成，**49** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过统一的 `ImportOpRule` 映射表驱动 6 阶段节点派发（`LookupPdOp` 直接复用同一张表作为唯一真相源，构建时校验名称非空、无重复登记及阶段组合合法性）：阶段 1 解析目标 `pd_op`（含按张量秩选择 Conv、ConvTranspose、局部 Pool、Resize 及按方向选择 BitShift）；阶段 2 执行通用与算子专用属性归一化；阶段 3 按 `OperandPolicy` 收集操作数；阶段 4 执行量化前准备或直接展开（`ConstantOfShape`、`Shape`、`Gather`、`GatherElements`、`DeformConv`、`YoloDecode`、`LSTM`/`DynamicQuantizeLSTM`）；阶段 5 统一补齐量化槽位并按 `ResultTypePolicy` 生成结果类型；阶段 6 执行后置规范化（静态 QDQ、`Softmax`/`LogSoftmax` 旧 opset、`Flatten`）或默认单 op 创建。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
@@ -209,6 +209,8 @@ PD 构造器将每个 `Tensor` 或 `Tensor[]` 参数计为一个常规输入。�
 | `pd_op.window_partition` | `x` → `out` | `window_size: int` | 将空间特征划分为大小为 `window_size` 的窗口。 |
 | `pd_op.window_reverse` | `x` → `out` | `window_size: int` | 把窗口张量恢复为连续空间特征。 |
 | `pd_op.yolo_decode` | `raw, projection, left_offset, right_offset, divisor, scale` → `out` | `classnum: int64_t`, `gridnum: int64_t = 4`, `data_format: str = "NCW"`, `out_format: str = "NCW"` | 融合分布式边框回归解码和分类结果。原始特征支持 NCW/NWC，结果为 NCW 的 `[N, gridnum + classnum, F]`。 |
+| `pd_op.patch_embed` | `x, weight, bias?, x_scale?, x_zp?, weight_scale?, weight_zp?, out_scale?, out_zp?` → `out` | `patch_size: int64_t[]`, `strides: int64_t[] = {}`, `merge_factors: int64_t[] = {}`, `temporal_repeat: int64_t = 1`, `data_format: str = "NHWC"`, `weight_format: str = "OIHW"`, `output_format: str = "NLC"`, `precision: str = "float"`, `norm_scale: float[] = {}`, `norm_bias: float[] = {}`, `out_dtype: DataType = DataType::UNDEFINED` | 语义级无重叠二维 Patch Embedding（视觉/声谱编码器入口）。支持 `NHWC`/`NCHW` 输入（浮点支持 `FP32`/`FP16`/`UINT8`，其中 `UINT8` 可选携带标量或按通道 `norm_scale`/`norm_bias` 仿射归一化系数，`FP32` 可在融合投影中转为 `FP16`；INT8 支持 `INT8`/`FP32`/`FP16` 输入与 `INT8` Requant 或 `FP16`/`FP32` Real-Output Dequant 输出）、`OIHW`/`OITHW` 权重（浮点 `temporal_repeat > 1` 表示沿时间维重复采样）、递归 Z-order/2D 合并重排 `merge_factors` 以及 `"NLC"`/`"LC"`/`"NHWC"` 输出。前端融合覆盖浮点与 INT8 Conv2d patchify（如 ViT、Swin）及合并重排 MatMul（如 MiniCPM、Qwen）。 [PatchEmbed 校验] |
+| `pd_op.patch_embed_mmt4d` | `x, packed_weight, bias, pad, residual?, quant_scale?, quant_correction?, quant_out_zp?, x_scale?, x_zp?` → `out` | `logical_weight_shape: int64_t[]`, `merge_factors: int64_t[] = {}`, `data_format: str = "NHWC"`, `output_format: str = "NLC"`, `mb, nb, kb: int64_t`, `perm_inner: bool = false`, `epilogue: int64_t = 0`, `precision: str = "float"`, `has_residual: bool = false`, `norm_scale: float[] = {}`, `norm_bias: float[] = {}`, `out_dtype: DataType = DataType::UNDEFINED` | `pd_op.patch_embed` 的目标专化形式。`logical_weight_shape = [Cout, C, Ph, Pw]` 作为通道与 patch 尺寸唯一真相源；`temporal_repeat > 1` 浮点权重在专化期沿时间轴折叠；`NHWC` 复用 `pd_op.conv2d_mmt4d_pack_weight`（HWC K 序），`NCHW` 复用 `reshape + pd_op.matmul_mmt4d_pack_weight(transB=true)`（CHW K 序）。PIR 保持 10 个固定位置槽位（`residual`=4、`quant_scale`=5、`quant_correction`=6、`quant_out_zp`=7、`x_scale`=8、`x_zp`=9）；`UINT8` 归一化系数通过 `norm_scale`/`norm_bias` 属性透传并在运行期直接以 RVV 向量 FMA 计算（FP16 路径允许 `<= 1 ULP`，FP16 缩放溢出/下溢时自动回退 FP32 FMA 再转 FP16）；INT8 复用 `PrepareQuantization` 同时支持普通 Requant/Dequant 与 K3 HP `32×32×16`（折叠 bias/scale 为 FP16），以及融合 `FP32/FP16 → INT8` 输入量化。运行期共享内核支持硬件 TCM 暂存、M×N 宏分块与 RVV 融合量化/归一化采集，复用 `spe_mmt4d_v2`/`spe_mmt4d_quantize_v2` 及残差变体。 [PatchEmbed 校验] [Default PatchEmbed 派发] |
 
 ### 导入和构造的实际表示
 
@@ -352,7 +354,7 @@ PIR 运行时的顶层模块、张量列表和 region 终结操作如下。 [PIR
 [生成器]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/gen_generic_op.py
 [PD 构图描述表]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h#L57
 [CINN 构图描述表]: ../src/paddle/cinn/hlir/dialect/operator/ir/cinn_op.h#L14
-[通用构造]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h#L1052
+[通用构造]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h#L1108
 [推断规则表]: ../src/paddle/fluid_meta/pir/dialect/operator/interface/infer_rule.cc
 [字面量读取]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h
 [初始化准备]: tile_compiler/frontend_canonicalization.md#preparation-and-runtime-consumers
@@ -367,6 +369,8 @@ PIR 运行时的顶层模块、张量列表和 region 终结操作如下。 [PIR
 [归一化校验]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h
 [注意力校验]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h
 [Default Attention 派发]: ../src/backend/default/impl/spine_compute_attention_impl.cc
+[PatchEmbed 校验]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/patch_embed_utils.h
+[Default PatchEmbed 派发]: ../src/backend/default/impl/spine_compute_patch_embed_impl.cc
 [Default 一元算子]: ../src/backend/default/impl/spine_unary_utils.h
 [Reshape 轴角色]: ../src/paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h#L26
 [量化操作数]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h

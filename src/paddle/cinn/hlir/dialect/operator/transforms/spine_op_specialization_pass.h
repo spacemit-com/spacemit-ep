@@ -23,6 +23,7 @@ struct OpSpecializationPolicy {
     bool fp32_conv_reduction{false};
     enum class DeformConvPlan { kDisabled, kNative, kFloat32 };
     DeformConvPlan deform_conv2d{DeformConvPlan::kDisabled};
+    bool patch_embed{false};
 
     struct Matmul {
         bool promote_vectors{false};

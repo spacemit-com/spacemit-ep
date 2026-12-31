@@ -1192,3 +1192,22 @@
   args: (Tensor x, Tensor gate)
   output: Tensor(out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: patch_embed
+  # Semantic non-overlapping 2D patch embedding (vision/spectrogram encoders).
+  # Operands follow the standard 9-slot dense QDQ convention; optional UINT8
+  # affine pixel normalization is carried via norm_scale / norm_bias attributes.
+  args: (Tensor x, Tensor weight, Tensor bias, Tensor x_scale, Tensor x_zp, Tensor weight_scale, Tensor weight_zp, Tensor out_scale, Tensor out_zp, int64_t[] patch_size, int64_t[] strides = {}, int64_t[] merge_factors = {}, int64_t temporal_repeat = 1, str data_format = "NHWC", str weight_format = "OIHW", str output_format = "NLC", str precision = "float", float[] norm_scale = {}, float[] norm_bias = {}, DataType out_dtype = DataType::UNDEFINED)
+  optional: bias, x_scale, x_zp, weight_scale, weight_zp, out_scale, out_zp
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: patch_embed_mmt4d
+  # Target-specialized patch embedding consuming pre-packed MMT4D weights and
+  # 10 fixed positional operands:
+  #   (x, packed_weight, bias, pad, residual?,
+  #    quant_scale?, quant_correction?, quant_out_zp?, x_scale?, x_zp?).
+  # logical_weight_shape = [Cout, C, Ph, Pw] is the single source of truth for
+  # channels and patch geometry.
+  args: (Tensor x, Tensor packed_weight, Tensor bias, Tensor pad, Tensor residual, Tensor quant_scale, Tensor quant_correction, Tensor quant_out_zp, Tensor x_scale, Tensor x_zp, int64_t[] logical_weight_shape, int64_t[] merge_factors = {}, str data_format = "NHWC", str output_format = "NLC", int64_t mb = 0, int64_t nb = 0, int64_t kb = 0, bool perm_inner = false, int64_t epilogue = 0, str precision = "float", bool has_residual = false, float[] norm_scale = {}, float[] norm_bias = {}, DataType out_dtype = DataType::UNDEFINED)
+  optional: residual, quant_scale, quant_correction, quant_out_zp, x_scale, x_zp
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface

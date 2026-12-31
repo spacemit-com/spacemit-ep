@@ -8,6 +8,7 @@ spine_add_executable(
   axis_role_analysis_test.cc
   conv_matmul_specialization_test.cc
   kernel_abi_test.cc
+  patch_embed_fusion_test.cc
   qdq_fusion_test.cc
   pattern_fusion_test.cc
   rotary_attention_fusion_test.cc

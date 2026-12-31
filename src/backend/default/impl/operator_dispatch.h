@@ -181,6 +181,10 @@ std::unique_ptr<ComputeDispatch> CreateDeformConvDispatch(const OperatorItem &,
                                                           const std::vector<SpineTensorInfo> &,
                                                           const SpineTensorInfo &,
                                                           const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreatePatchEmbedDispatch(const OperatorItem &,
+                                                          const std::vector<SpineTensorInfo> &,
+                                                          const SpineTensorInfo &,
+                                                          const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateConvMmt4dDispatch(const OperatorItem &,
                                                          const std::vector<SpineTensorInfo> &,
                                                          const SpineTensorInfo &,

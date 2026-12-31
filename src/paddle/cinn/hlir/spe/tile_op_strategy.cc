@@ -645,6 +645,7 @@ std::unordered_map<std::string_view, StridedWholeOutputFn> BuildStridedWholeOutp
     add("pd_op.swin_attention", &SupportsUnitInnerStrideOutput);
     add("pd_op.rotary_embedding", &SupportsUnitInnerStrideOutput);
     add("pd_op.yolo_decode", &SupportsStridedYoloDecodeOutput);
+    add("pd_op.patch_embed_mmt4d", &SupportsUnitInnerStrideOutput);
     return registry;
 }
 
@@ -895,6 +896,22 @@ bool AcceptsYoloDecodeSectionStorage(const ::pir::Operation &     /*op*/,
     return HasContiguousSuffix(shape, strides_elements, 1);
 }
 
+bool AcceptsPatchEmbedSectionStorage(const ::pir::Operation &     /*op*/,
+                                     uint32_t                     slot,
+                                     bool                         /*output*/,
+                                     const std::vector<int64_t> & shape,
+                                     const std::vector<int64_t> & strides_elements) {
+    if (slot == 0) {
+        return shape.size() == 4 && strides_elements.size() == 4 &&
+               HasNonOverlappingPositiveStrides(shape, strides_elements);
+    }
+    if (slot == 5) {
+        return shape.size() >= 2 && shape.size() <= 4 && strides_elements.size() == shape.size() &&
+               strides_elements.back() == 1 && HasNonOverlappingPositiveStrides(shape, strides_elements);
+    }
+    return HasContiguousSuffix(shape, strides_elements, 0);
+}
+
 bool AcceptsConvWithBinarySectionStorage(const ::pir::Operation &     /*op*/,
                                          uint32_t                     slot,
                                          bool                         /*output*/,
@@ -944,6 +961,7 @@ std::unordered_map<std::string_view, SectionStorageEntry> BuildSectionStorageReg
     add("pd_op.softmax", &AcceptsSoftmaxSectionStorage);
     add("pd_op.log_softmax", &AcceptsSoftmaxSectionStorage);
     add("pd_op.yolo_decode", &AcceptsYoloDecodeSectionStorage);
+    add("pd_op.patch_embed_mmt4d", &AcceptsPatchEmbedSectionStorage);
     return registry;
 }
 
