@@ -2758,8 +2758,8 @@ SpeKernelNs SelectSpeQuantize2DNs(SpeKernelTarget arch, int in_dtype, int out_dt
 }
 
 SpeKernelNs SelectSpeDequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
-    const auto                  requested        = std::make_tuple(in_dtype, out_dtype);
-    static constexpr std::array scalar_instances = {
+    const auto                  requested = std::make_tuple(in_dtype, out_dtype);
+    static constexpr std::array instances = {
         std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kFloat32)),
         std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kFloat32)),
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kFloat32)),
@@ -2767,28 +2767,10 @@ SpeKernelNs SelectSpeDequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_
         std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kFloat16)),
         std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kFloat16)),
     };
-    bool supported = false;
-    for (const auto & entry : scalar_instances) {
-        supported |= entry == requested;
-    }
-    if (!supported) {
+    if (std::find(instances.begin(), instances.end(), requested) == instances.end()) {
         throw std::invalid_argument("unsupported spe_dequantize_2d instance");
     }
-    static constexpr std::array rvv_instances = {
-        std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kFloat32)),
-        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kFloat32)),
-        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kFloat32)),
-        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kFloat32)),
-        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kFloat16)),
-    };
-    if (HasRvv(arch)) {
-        for (const auto & entry : rvv_instances) {
-            if (entry == requested) {
-                return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
-            }
-        }
-    }
-    return Standard();
+    return Standard(HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar);
 }
 
 SpeKernelNs SelectSpeRequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {

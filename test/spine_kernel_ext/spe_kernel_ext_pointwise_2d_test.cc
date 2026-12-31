@@ -10,6 +10,7 @@
 #include <cstring>
 #include <gtest/gtest.h>
 #include <limits>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
@@ -33,22 +34,144 @@ template <typename T> void Same(T expected, T actual) {
     }
 }
 
-// Different pitches and nonzero offsets make touching a neighbouring channel
-// observable. Full vectors are compared, including all row gaps and sentinels.
-template <typename I, typename O, spe_unary_op op, bool RVV = false> void UnaryPitchedRows() {
-    constexpr bool    rvv  = RVV;
+// Arithmetic references for the bounded inputs below. Keep these independent
+// of the kernel's row addressing, broadcasting and lookup-table implementation.
+double UnaryReference(spe_unary_op op, double x, double alpha, double beta, bool fast_gelu) {
+    using U = spe_unary_op;
+    switch (op) {
+        case U::Relu:
+            return std::max(0., x);
+        case U::LeakyRelu:
+            return x < 0 ? alpha * x : x;
+        case U::Sigmoid:
+            return 1 / (1 + std::exp(-x));
+        case U::HardSigmoid:
+            return std::clamp(alpha * x + beta, 0., 1.);
+        case U::Swish:
+            return x / (1 + std::exp(-alpha * x));
+        case U::HardSwish:
+            return x * std::clamp(alpha * x + beta, 0., 1.);
+        case U::Elu:
+            return x < 0 ? alpha * std::expm1(x) : x;
+        case U::Selu:
+            return beta * (x < 0 ? alpha * std::expm1(x) : x);
+        case U::GeluTanh:
+            return .5 * x * (1 + std::tanh(std::sqrt(2 / std::acos(-1.)) * (x + .044715 * x * x * x)));
+        case U::GeluErf:
+            return fast_gelu ? x / (1 + std::exp(-1.702 * x)) : .5 * x * std::erfc(-x / std::sqrt(2.));
+        case U::Exp:
+            return std::exp(x);
+        case U::Sqrt:
+            return std::sqrt(x);
+        case U::Reciprocal:
+            return 1 / x;
+        case U::RSqrt:
+            return 1 / std::sqrt(x);
+        case U::Abs:
+            return std::abs(x);
+        case U::Neg:
+            return -x;
+        case U::Log:
+            return std::log(x);
+        case U::Erf:
+            return std::erf(static_cast<float>(x));
+        case U::Softplus:
+            return std::log1p(std::exp(x));
+        case U::Softsign:
+            return x / (1 + std::abs(x));
+        case U::Sin:
+            return std::sin(x);
+        case U::Cos:
+            return std::cos(x);
+        case U::Tan:
+            return std::tan(x);
+        case U::Sinh:
+            return std::sinh(x);
+        case U::Cosh:
+            return std::cosh(x);
+        case U::Tanh:
+            return std::tanh(x);
+        case U::Floor:
+            return std::floor(x);
+        case U::Ceil:
+            return std::ceil(x);
+        case U::Clip:
+            return std::clamp(x, alpha, beta);
+        default:
+            throw std::invalid_argument("missing unary reference");
+    }
+}
+
+double BinaryReference(spe_binary_op op, double x, double y, double previous) {
+    using B = spe_binary_op;
+    switch (op) {
+        case B::ADD:
+            return x + y;
+        case B::SUB:
+            return x - y;
+        case B::MUL:
+            return x * y;
+        case B::DIV:
+            return x / y;
+        case B::MUL_ADD:
+            return x * y + previous;
+        case B::POW:
+            return std::pow(x, y);
+        case B::PReLU:
+            return x < 0 ? x * y : x;
+        default:
+            throw std::invalid_argument("missing binary reference");
+    }
+}
+
+// Both quantized fixtures use an odd output zero point to distinguish
+// integer zero-point addition from rounding the already shifted value.
+template <typename T> T QuantizedReference(double value, float scale, bool round_first) {
+    const float code = round_first ? std::nearbyintf(float(value) / scale) + 5 : std::nearbyintf(value / scale + 5);
+    return static_cast<T>(std::clamp(code, float(std::numeric_limits<T>::min()), float(std::numeric_limits<T>::max())));
+}
+
+// Only logical elements may use an approximation bound. Every gap, prefix
+// and suffix must still contain the original sentinel (also the MUL_ADD seed).
+constexpr int kPitchedSentinel = 27;
+
+template <class T, class Check>
+void CheckPitchedOutput(const std::vector<T> & actual,
+                        int64_t                start,
+                        int64_t                pitch,
+                        int64_t                rows,
+                        int64_t                cols,
+                        Check                  check) {
+    for (int64_t i = 0; i < static_cast<int64_t>(actual.size()); ++i) {
+        const auto pos = i - start;
+        if (pos < 0 || pos / pitch >= rows || pos % pitch >= cols) {
+            Same(static_cast<T>(kPitchedSentinel), actual[i]);
+        } else {
+            check(pos / pitch, pos % pitch, actual[i]);
+        }
+    }
+}
+
+template <typename I, typename O, spe_unary_op op, bool RVV = false> void UnaryPitchedRows(int mode = 1) {
     constexpr int64_t rows = 3, cols = 517, ip = cols + 7, opitch = cols + 11;
     std::vector<I>    input(rows * ip + 9, static_cast<I>(3));
-    std::vector<O>    actual(rows * opitch + 13, static_cast<O>(27)), expected = actual;
+    std::vector<O>    actual(rows * opitch + 13, static_cast<O>(kPitchedSentinel));
     for (int64_t r = 0; r < rows; ++r) {
         for (int64_t c = 0; c < cols; ++c) {
-            input[3 + r * ip + c] = static_cast<I>(0.125 + (c % 31) * 0.0625);
+            double x = .125 + ((c + 7 * r) % 31) * .0625;
+            if constexpr (op == spe_unary_op::Relu || op == spe_unary_op::LeakyRelu || op == spe_unary_op::Abs ||
+                          op == spe_unary_op::HardSigmoid || op == spe_unary_op::HardSwish) {
+                if (c % 2) {
+                    x = -x;
+                }
+            }
+            input[3 + r * ip + c] = static_cast<I>(x);
         }
     }
     spe_unary_config config{};
     config.parameters.Selu.alpha = 0.5f;
     config.parameters.Selu.gamma = 1.25f;
-    config.precision_mode        = 1;
+    config.precision_mode        = mode;
 
     auto candidate = &scalar::spe_unary_2d<I, O, op>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
@@ -58,29 +181,26 @@ template <typename I, typename O, spe_unary_op op, bool RVV = false> void UnaryP
 #endif
     candidate(input.data(), 3 * sizeof(I), ip * sizeof(I), actual.data(), 5 * sizeof(O), opitch * sizeof(O), rows, cols,
               &config);
-    for (int64_t r = 0; r < rows; ++r) {
-        auto single = candidate;
-        if constexpr (op == spe_unary_op::RSqrt) {
-            single = &scalar::spe_unary_2d<I, O, op>;
-        }
-        single(input.data(), (3 + r * ip) * sizeof(I), ip * sizeof(I), expected.data(), (5 + r * opitch) * sizeof(O),
-               opitch * sizeof(O), 1, cols, &config);
-    }
-    for (size_t i = 0; i < actual.size(); ++i) {
-        if constexpr (RVV && op == spe_unary_op::RSqrt && std::is_same_v<O, float>) {
-            // Scalar math is the contract; the old public RVV path only emits
-            // a seven-bit estimate and cannot serve as an accuracy reference.
-            const auto offset  = static_cast<int64_t>(i) - 5;
-            const bool written = offset >= 0 && offset / opitch < rows && offset % opitch < cols;
-            if (written) {
-                EXPECT_NEAR(expected[i], actual[i], 2e-7f * std::abs(expected[i]));
-            } else {
-                Same(expected[i], actual[i]);
-            }
+    CheckPitchedOutput(actual, 5, opitch, rows, cols, [&](int64_t r, int64_t c, O result) {
+        const double x   = input[3 + r * ip + c];
+        const auto   ref = static_cast<O>(UnaryReference(op, x, .5, 1.25, mode == 1));
+        if constexpr (!RVV || op == spe_unary_op::Relu || op == spe_unary_op::LeakyRelu || op == spe_unary_op::Abs ||
+                      op == spe_unary_op::Neg || op == spe_unary_op::HardSigmoid || op == spe_unary_op::HardSwish ||
+                      op == spe_unary_op::Floor || op == spe_unary_op::Ceil) {
+            Same(ref, result);
         } else {
-            Same(expected[i], actual[i]);
+            // Mode 1 selects the low-precision Exp polynomial even for FP32 output.
+            double relative = sizeof(O) == 2 ? 1e-3 : 1e-6;
+            if (op == spe_unary_op::Exp && mode == 1) {
+                relative = 1e-3;
+            }
+            if (op == spe_unary_op::RSqrt && sizeof(O) == 4) {
+                relative = 2e-7;
+            }
+            const double absolute = op == spe_unary_op::Sin || op == spe_unary_op::Cos ? 1e-5 : 0.;
+            EXPECT_NEAR(double(ref), double(result), absolute + relative * std::abs(double(ref))) << "x = " << x;
         }
-    }
+    });
 }
 
 // Quantized bridges must see the same IEEE domain boundaries as floating
@@ -359,15 +479,15 @@ TEST(Pointwise2DScalar, SoftplusFiniteExtremesF16) {
 }
 
 template <typename I, typename O, spe_unary_op op, bool RVV = false> void QuantizedUnaryPitchedRows() {
-    constexpr bool rvv = RVV;
     for (int64_t cols : { 17, 517 }) {
         constexpr int64_t rows = 3;
         const int64_t     ip = cols + 7, opitch = cols + 11;
         std::vector<I>    input(rows * ip + 9, static_cast<I>(3));
-        std::vector<O>    actual(rows * opitch + 13, static_cast<O>(27)), expected = actual;
+        std::vector<O>    actual(rows * opitch + 13, static_cast<O>(kPitchedSentinel));
         for (int64_t r = 0; r < rows; ++r) {
             for (int64_t c = 0; c < cols; ++c) {
-                input[3 + r * ip + c] = static_cast<I>(std::is_signed_v<I> ? c % 255 - 127 : c % 255);
+                const auto code       = (c + 37 * r) % 256;
+                input[3 + r * ip + c] = static_cast<I>(std::is_signed_v<I> ? code - 128 : code);
             }
         }
         spe_unary_config config{};
@@ -382,22 +502,29 @@ template <typename I, typename O, spe_unary_op op, bool RVV = false> void Quanti
 #endif
         candidate(input.data(), 3 * sizeof(I), ip * sizeof(I), actual.data(), 5 * sizeof(O), opitch * sizeof(O), rows,
                   cols, &config, 0.03125f, 3, 0.125f, 5);
-        for (int64_t r = 0; r < rows; ++r) {
-            if constexpr (op == spe_unary_op::Clip && std::is_same_v<I, int8_t> && std::is_same_v<O, int8_t>) {
-                // Signed Clip rounds before zero; unsigned Clip retains its legacy order.
-                for (int64_t c = 0; c < cols; ++c) {
-                    const float decoded          = (float(input[3 + r * ip + c]) - 3) * .03125f;
-                    const float bounded          = std::clamp(decoded, .25f, .5f);
-                    expected[5 + r * opitch + c] = static_cast<O>(std::nearbyintf(bounded * 8.f) + 5);
+        CheckPitchedOutput(actual, 5, opitch, rows, cols, [&](int64_t r, int64_t c, O result) {
+            using U            = spe_unary_op;
+            const double x     = (double(input[3 + r * ip + c]) - 3) * .03125;
+            const double value = UnaryReference(op, x, .25, .5, false);
+            if constexpr (std::is_same_v<O, float>) {
+                if constexpr (RVV) {
+                    EXPECT_NEAR(value, result, 1e-6 * std::abs(value)) << "x = " << x;
+                } else {
+                    Same(float(value), result);
                 }
+            } else if constexpr (RVV && op == U::Swish && std::is_same_v<O, int8_t>) {
+                // vfrec7 estimates the smaller sigmoid branch to 7 bits.
+                // A different code is legal only within that error of a tie.
+                const double small = 1. / (1. + std::exp(std::abs(.25 * x)));
+                const double error = std::abs(x) * small / (128 * .125);
+                EXPECT_NEAR(double(result) - 5, value / .125, .5 + error) << "x = " << x;
             } else {
-                candidate(input.data(), (3 + r * ip) * sizeof(I), sizeof(I), expected.data(),
-                          (5 + r * opitch) * sizeof(O), sizeof(O), 1, cols, &config, 0.03125f, 3, 0.125f, 5);
+                constexpr bool round_first =
+                    std::is_same_v<O, int8_t> && (op == U::Clip || op == U::Sigmoid ||
+                                                  (RVV && (op == U::LeakyRelu || op == U::Tanh || op == U::Elu)));
+                Same(QuantizedReference<O>(value, .125f, round_first), result);
             }
-        }
-        for (size_t i = 0; i < actual.size(); ++i) {
-            Same(expected[i], actual[i]);
-        }
+        });
     }
 }
 
@@ -540,10 +667,9 @@ template <typename I, typename O, bool RVV = false> void RequantizePitchedRows()
 }
 
 // Both broadcast axes and both operand directions must preserve SUB/DIV/POW
-// ordering. The legacy call sees precisely the same legal row, not a flatten.
+// ordering. Row and column broadcasts are indexed independently.
 template <typename I, typename O, spe_binary_op op, bool RVV = false> void BinaryPitchedRows() {
-    constexpr bool rvv  = RVV;
-    const int64_t  cols = 517, rows = 3, ip = cols + 7, rp = cols + 9, opitch = cols + 11;
+    const int64_t cols = 517, rows = 3, ip = cols + 7, rp = cols + 9, opitch = cols + 11;
     for (auto shape : std::array<std::array<int64_t, 4>, 6>{
              { { rows, cols, 1, cols },
               { rows, cols, rows, 1 },
@@ -553,7 +679,7 @@ template <typename I, typename O, spe_binary_op op, bool RVV = false> void Binar
               { rows, 1, rows, 1 } }
     }) {
         std::vector<I> lhs(rows * ip + 9), rhs(rows * rp + 9);
-        std::vector<O> actual(rows * opitch + 13, static_cast<O>(27)), expected = actual;
+        std::vector<O> actual(rows * opitch + 13, static_cast<O>(kPitchedSentinel));
         for (size_t i = 0; i < lhs.size(); ++i) {
             // PReLU must exercise its slope branch; positive data alone would
             // let an accidental identity implementation pass every broadcast.
@@ -570,35 +696,59 @@ template <typename I, typename O, spe_binary_op op, bool RVV = false> void Binar
 #endif
         candidate(lhs.data(), 3 * sizeof(I), ip * sizeof(I), rhs.data(), 5 * sizeof(I), rp * sizeof(I), actual.data(),
                   7 * sizeof(O), opitch * sizeof(O), shape[0], shape[1], shape[2], shape[3]);
-        for (int64_t r = 0; r < rows; ++r) {
-            const auto lo = (3 + (shape[0] == 1 ? 0 : r) * ip) * sizeof(I),
-                       ro = (5 + (shape[2] == 1 ? 0 : r) * rp) * sizeof(I), oo = (7 + r * opitch) * sizeof(O);
-            const auto width = std::max(shape[1], shape[3]);
-            if constexpr (op == spe_binary_op::PReLU) {
-                for (int64_t c = 0; c < width; ++c) {
-                    const double x               = lhs[lo / sizeof(I) + (shape[1] == 1 ? 0 : c)];
-                    const double slope           = rhs[ro / sizeof(I) + (shape[3] == 1 ? 0 : c)];
-                    expected[oo / sizeof(O) + c] = static_cast<O>(x > 0.0 ? x : x * slope);
+        CheckPitchedOutput(actual, 7, opitch, rows, std::max(shape[1], shape[3]), [&](int64_t r, int64_t c, O result) {
+            const double x     = lhs[3 + (shape[0] == 1 ? 0 : r * ip) + (shape[1] == 1 ? 0 : c)];
+            const double y     = rhs[5 + (shape[2] == 1 ? 0 : r * rp) + (shape[3] == 1 ? 0 : c)];
+            double       value = BinaryReference(op, x, y, kPitchedSentinel);
+            if constexpr (RVV && op == spe_binary_op::DIV) {
+                // A broadcast divisor is inverted at input precision before multiplication.
+                if (shape[3] == 1 && shape[1] != 1) {
+                    value = x * double(static_cast<I>(1. / y));
                 }
-                continue;
             }
-            candidate(lhs.data(), lo, ip * sizeof(I), rhs.data(), ro, rp * sizeof(I), expected.data(), oo,
-                      opitch * sizeof(O), 1, shape[1], 1, shape[3]);
-        }
-        for (size_t i = 0; i < actual.size(); ++i) {
-            Same(expected[i], actual[i]);
-        }
+            if constexpr (RVV && op == spe_binary_op::POW && std::is_same_v<O, float>) {
+                EXPECT_NEAR(value, result, 1e-6 * std::abs(value)) << x << " ^ " << y;
+            } else {
+                Same(static_cast<O>(value), result);
+            }
+        });
     }
 }
 
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+// Preserve the executing worker's fixed-point rounding mode. Add intentionally
+// inherits vxrm; rearranging rows must neither force a mode nor change tie codes.
+class ScopedVxrm {
+  public:
+    explicit ScopedVxrm(unsigned mode) {
+        __asm__ volatile("csrr %0, vxrm" : "=r"(saved_));
+        __asm__ volatile("csrw vxrm, %0" : : "r"(mode));
+    }
+
+    ~ScopedVxrm() { __asm__ volatile("csrw vxrm, %0" : : "r"(saved_)); }
+
+    static unsigned Read() {
+        unsigned value;
+        __asm__ volatile("csrr %0, vxrm" : "=r"(value));
+        return value;
+    }
+
+  private:
+    unsigned saved_;
+};
+#endif
+
 template <typename T, spe_binary_op op, bool RVV = false>
 void QuantizedBinaryRows(int64_t cols = 517, int64_t rows = 3) {
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    ScopedVxrm mode(1);  // RNE for narrowing fixed-point products.
+#endif
     const int64_t ip = cols + 7, rp = cols + 9, opitch = cols + 11;
     for (auto shape : std::array<std::array<int64_t, 4>, 4>{
              { { rows, cols, 1, cols }, { rows, cols, rows, 1 }, { rows, 1, 1, cols }, { rows, cols, rows, cols } }
     }) {
-        std::vector<T> lhs(rows * ip + 9), rhs(rows * rp + 9), actual(rows * opitch + 13, static_cast<T>(27)),
-            expected = actual;
+        std::vector<T> lhs(rows * ip + 9), rhs(rows * rp + 9),
+            actual(rows * opitch + 13, static_cast<T>(kPitchedSentinel));
         for (size_t i = 0; i < lhs.size(); ++i) {
             lhs[i] = static_cast<T>(i % 31);
         }
@@ -613,36 +763,14 @@ void QuantizedBinaryRows(int64_t cols = 517, int64_t rows = 3) {
 #endif
         candidate(lhs.data(), 3, ip, rhs.data(), 5, rp, actual.data(), 7, opitch, shape[0], shape[1], shape[2],
                   shape[3], 0.125f, 17, 0.25f, 3, 0.0625f, 5);
-        for (int64_t r = 0; r < rows; ++r) {
-            auto lo = 3 + (shape[0] == 1 ? 0 : r) * ip, ro = 5 + (shape[2] == 1 ? 0 : r) * rp, oo = 7 + r * opitch;
-            if constexpr (RVV && std::is_same_v<T, uint8_t>) {
-                // Legacy u8/floating fallback can reuse the first VL forever
-                // on a nonmultiple width. Use its scalar f32 arithmetic here.
-                for (int64_t c = 0; c < cols; ++c) {
-                    const float lv    = (static_cast<int32_t>(lhs[lo + (shape[1] == 1 ? 0 : c)]) - 17) * 0.125f;
-                    const float rv    = (static_cast<int32_t>(rhs[ro + (shape[3] == 1 ? 0 : c)]) - 3) * 0.25f;
-                    const float value = (op == spe_binary_op::ADD ? lv + rv : lv * rv) / 0.0625f + 5;
-                    expected[oo + c]  = static_cast<T>(std::nearbyintf(std::clamp(value, 0.0f, 255.0f)));
-                }
-                continue;
-            }
-            if constexpr (RVV && op == spe_binary_op::PReLU) {
-                if (shape[1] == 1) {
-                    for (int64_t c = 0; c < cols; ++c) {
-                        double lv = (double(lhs[lo]) - 17) * 0.125f, rv = (double(rhs[ro + c]) - 3) * 0.25f;
-                        double v         = std::nearbyintf((lv > 0 ? lv : lv * rv) / 0.0625f + 5);
-                        expected[oo + c] = static_cast<T>(std::clamp(v, double(std::numeric_limits<T>::min()),
-                                                                     double(std::numeric_limits<T>::max())));
-                    }
-                    continue;
-                }
-            }
-            candidate(lhs.data(), lo, ip, rhs.data(), ro, rp, expected.data(), oo, opitch, 1, shape[1], 1, shape[3],
-                      0.125f, 17, 0.25f, 3, 0.0625f, 5);
-        }
-        for (size_t i = 0; i < actual.size(); ++i) {
-            Same(expected[i], actual[i]);
-        }
+        // A scalar data input with vector slopes uses scalar PReLU rounding.
+        const bool round_first =
+            RVV && std::is_same_v<T, int8_t> && !(op == spe_binary_op::PReLU && shape[1] == 1 && shape[3] != 1);
+        CheckPitchedOutput(actual, 7, opitch, rows, cols, [&](int64_t r, int64_t c, T result) {
+            const double x = (int(lhs[3 + (shape[0] == 1 ? 0 : r * ip) + (shape[1] == 1 ? 0 : c)]) - 17) * .125;
+            const double y = (int(rhs[5 + (shape[2] == 1 ? 0 : r * rp) + (shape[3] == 1 ? 0 : c)]) - 3) * .25;
+            Same(QuantizedReference<T>(BinaryReference(op, x, y, 0), .0625f, round_first), result);
+        });
     }
 }
 
@@ -841,6 +969,9 @@ template <typename I, typename O, bool RVV, spe_unary_op... Ops> void RunUnaryOp
          SCOPED_TRACE(::testing::Message()
                       << "unary<" << TypeName<I>() << ", " << TypeName<O>() << ", " << UnaryOpName(Ops) << ">");
          UnaryPitchedRows<I, O, Ops, RVV>();
+         if constexpr (RVV && Ops == spe_unary_op::Exp) {
+             UnaryPitchedRows<I, O, Ops, RVV>(0);
+         }
      }()),
      ...);
 }
@@ -910,6 +1041,7 @@ template <bool RVV> void RunCorePointwiseSmoke() {
     RunCastPair<int32_t, float, RVV>();
     RunQuantizePair<float, int8_t, RVV>();
     RunDequantizePair<int8_t, float, RVV>();
+    RunDequantizePair<uint8_t, _spe_fp16_, RVV>();
     RunRequantizePair<int8_t, int8_t, RVV>();
 }
 
@@ -1461,6 +1593,7 @@ TEST(Pointwise2DArtifacts, EveryRegisteredInstanceLinksToItsDeclaredScope) {
     ExportRvvDequantize<int16_t, float>(rvv_arch);
     ExportRvvDequantize<int32_t, float>(rvv_arch);
     ExportRvvDequantize<uint8_t, float>(rvv_arch);
+    ExportRvvDequantize<uint8_t, _spe_fp16_>(rvv_arch);
     ExportRvvDequantize<int8_t, float>(rvv_arch);
     ExportRvvRequantize<int8_t, int8_t>(rvv_arch);
     ExportRvvRequantize<uint8_t, uint8_t>(rvv_arch);
@@ -1684,27 +1817,6 @@ TEST(Pointwise2DRvv, SignedSigmoidPreservesExplicitQdqRounding) {
 #endif
 
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-// Preserve the executing worker's fixed-point rounding mode. Add intentionally
-// inherits vxrm; rearranging rows must neither force a mode nor change tie codes.
-class ScopedVxrm {
-  public:
-    explicit ScopedVxrm(unsigned mode) {
-        __asm__ volatile("csrr %0, vxrm" : "=r"(saved_));
-        __asm__ volatile("csrw vxrm, %0" : : "r"(mode));
-    }
-
-    ~ScopedVxrm() { __asm__ volatile("csrw vxrm, %0" : : "r"(saved_)); }
-
-    static unsigned Read() {
-        unsigned value;
-        __asm__ volatile("csrr %0, vxrm" : "=r"(value));
-        return value;
-    }
-
-  private:
-    unsigned saved_;
-};
-
 void CheckPitchedAdd(int64_t              rows,
                      int64_t              cols,
                      int64_t              lp,

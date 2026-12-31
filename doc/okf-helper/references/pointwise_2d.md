@@ -155,7 +155,7 @@ Default 编译生成的存储规划可以在派发前证明这些逻辑区域互
 | 量化二元运算 | i8 的 ADD/MUL/PReLU 和 u8 的 ADD/MUL，均为同类型 | 同左，支持所有合法广播方向 |
 | 类型转换 | 完整的 12×12 标量类型矩阵（`bool`、`i8/u8/i16/u16/i32/u32/i64/u64`、`f16/f32/f64`）。所有 `X -> bool` 均在缩窄前判断是否非零。浮点 `±0.0` 为假，非零值或 NaN 为真 | 完整的 12×12 标量类型矩阵。支持的组合使用 RVV 向量化，其余回退到标量循环 |
 | 量化 | f32 到 i8/u8/i16/i32，f16 到 i8/u8，缩放系数始终为 f32 | 同左 |
-| 反量化 | i8/u8/i16/i32 到 f32，i8/u8 到 f16，使用 f32 缩放系数 | 除 u8 到 f16 回退到scalar 实现外，其余同左 |
+| 反量化 | i8/u8/i16/i32 到 f32，i8/u8 到 f16，使用 f32 缩放系数 | 同左 |
 | 再量化 | i8 到 i8，u8 到 u8 | 同左 |
 
 选择器包括 `SelectSpeUnary2DNs`、`SelectSpeBinary2DNs`、`SelectSpeNary2DNs`、`SelectSpeCast2DNs`、`SelectSpeClip2DNs`、`SelectSpeLogicalUnary2DNs`、`SelectSpeLogicalBinary2DNs`、`SelectSpeBitwiseUnary2DNs`、`SelectSpeBitwiseBinary2DNs`、`SelectSpeUnary2DQuantizeNs`、`SelectSpeBinary2DQuantizeNs`、`SelectSpeQuantize2DNs`、`SelectSpeDequantize2DNs` 和 `SelectSpeRequantize2DNs`。
@@ -303,9 +303,9 @@ RVV 保留连续逻辑行的加载和存储，符合条件的有符号 Add 矩�
 输出稠密、输入不紧凑、单行调用或向量容量不足时使用现有逐行实现。最后只剩一行时也恢复该实现及其常规 VL 设置。偏移量和两个行距仍以字节计。
 编码要求、调用方的边界和对齐约束，以及 Q/DQ 禁止重叠的规则不变。此优化不针对特定 VLEN 或几何配置作性能保证。硬件验证和完整模型性能仍是独立的发布条件。
 
-### INT8 直接反量化为 FP16
+### INT8 和 UINT8 直接反量化为 FP16
 
-`spe_dequantize_2d<int8_t,_spe_fp16_>` 已注册 scalar/RVV 实例，`uint8_t,_spe_fp16_` 组合在所有目标上都使用 scalar。
+`spe_dequantize_2d<int8_t,_spe_fp16_>` 和 `spe_dequantize_2d<uint8_t,_spe_fp16_>` 均已注册 scalar 和 RVV 实例。Default 在目标和构建均支持 RVV 时选择 RVV，否则使用 scalar。
 两者均保留十参数字节行距 API、FP32 缩放系数和 int32 零点。
 以 FP32 计算 `(float(x)-float(zp))*scale`，再一次性缩窄为 FP16 输出。
 RVV 在 16 位存储前于寄存器中完成缩窄，无需 FP32 中间张量。输入输出保留独立的行距和偏移量。这样即可直接得到 FP16 反量化结果，无需单独的 Cast。

@@ -198,7 +198,7 @@ RVV 将 DQ 与 FP32 矩累加融合，将仿射变换与 Q 融合，共遍历通
 输入输出的字节行步长和通道步长彼此独立，各有单位步长特化，使用逐张量编码。gamma/beta 仍为紧密排列的 FP32。无需堆分配。
 分配、别名及舍入约定见 OKF LayerNorm 条目。新增量化路径尚未执行测试。
 
-`spe_dequantize_2d<int8_t,_spe_fp16_>` 使用 FP32 缩放系数和独立的字节行距，直接写入 FP16，无需 FP32 中间张量或 Cast。
+`spe_dequantize_2d<T,_spe_fp16_>` 支持 `int8_t` 和 `uint8_t`，分别按有符号和无符号扩展后减去零点。两者均使用 FP32 缩放系数和独立的字节行距，直接写入 FP16，无需 FP32 中间张量或 Cast。
 
 ## DeformConv 采样打包
 

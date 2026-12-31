@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/impl/spine_pointwise_kernels.h"
 #include "backend/default/spine_default_capability.h"
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "operator_test_utils.h"
+#include "spe_kernel_artifacts.h"
+#include "spert_arch_info.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -213,6 +218,46 @@ TEST(OperatorQuantizeLinearPrecision, DividesInDeclaredTypeBeforeRoundingEvenAft
 // =============================================================================
 // DequantizeLinear
 // =============================================================================
+
+TEST(DequantizeDispatch, UInt8ToHalfUsesAvailableKernel) {
+    namespace be = cinn::backends;
+    namespace sk = mlir::speir::spekernel;
+    using operator_impl::detail::SelectDequantize2D;
+    SpineArchInfoDef info{};
+    info.fields.core_ext_info.fields.rvv = 1;
+    const int u8 = int(be::SpeKernelDType::kUInt8), f16 = int(be::SpeKernelDType::kFloat16);
+    EXPECT_EQ(be::SelectSpeDequantize2DNs({ info.value, be::kSpeKernelRvv }, u8, f16).arch, be::SpeKernelArch::kRvv);
+    EXPECT_EQ(be::SelectSpeDequantize2DNs({ info.value, 0 }, u8, f16).arch, be::SpeKernelArch::kScalar);
+    EXPECT_THROW(be::SelectSpeDequantize2DNs({ info.value, be::kSpeKernelRvv }, int(be::SpeKernelDType::kInt16), f16),
+                 std::invalid_argument);
+
+    const auto scalar = &sk::scalar::spe_dequantize_2d<uint8_t, _spe_fp16_>;
+    EXPECT_EQ(SelectDequantize2D(0, core::dtype::kUInt8, core::dtype::kFloat16), scalar);
+    const auto kernel = SelectDequantize2D(info.value, core::dtype::kUInt8, core::dtype::kFloat16);
+    ASSERT_NE(kernel, nullptr);
+    EXPECT_EQ(kernel != scalar, (be::NativeSpeKernelCapabilities() & be::kSpeKernelRvv) != 0);
+
+    // Include all unsigned codes, a partial final vector, and untouched row gaps.
+    constexpr int                            rows = 2, cols = 257, in_pitch = 263, out_pitch = 269;
+    constexpr int                            zp    = 159;
+    constexpr float                          scale = .037f;
+    std::array<uint8_t, rows * in_pitch>     input{};
+    std::array<_spe_fp16_, rows * out_pitch> actual;
+    actual.fill(_spe_fp16_(-99));
+    auto expected = actual;
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            const auto code                 = static_cast<uint8_t>(c + 43 * r);
+            input[3 + r * in_pitch + c]     = code;
+            expected[5 + r * out_pitch + c] = _spe_fp16_((int(code) - zp) * scale);
+        }
+    }
+    kernel(input.data(), 3, in_pitch, actual.data(), 5 * sizeof(_spe_fp16_), out_pitch * sizeof(_spe_fp16_), rows, cols,
+           scale, zp);
+    for (size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_EQ(float(actual[i]), float(expected[i])) << i;
+    }
+}
 
 struct DequantizeCase {
     DType input, output;

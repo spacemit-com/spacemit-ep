@@ -722,7 +722,7 @@ Dequantize2DFunction SelectDequantize2D(uint64_t arch, DLDataType input, DLDataT
         return SPINE_2D_KERNEL(sk, spe_dequantize_2d, int8_t, _spe_fp16_);
     }
     if (input == core::dtype::kUInt8 && output == core::dtype::kFloat16) {
-        return &sk::scalar::spe_dequantize_2d<uint8_t, _spe_fp16_>;
+        return SPINE_2D_KERNEL(sk, spe_dequantize_2d, uint8_t, _spe_fp16_);
     }
     SPINE_THROW_INVALID_ARGUMENT("unavailable Default dequantize 2D instance");
 }
