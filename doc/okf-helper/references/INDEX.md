@@ -11,7 +11,8 @@ OpenKernelFormat 是描述 `spine-kernel` 和 `spine-kernel-ext` 的文档规范
 
 [spine-kernel 声明](../../../thirdparty/spine-kernel/inc/spe_kernel_decl.h) 和[接口索引](../../../thirdparty/spine-kernel/doc/operators/INDEX.md)定义主库计算入口。
 `src/spine_kernel_ext/inc/spe_kernel_ext.h` 保留 EP 独有的计算入口、工作区约定和运行时适配器。
-同目录的 `spe_kernel_artifacts.h` 提供内核实现（artifact）选择 API。
+同目录的 `spe_kernel_artifacts.h` 提供内核选择和本机函数绑定接口。Default 和 contrib 算子在初始化时共用 `BindSpeFloatUnary2D`、`BindSpeFloatBinary2D` 和 `BindSpeSoftmax`。
+这些入口按本机 core 的实际能力绑定同型 FP16/FP32 实例。Softmax 和 LogSoftmax 分别由主库和扩展提供，均按 NC 或 CN 布局选择。TileCompiler 交叉编译通过 `SelectSpe*Ns` 查询目标库能力。
 `src/spine_kernel_ext/inc/spe_kernel_ext_utils.h` 定义扩展内核与 Default 后端共用的量化辅助函数和策略。
 
 `src/spine_kernel_ext/src/spe_kernel_ext_common_inner.h` 定义各扩展实现共用的可移植辅助函数和实例列表。

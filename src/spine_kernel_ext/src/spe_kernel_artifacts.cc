@@ -1701,6 +1701,170 @@ SpeKernelNs SelectSpeLogSoftmaxCnNs(SpeKernelTarget arch, int dtype) {
     return SelectSpeLogSoftmaxNcNs(arch, dtype);
 }
 
+namespace {
+namespace sk  = mlir::speir::spekernel;
+namespace ske = mlir::speir::spekernel_ext;
+
+// Keep optional RVV symbol references inside the core that owns the inventory.
+#if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
+#define SPE_NATIVE(ns, scope, kernel, ...) \
+    ((ns).arch == SpeKernelArch::kRvv ? &scope::rvv::kernel<__VA_ARGS__> : &scope::scalar::kernel<__VA_ARGS__>)
+#else
+#define SPE_NATIVE(ns, scope, kernel, ...) &scope::scalar::kernel<__VA_ARGS__>
+#endif
+
+template <class T> SpeUnary2DFn NativeUnary2D([[maybe_unused]] SpeKernelNs ns, spe_unary_op op) {
+    switch (op) {
+        case spe_unary_op::Relu:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Relu);
+        case spe_unary_op::LeakyRelu:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::LeakyRelu);
+        case spe_unary_op::Tanh:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Tanh);
+        case spe_unary_op::Sigmoid:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Sigmoid);
+        case spe_unary_op::HardSigmoid:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::HardSigmoid);
+        case spe_unary_op::Swish:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Swish);
+        case spe_unary_op::HardSwish:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::HardSwish);
+        case spe_unary_op::Elu:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Elu);
+        case spe_unary_op::Selu:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Selu);
+        case spe_unary_op::GeluTanh:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::GeluTanh);
+        case spe_unary_op::GeluErf:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::GeluErf);
+        case spe_unary_op::Exp:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Exp);
+        case spe_unary_op::Round:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Round);
+        case spe_unary_op::Sign:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Sign);
+        case spe_unary_op::Mish:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Mish);
+        case spe_unary_op::Shrink:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Shrink);
+        case spe_unary_op::ThresholdedRelu:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::ThresholdedRelu);
+        case spe_unary_op::Sqrt:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Sqrt);
+        case spe_unary_op::Reciprocal:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Reciprocal);
+        case spe_unary_op::RSqrt:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::RSqrt);
+        case spe_unary_op::Abs:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Abs);
+        case spe_unary_op::Neg:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Neg);
+        case spe_unary_op::Log:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Log);
+        case spe_unary_op::Sin:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Sin);
+        case spe_unary_op::Cos:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Cos);
+        case spe_unary_op::Erf:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Erf);
+        case spe_unary_op::Celu:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Celu);
+        case spe_unary_op::Softplus:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Softplus);
+        case spe_unary_op::Softsign:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Softsign);
+        case spe_unary_op::Tan:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Tan);
+        case spe_unary_op::Sinh:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Sinh);
+        case spe_unary_op::Cosh:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Cosh);
+        case spe_unary_op::Floor:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Floor);
+        case spe_unary_op::Ceil:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Ceil);
+        case spe_unary_op::Expm1:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Expm1);
+        case spe_unary_op::Log1p:
+            return SPE_NATIVE(ns, sk, spe_unary_2d, T, T, spe_unary_op::Log1p);
+        default:
+            throw std::invalid_argument("unsupported floating unary 2D operation");
+    }
+}
+
+template <class T> SpeBinary2DFn NativeBinary2D([[maybe_unused]] SpeKernelNs ns, spe_binary_op op) {
+    switch (op) {
+        case spe_binary_op::ADD:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::ADD);
+        case spe_binary_op::SUB:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::SUB);
+        case spe_binary_op::MUL:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::MUL);
+        case spe_binary_op::MUL_ADD:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::MUL_ADD);
+        case spe_binary_op::DIV:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::DIV);
+        case spe_binary_op::POW:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::POW);
+        case spe_binary_op::ModTrunc:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::ModTrunc);
+        case spe_binary_op::PReLU:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::PReLU);
+        case spe_binary_op::GegluErf:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::GegluErf);
+        case spe_binary_op::GegluTanh:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::GegluTanh);
+        case spe_binary_op::Swiglu:
+            return SPE_NATIVE(ns, sk, spe_binary_2d, T, T, T, spe_binary_op::Swiglu);
+        default:
+            throw std::invalid_argument("unsupported floating binary 2D operation");
+    }
+}
+
+template <class T> SpeSoftmaxFn NativeSoftmax(SpeKernelNs ns, SpeSoftmaxLayout layout) {
+    if (ns.scope == SpeKernelScope::kSpeKernelExt) {
+        return layout == SpeSoftmaxLayout::kNc ? SPE_NATIVE(ns, ske, spe_log_softmax_nc, T) :
+                                                 SPE_NATIVE(ns, ske, spe_log_softmax_cn, T);
+    }
+    return layout == SpeSoftmaxLayout::kNc ? SPE_NATIVE(ns, sk, spe_softmax_nc, T) :
+                                             SPE_NATIVE(ns, sk, spe_softmax_cn, T);
+}
+
+#undef SPE_NATIVE
+}  // namespace
+
+SpeUnary2DFn BindSpeFloatUnary2D(uint64_t arch, SpeKernelDType dtype, spe_unary_op op) {
+    const auto ns = SelectSpeUnary2DNs(arch, DType(dtype), DType(dtype), static_cast<int>(op));
+    switch (dtype) {
+        case SpeKernelDType::kFloat32:
+            return NativeUnary2D<float>(ns, op);
+        case SpeKernelDType::kFloat16:
+            return NativeUnary2D<_spe_fp16_>(ns, op);
+        default:
+            throw std::invalid_argument("floating unary kernels require FP16 or FP32");
+    }
+}
+
+SpeBinary2DFn BindSpeFloatBinary2D(uint64_t arch, SpeKernelDType dtype, spe_binary_op op) {
+    const auto ns = SelectSpeBinary2DNs(arch, DType(dtype), DType(dtype), DType(dtype), static_cast<int>(op));
+    switch (dtype) {
+        case SpeKernelDType::kFloat32:
+            return NativeBinary2D<float>(ns, op);
+        case SpeKernelDType::kFloat16:
+            return NativeBinary2D<_spe_fp16_>(ns, op);
+        default:
+            throw std::invalid_argument("floating binary kernels require FP16 or FP32");
+    }
+}
+
+SpeSoftmaxFn BindSpeSoftmax(uint64_t arch, SpeKernelDType dtype, SpeSoftmaxLayout layout, bool logarithmic) {
+    const bool nc     = layout == SpeSoftmaxLayout::kNc;
+    const auto select = logarithmic ? (nc ? SelectSpeLogSoftmaxNcNs : SelectSpeLogSoftmaxCnNs) :
+                                      (nc ? SelectSpeSoftmaxNcNs : SelectSpeSoftmaxCnNs);
+    const auto ns     = select(arch, DType(dtype));
+    return dtype == SpeKernelDType::kFloat32 ? NativeSoftmax<float>(ns, layout) : NativeSoftmax<_spe_fp16_>(ns, layout);
+}
+
 // Check the explicit 2D instances before choosing an architecture.
 bool SupportsSpeUnary2D(int in_dtype, int out_dtype, int op) {
     const auto                  requested        = std::make_tuple(in_dtype, out_dtype, op);
@@ -3308,8 +3472,6 @@ using mlir::speir::R;
 using mlir::speir::Tile2D;
 using mlir::speir::Tile2D_T;
 using mlir::speir::TileLayout;
-namespace sk  = mlir::speir::spekernel;
-namespace ske = mlir::speir::spekernel_ext;
 
 #if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME2)
 #define KCHUNK_IME2_FN(expr) (expr)

@@ -1,18 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "contrib_ops/pointwise_kernels.h"
 #include "core/core.h"
 #include "spacemit_epc_core.h"
-#include "spe_kernel_func_types.h"
+#include "spe_kernel_artifacts.h"
 
 namespace mlir::speir::speoperator {
 namespace yolo_decode_detail {
 struct Selection {
-    DLDataType                 dtype;
-    bool                       position_major;
+    DLDataType                           dtype;
+    bool                                 position_major;
     // Points into the process-wide registry. An empty function enables scalar fallback.
-    const pointwise::Sigmoid * sigmoid;
+    const cinn::backends::SpeUnary2DFn * sigmoid;
 };
 
 // Geometry the fused path needs from the validated descriptors.
@@ -30,12 +29,12 @@ struct FusedGeometry {
 
 // Geometry and pitches belong to this value, independently of the Selection object.
 struct Context {
-    bool                       row_dense;
-    FusedGeometry              geometry;
-    DLDataType                 dtype;
-    int64_t                    shapes[7][4];
-    int64_t                    strides_bytes[7][4];
-    const pointwise::Sigmoid * sigmoid;
+    bool                                 row_dense;
+    FusedGeometry                        geometry;
+    DLDataType                           dtype;
+    int64_t                              shapes[7][4];
+    int64_t                              strides_bytes[7][4];
+    const cinn::backends::SpeUnary2DFn * sigmoid;
 };
 
 Selection    Select(DLDataType dtype, bool position_major);

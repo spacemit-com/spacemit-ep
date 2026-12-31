@@ -65,119 +65,10 @@ template <typename I, typename O> Quantize2DFunction QuantizeKernel(Ns ns, DLDat
     return SPINE_2D_KERNEL(sk, spe_quantize_2d, I, O);
 }
 
-template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
+template <typename T> Binary2DFunction IntegerBinaryKernel(Ns ns, B op) {
     UNUSED_PARAMETER(ns);
-    switch (op) {
-        case U::Relu:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Relu);
-        case U::LeakyRelu:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::LeakyRelu);
-        case U::Tanh:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Tanh);
-        case U::Sigmoid:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Sigmoid);
-        case U::HardSigmoid:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::HardSigmoid);
-        case U::Swish:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Swish);
-        case U::HardSwish:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::HardSwish);
-        case U::Elu:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Elu);
-        case U::Selu:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Selu);
-        case U::GeluTanh:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::GeluTanh);
-        case U::GeluErf:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::GeluErf);
-        case U::Exp:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Exp);
-        case U::Round:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Round);
-        case U::Sign:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Sign);
-        case U::Mish:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Mish);
-        case U::Shrink:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Shrink);
-        case U::ThresholdedRelu:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::ThresholdedRelu);
-        case U::Sqrt:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Sqrt);
-        case U::Reciprocal:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Reciprocal);
-        case U::RSqrt:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::RSqrt);
-        case U::Abs:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Abs);
-        case U::Neg:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Neg);
-        case U::Log:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Log);
-        case U::Sin:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Sin);
-        case U::Cos:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Cos);
-        case U::Erf:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Erf);
-        case U::Celu:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Celu);
-        case U::Softplus:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Softplus);
-        case U::Softsign:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Softsign);
-        case U::Tan:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Tan);
-        case U::Sinh:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Sinh);
-        case U::Cosh:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Cosh);
-        case U::Floor:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Floor);
-        case U::Ceil:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Ceil);
-        case U::Expm1:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Expm1);
-        case U::Log1p:
-            return SPINE_2D_KERNEL(sk, spe_unary_2d, T, T, U::Log1p);
-        default:
-            SPINE_THROW_INVALID_ARGUMENT("unavailable Default unary 2D instance");
-    }
-}
-
-template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
-    UNUSED_PARAMETER(ns);
-    if constexpr (std::is_integral_v<T>) {
-        if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
-            switch (op) {
-                case B::ADD:
-                    return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ADD);
-                case B::SUB:
-                    return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::SUB);
-                case B::MUL:
-                    return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::MUL);
-                case B::DIV:
-                    return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::DIV);
-                case B::POW:
-                    return &sk::scalar::spe_binary_2d<T, T, T, B::POW>;
-                case B::ModFloor:
-                    return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ModFloor);
-                case B::ModTrunc:
-                    return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ModTrunc);
-                default:
-                    SPINE_THROW_INVALID_ARGUMENT("unavailable Default integer binary 2D instance");
-            }
-        } else {
-            switch (op) {
-                case B::ModFloor:
-                    return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ModFloor);
-                case B::ModTrunc:
-                    return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ModTrunc);
-                default:
-                    SPINE_THROW_INVALID_ARGUMENT("unavailable Default integer binary 2D instance");
-            }
-        }
-    } else {
+    static_assert(std::is_integral_v<T>);
+    if constexpr (std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>) {
         switch (op) {
             case B::ADD:
                 return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ADD);
@@ -185,24 +76,25 @@ template <typename T> Binary2DFunction BinaryKernel(Ns ns, B op) {
                 return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::SUB);
             case B::MUL:
                 return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::MUL);
-            case B::MUL_ADD:
-                return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::MUL_ADD);
             case B::DIV:
                 return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::DIV);
             case B::POW:
-                return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::POW);
+                return &sk::scalar::spe_binary_2d<T, T, T, B::POW>;
+            case B::ModFloor:
+                return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ModFloor);
             case B::ModTrunc:
                 return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ModTrunc);
-            case B::PReLU:
-                return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::PReLU);
-            case B::GegluErf:
-                return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::GegluErf);
-            case B::GegluTanh:
-                return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::GegluTanh);
-            case B::Swiglu:
-                return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::Swiglu);
             default:
-                SPINE_THROW_INVALID_ARGUMENT("unavailable Default binary 2D instance");
+                SPINE_THROW_INVALID_ARGUMENT("unavailable Default integer binary 2D instance");
+        }
+    } else {
+        switch (op) {
+            case B::ModFloor:
+                return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ModFloor);
+            case B::ModTrunc:
+                return SPINE_2D_KERNEL(sk, spe_binary_2d, T, T, T, B::ModTrunc);
+            default:
+                SPINE_THROW_INVALID_ARGUMENT("unavailable Default integer binary 2D instance");
         }
     }
 }
@@ -344,13 +236,11 @@ sk::spe_nary_op NaryOperation(std::string_view kind) {
 }
 
 Unary2DFunction SelectUnary2D(uint64_t arch, DLDataType dtype, U op) {
-    const auto ns = artifacts::SelectSpeUnary2DNs(arch, KernelDType(dtype), KernelDType(dtype), static_cast<int>(op));
-    if (dtype == core::dtype::kFloat32) {
-        return UnaryKernel<float>(ns, op);
+    const auto type = KernelDType(dtype);
+    if (dtype == core::dtype::kFloat32 || dtype == core::dtype::kFloat16) {
+        return artifacts::BindSpeFloatUnary2D(arch, static_cast<artifacts::SpeKernelDType>(type), op);
     }
-    if (dtype == core::dtype::kFloat16) {
-        return UnaryKernel<_spe_fp16_>(ns, op);
-    }
+    const auto ns = artifacts::SelectSpeUnary2DNs(arch, type, type, static_cast<int>(op));
     if (op == U::Abs) {
         UNUSED_PARAMETER(ns);
         switch (core::DTypeKey(dtype)) {
@@ -462,29 +352,28 @@ UnaryInt8_2DFunction SelectUnaryInt8_2D(uint64_t arch, U op) {
 }
 
 Binary2DFunction SelectBinary2D(uint64_t arch, DLDataType dtype, B op) {
-    const int  type = KernelDType(dtype);
-    const auto ns   = artifacts::SelectSpeBinary2DNs(arch, type, type, type, static_cast<int>(op));
+    const auto type = KernelDType(dtype);
+    if (dtype == core::dtype::kFloat32 || dtype == core::dtype::kFloat16) {
+        return artifacts::BindSpeFloatBinary2D(arch, static_cast<artifacts::SpeKernelDType>(type), op);
+    }
+    const auto ns = artifacts::SelectSpeBinary2DNs(arch, type, type, type, static_cast<int>(op));
     switch (core::DTypeKey(dtype)) {
-        case core::DTypeKey(core::dtype::kFloat32):
-            return BinaryKernel<float>(ns, op);
-        case core::DTypeKey(core::dtype::kFloat16):
-            return BinaryKernel<_spe_fp16_>(ns, op);
         case core::DTypeKey(core::dtype::kInt8):
-            return BinaryKernel<int8_t>(ns, op);
+            return IntegerBinaryKernel<int8_t>(ns, op);
         case core::DTypeKey(core::dtype::kUInt8):
-            return BinaryKernel<uint8_t>(ns, op);
+            return IntegerBinaryKernel<uint8_t>(ns, op);
         case core::DTypeKey(core::dtype::kInt16):
-            return BinaryKernel<int16_t>(ns, op);
+            return IntegerBinaryKernel<int16_t>(ns, op);
         case core::DTypeKey(core::dtype::kUInt16):
-            return BinaryKernel<uint16_t>(ns, op);
+            return IntegerBinaryKernel<uint16_t>(ns, op);
         case core::DTypeKey(core::dtype::kInt32):
-            return BinaryKernel<int32_t>(ns, op);
+            return IntegerBinaryKernel<int32_t>(ns, op);
         case core::DTypeKey(core::dtype::kUInt32):
-            return BinaryKernel<uint32_t>(ns, op);
+            return IntegerBinaryKernel<uint32_t>(ns, op);
         case core::DTypeKey(core::dtype::kInt64):
-            return BinaryKernel<int64_t>(ns, op);
+            return IntegerBinaryKernel<int64_t>(ns, op);
         case core::DTypeKey(core::dtype::kUInt64):
-            return BinaryKernel<uint64_t>(ns, op);
+            return IntegerBinaryKernel<uint64_t>(ns, op);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unavailable Default binary 2D dtype");
     }

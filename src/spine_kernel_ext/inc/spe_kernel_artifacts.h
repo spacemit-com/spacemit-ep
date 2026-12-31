@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "spe_kernel_op_types.h"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -62,6 +64,38 @@ enum class SpeKernelDType : int {
     kUInt32,
     kUInt64,
 };
+
+// Bind native FP16/FP32 entry points for Default and whole operators. These
+// use the linked core's capabilities. Cross-compilers use SelectSpe*Ns with
+// an explicit target inventory and must not resolve host function pointers.
+using SpeUnary2DFn  = void (*)(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t, void *);
+using SpeBinary2DFn = void (*)(void *,
+                               int64_t,
+                               int64_t,
+                               void *,
+                               int64_t,
+                               int64_t,
+                               void *,
+                               int64_t,
+                               int64_t,
+                               int64_t,
+                               int64_t,
+                               int64_t,
+                               int64_t);
+using SpeSoftmaxFn  = void (*)(void *,
+                              int64_t,
+                              const std::array<int64_t, 2> &,
+                              void *,
+                              int64_t,
+                              const std::array<int64_t, 2> &,
+                              int64_t,
+                              int64_t,
+                              void *);
+enum class SpeSoftmaxLayout { kCn, kNc };
+
+SpeUnary2DFn  BindSpeFloatUnary2D(uint64_t arch, SpeKernelDType dtype, mlir::speir::spekernel::spe_unary_op op);
+SpeBinary2DFn BindSpeFloatBinary2D(uint64_t arch, SpeKernelDType dtype, mlir::speir::spekernel::spe_binary_op op);
+SpeSoftmaxFn  BindSpeSoftmax(uint64_t arch, SpeKernelDType dtype, SpeSoftmaxLayout layout, bool logarithmic = false);
 
 // ND valid-tap reductions: exact dtype inventory, geometry remains external.
 SpeKernelNs SelectSpePoolNdMaxNcNs(SpeKernelTarget target, int dtype);

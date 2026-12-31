@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "backend/default/native_kernel.h"
+#include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
 #include <string_view>
 
@@ -12,9 +13,9 @@ class OperatorItem;
 namespace spacemit::operator_impl::detail {
 namespace ext              = mlir::speir::spekernel_ext;
 namespace sk               = mlir::speir::spekernel;
-using Unary2DFunction      = decltype(&sk::scalar::spe_unary_2d<float, float, sk::spe_unary_op::Relu>);
+using Unary2DFunction      = cinn::backends::SpeUnary2DFn;
 using UnaryInt8_2DFunction = decltype(&sk::scalar::spe_unary_2d_quantize<int8_t, int8_t, sk::spe_unary_op::Relu>);
-using Binary2DFunction     = decltype(&sk::scalar::spe_binary_2d<float, float, float, sk::spe_binary_op::ADD>);
+using Binary2DFunction     = cinn::backends::SpeBinary2DFn;
 using BinaryInt8_2DFunction =
     decltype(&sk::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, sk::spe_binary_op::ADD>);
 using Cast2DFunction = decltype(&sk::scalar::spe_cast_2d<float, _spe_fp16_>);
@@ -32,7 +33,7 @@ sk::spe_binary_op BinaryOperation(std::string_view kind);
 sk::spe_nary_op   NaryOperation(std::string_view kind);
 
 // Resolve only during dispatch initialization. Exact artifact selectors own
-// architecture fallback; these bindings preserve each extension's typed ABI.
+// architecture fallback. The core binds the shared floating-point kernels.
 Unary2DFunction         SelectUnary2D(uint64_t arch, DLDataType dtype, sk::spe_unary_op op);
 UnaryInt8_2DFunction    SelectUnaryInt8_2D(uint64_t arch, sk::spe_unary_op op);
 Binary2DFunction        SelectBinary2D(uint64_t arch, DLDataType dtype, sk::spe_binary_op op);

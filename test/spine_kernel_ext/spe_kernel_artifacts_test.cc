@@ -9,6 +9,7 @@
 
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_data_types.h"
+#include "spe_kernel_ext.h"
 #include "spe_kernel_op_types.h"
 #include "spert_arch_info.h"
 
@@ -57,6 +58,63 @@ TEST(SpeKernelArtifactsTest, NativeCapabilitiesMatchBuildConfiguration) {
 #else
     EXPECT_EQ(caps & kSpeKernelIme2, 0u);
 #endif
+}
+
+template <class T> void CheckNativeBindings(SpeKernelDType dtype) {
+    namespace sk  = mlir::speir::spekernel;
+    namespace ext = mlir::speir::spekernel_ext;
+    using B       = sk::spe_binary_op;
+    using U       = sk::spe_unary_op;
+    using Layout  = SpeSoftmaxLayout;
+    for (const uint64_t arch : { ScalarTarget().arch, RvvTarget(128).arch }) {
+        SCOPED_TRACE(arch);
+        const auto sigmoid = BindSpeFloatUnary2D(arch, dtype, U::Sigmoid);
+        const auto add     = BindSpeFloatBinary2D(arch, dtype, B::ADD);
+        const auto sub     = BindSpeFloatBinary2D(arch, dtype, B::SUB);
+        const auto mul     = BindSpeFloatBinary2D(arch, dtype, B::MUL);
+        const auto cn      = BindSpeSoftmax(arch, dtype, Layout::kCn);
+        const auto nc      = BindSpeSoftmax(arch, dtype, Layout::kNc);
+        const auto log_cn  = BindSpeSoftmax(arch, dtype, Layout::kCn, true);
+        const auto log_nc  = BindSpeSoftmax(arch, dtype, Layout::kNc, true);
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+        if (arch != 0) {
+            EXPECT_EQ(sigmoid, (&sk::rvv::spe_unary_2d<T, T, U::Sigmoid>) );
+            EXPECT_EQ(add, (&sk::rvv::spe_binary_2d<T, T, T, B::ADD>) );
+            EXPECT_EQ(sub, (&sk::rvv::spe_binary_2d<T, T, T, B::SUB>) );
+            EXPECT_EQ(mul, (&sk::rvv::spe_binary_2d<T, T, T, B::MUL>) );
+            EXPECT_EQ(cn, &sk::rvv::spe_softmax_cn<T>);
+            EXPECT_EQ(nc, &sk::rvv::spe_softmax_nc<T>);
+            EXPECT_EQ(log_cn, &ext::rvv::spe_log_softmax_cn<T>);
+            EXPECT_EQ(log_nc, &ext::rvv::spe_log_softmax_nc<T>);
+            continue;
+        }
+#endif
+        EXPECT_EQ(sigmoid, (&sk::scalar::spe_unary_2d<T, T, U::Sigmoid>) );
+        EXPECT_EQ(add, (&sk::scalar::spe_binary_2d<T, T, T, B::ADD>) );
+        EXPECT_EQ(sub, (&sk::scalar::spe_binary_2d<T, T, T, B::SUB>) );
+        EXPECT_EQ(mul, (&sk::scalar::spe_binary_2d<T, T, T, B::MUL>) );
+        EXPECT_EQ(cn, &sk::scalar::spe_softmax_cn<T>);
+        EXPECT_EQ(nc, &sk::scalar::spe_softmax_nc<T>);
+        EXPECT_EQ(log_cn, &ext::scalar::spe_log_softmax_cn<T>);
+        EXPECT_EQ(log_nc, &ext::scalar::spe_log_softmax_nc<T>);
+    }
+}
+
+TEST(SpeKernelArtifactsTest, NativeFloatBindingsRespectLinkedCapabilitiesAndLayout) {
+    CheckNativeBindings<float>(SpeKernelDType::kFloat32);
+    CheckNativeBindings<_spe_fp16_>(SpeKernelDType::kFloat16);
+}
+
+TEST(SpeKernelArtifactsTest, NativeFloatBindingsRejectOtherFamilies) {
+    using namespace mlir::speir::spekernel;
+    const auto arch = RvvTarget().arch;
+    // Valid integer instances belong to the integer dispatch path.
+    EXPECT_THROW(BindSpeFloatUnary2D(arch, SpeKernelDType::kInt8, spe_unary_op::Abs), std::invalid_argument);
+    EXPECT_THROW(BindSpeFloatBinary2D(arch, SpeKernelDType::kInt32, spe_binary_op::ADD), std::invalid_argument);
+    EXPECT_THROW(BindSpeSoftmax(arch, SpeKernelDType::kInt8, SpeSoftmaxLayout::kCn), std::invalid_argument);
+    EXPECT_THROW(BindSpeFloatUnary2D(arch, SpeKernelDType::kFloat32, spe_unary_op::UNARY_NONE), std::invalid_argument);
+    EXPECT_THROW(BindSpeFloatBinary2D(arch, SpeKernelDType::kFloat16, spe_binary_op::BINARY_NONE),
+                 std::invalid_argument);
 }
 
 TEST(SpeKernelArtifactsTest, PoolAndDepthwiseDispatchAndValidation) {

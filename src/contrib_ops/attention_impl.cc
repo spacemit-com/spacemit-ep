@@ -28,7 +28,8 @@
 namespace mlir::speir::speoperator::attention_detail {
 
 namespace {
-namespace sk = mlir::speir::spekernel;
+namespace sk        = mlir::speir::spekernel;
+namespace inventory = cinn::backends;
 
 [[noreturn]] void Fail(const char * reason) {
     std::fprintf(stderr, "AttentionForward: %s\n", reason);
@@ -115,12 +116,14 @@ template <typename T, int MB, int NB, bool Transposed> Kernels LookupAttentionKe
         result.pack_v        = result.pack_k;
         result.value_nk_view = true;
     }
-    result.copy    = sk::get_spe_memcpy2d_function(arch, sizeof(T));
-    result.softmax = pointwise::SelectSoftmax<T>(arch);
-    result.scale   = pointwise::SelectBinary<T, sk::spe_binary_op::MUL>(arch);
+    result.copy = sk::get_spe_memcpy2d_function(arch, sizeof(T));
+    constexpr auto dtype =
+        std::is_same_v<T, float> ? inventory::SpeKernelDType::kFloat32 : inventory::SpeKernelDType::kFloat16;
+    result.softmax = inventory::BindSpeSoftmax(arch, dtype, inventory::SpeSoftmaxLayout::kCn);
+    result.scale   = inventory::BindSpeFloatBinary2D(arch, dtype, sk::spe_binary_op::MUL);
     // The score and mask buffers contain native _Float16 or float elements.
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, _Float16>) {
-        result.add_mask = pointwise::SelectBinary<T, sk::spe_binary_op::ADD>(arch);
+        result.add_mask = inventory::BindSpeFloatBinary2D(arch, dtype, sk::spe_binary_op::ADD);
     }
     if constexpr (std::is_same_v<T, _spe_fp16_> && MB == 16 && NB == 32 && !Transposed) {
         namespace ske      = mlir::speir::spekernel_ext;
@@ -152,9 +155,8 @@ template <typename T, int MB, int NB, bool Transposed> Kernels LookupAttentionKe
 }
 
 template <typename T> Kernels ResolveAttentionKernels(uint64_t arch, int64_t vector_bits) {
-    namespace inventory = cinn::backends;
-    const int  fp16     = static_cast<int>(inventory::SpeKernelDType::kFloat16);
-    const bool ime2     = std::is_same_v<T, _spe_fp16_> &&
+    const int  fp16 = static_cast<int>(inventory::SpeKernelDType::kFloat16);
+    const bool ime2 = std::is_same_v<T, _spe_fp16_> &&
                       (inventory::SelectSpeMmt4dNs(arch, fp16, fp16, fp16, 16, 32, 8, false, EPILOGUE_TYPE_NONE).arch ==
                            inventory::SpeKernelArch::kIme2 ||
                        (inventory::NativeSpeKernelCapabilities() == 0 &&
