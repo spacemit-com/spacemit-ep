@@ -1001,8 +1001,10 @@ TEST(PatchEmbedFusion, Int8VitRequantSwinDequantHpAndNegativeControls) {
             EXPECT_TRUE(FindOps(*imported.program, "pd_op.conv2d").empty());
         }
 
-        // Full Default specialization lowers to 10-slot patch_embed_mmt4d with K3 HP 32x32x16 when scale is HP-safe
-        // (0.02 * 0.01 / 0.05 = 0.004 in [2^-8, 65504/(127^2*768)=0.00529]).
+        // Full Default specialization lowers to 10-slot patch_embed_mmt4d with HP epilogue when scale is HP-safe
+        // (0.02 * 0.01 / 0.05 = 0.004 in [2^-8, 65504/(127^2*768)=0.00529]): 32x32x16 on IME2 (K3), 8x16x8 on IME1.
+        const auto caps     = DefaultTestCapabilities();
+        const bool has_ime2 = caps.HasIme2() && caps.VlenBits() == 1024;
         {
             auto [g, d] = make_vit_int8(0.01f);
             OptimizedGraph opt(std::move(g), d, /*default_consumer=*/true);
@@ -1014,24 +1016,25 @@ TEST(PatchEmbedFusion, Int8VitRequantSwinDequantHpAndNegativeControls) {
             EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(5)));  // quant_scale
             EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(8)));  // x_scale
             EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(9)));  // x_zp
-            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("mb").data(), 32);
-            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("nb").data(), 32);
-            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("kb").data(), 16);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("mb").data(), has_ime2 ? 32 : 8);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("nb").data(), has_ime2 ? 32 : 16);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("kb").data(), has_ime2 ? 16 : 8);
             EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(6)));  // HP folds correction into bias
             EXPECT_FALSE(static_cast<bool>(pe_ops[0]->operand_source(7)));  // HP folds out_zp into bias
             EXPECT_FALSE(opt.Prepared("pd_op.colsum_colscale_hp").empty());
             EXPECT_FALSE(opt.Prepared("pd_op.matmul_mmt4d_pack_weight").empty());
         }
 
-        // Unsafe requant scale (0.02 * 0.015 / 0.05 = 0.006 > 0.00529) safely falls back to 16x32x16 ordinary INT8.
+        // Unsafe requant scale (0.02 * 0.015 / 0.05 = 0.006 > 0.00529) safely falls back to ordinary INT8
+        // (16x32x16 on IME2 / 8x16x8 on IME1).
         {
             auto [g, d] = make_vit_int8(0.015f);
             OptimizedGraph opt(std::move(g), d, /*default_consumer=*/true);
             const auto     pe_ops = opt.Forward("pd_op.patch_embed_mmt4d");
             ASSERT_EQ(pe_ops.size(), 1U);
-            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("mb").data(), 16);
-            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("nb").data(), 32);
-            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("kb").data(), 16);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("mb").data(), has_ime2 ? 16 : 8);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("nb").data(), has_ime2 ? 32 : 16);
+            EXPECT_EQ(pe_ops[0]->attribute<pir::Int64Attribute>("kb").data(), has_ime2 ? 16 : 8);
             EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(6)));  // quant_correction
             EXPECT_TRUE(static_cast<bool>(pe_ops[0]->operand_source(7)));  // quant_out_zp
             EXPECT_FALSE(opt.Prepared("pd_op.col_sum").empty());
