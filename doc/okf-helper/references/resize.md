@@ -2,7 +2,7 @@
 
 ## 作用域与实例
 
-`mlir::speir::spekernel_ext::{scalar,rvv}` 导出 `spe_resize{1,2,3}d_linear_nc` 和 `spe_resize{1,2,3}d_nearest_nc`。
+`mlir::speir::spekernel::{scalar,rvv}` 导出 `spe_resize{1,2,3}d_linear_nc` 和 `spe_resize{1,2,3}d_nearest_nc`。
 各空间维数的显式实例集合相同。
 
 | 内核类别 | scalar | RVV |
@@ -10,7 +10,7 @@
 | 线性插值（linear） | FP32、FP16、INT8，NB32，asymmetric / half_pixel | FP32、FP16，NB32，asymmetric / half_pixel |
 | 最近邻插值（nearest） | FP32、FP16、INT8，NB32，两种坐标模式及 floor / round_prefer_floor | 与 scalar 实例相同 |
 
-以上均为已注册的扩展实例。INT8 线性插值选择 scalar。未注册 IME 实例。一维调用通过长度为 1 的 H 轴复用现有二维内核。
+以上均为已注册的主库实例。INT8 线性插值选择 scalar。未注册 IME 实例。一维调用通过长度为 1 的 H 轴复用现有二维内核。
 三维线性插值依次处理八个采样点，以 FP32 累加，仅在最终写回时缩窄一次至 FP16。
 INT8 线性插值使用 `std::round`，最近邻直接复制存储值，不做再量化。新增维度暂无性能结论。
 

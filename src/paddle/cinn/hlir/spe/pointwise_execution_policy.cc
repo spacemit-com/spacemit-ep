@@ -9,7 +9,7 @@ std::optional<PointwiseExecutionProfile> ResolvePointwiseExecutionProfile(const 
                                                                           const framework::TargetCapabilities & caps) {
     const auto   encoded = call.Encode();
     const auto * kernel  = encoded.As<ir::Call>();
-    const auto * abi     = backends::GetKernelAbi("spekernel_ext", call.kernel);
+    const auto * abi     = backends::GetKernelAbi(backends::SpeStringAttr(kernel, "spe.name_space", ""), call.kernel);
     if (!abi || !abi->selector || abi->selector(caps.KernelTarget(), kernel).arch != backends::SpeKernelArch::kRvv) {
         return std::nullopt;
     }

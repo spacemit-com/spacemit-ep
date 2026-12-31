@@ -3,10 +3,10 @@
 ## 状态、作用域与架构
 
 - 完成硬件集成验证前，状态为 `experimental`。
-- 作用域为 `spekernel_ext`，语义分类为归一化。
+- 浮点 LayerNorm、RMSNorm、SimplifiedLayerNorm、SkipSimplifiedLayerNorm 由 `spekernel` 提供。量化 LayerNorm、InstanceNorm、GroupNorm 与空间归一化仍由 `spekernel_ext` 提供。
 - 支持 `scalar` 和 `rvv`，向量长度在运行时确定，使用 FP32 累加。
 - 各类归一化保留独立的公共入口。
-  包括 LayerNorm 在内的六类浮点归一化共用 `scalar/spe_norm_nc.cc` 和 `rvv/spe_norm_nc.cc`。
+  主库声明见 [spe_kernel_decl.h](../../../thirdparty/spine-kernel/inc/spe_kernel_decl.h)。EP 的逐行 InstanceNorm 和 GroupNorm 共用 `scalar/spe_norm_nc.cc` 与 `rvv/spe_norm_nc.cc`。
   `spe_kernel_ext_common_inner.h` 中的模板特化保留每类操作的统计方法和精度缩窄位置。
   同一架构的逐行处理逻辑共用寻址、归约遍历和仿射结果写回代码。这些浮点内核的接口约定不包含运行时归一化模式或量化封装。
   LayerNorm 为 TileCompiler 调用方保留了原有的独立量化入口。
@@ -161,7 +161,7 @@ N*G 较小时，并行度受独立区域的分配限制。
 
 ```cpp
 // One contiguous FP16 RMS row with FP32 affine/output.
-mlir::speir::spekernel_ext::scalar::spe_rms_norm_nc<_spe_fp16_, float>(
+mlir::speir::spekernel::scalar::spe_rms_norm_nc<_spe_fp16_, float>(
     x, 0, c * sizeof(_spe_fp16_), sizeof(_spe_fp16_), gamma,
     y, 0, c * sizeof(float), sizeof(float), 1, c, 1e-5f);
 ```

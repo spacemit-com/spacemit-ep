@@ -847,7 +847,7 @@ TEST(SpeFlashAttentionTest, ScalarOnlineSoftmaxAndAccumulatorRoundTrip) {
     std::vector<uint8_t>         acc_buf(static_cast<size_t>(nc * acc_art.acc_tile_bytes), 0xCC);
     const std::array<int64_t, 2> acc_stride = { nc * acc_art.acc_tile_bytes, acc_art.acc_tile_bytes };
     acc_art.fn(p0_pack.data(), { (K0 / 8) * 256, 256 }, v0_pack.data(), { (K0 / 8) * 512, 512 }, acc_buf.data(),
-               acc_stride, M, N, K0 / 8, true);
+               acc_stride, M, N, K0, true);
 
     // With alpha=1 and l=1, flash_acc_finalize must match spe_dense_epilogue_finalize(NONE) bit-for-bit!
     std::vector<float>      ones(M, 1.0f);
@@ -865,7 +865,7 @@ TEST(SpeFlashAttentionTest, ScalarOnlineSoftmaxAndAccumulatorRoundTrip) {
     }
     rs_art.fn(acc_buf.data(), M, nc, alpha.data());
     acc_art.fn(p1_pack.data(), { (K1 / 8) * 256, 256 }, v1_pack.data(), { (K1 / 8) * 512, 512 }, acc_buf.data(),
-               acc_stride, M, N, K1 / 8, false);
+               acc_stride, M, N, K1, false);
     std::vector<_spe_fp16_> got(M * N);
     fin_art.fn(acc_buf.data(), got.data(), N * 2, M, N, nc, l.data());
 
@@ -973,13 +973,13 @@ TEST(SpeFlashAttentionTest, Ime2KChunkAccRescaleAndFinalizeRoundTrip) {
 
             run_on_ime2([&]() {
                 acc_art.fn(p0_pack.data(), { (K0 / 8) * 256, 256 }, v0_pack.data(), { (K0 / 8) * 512, 512 },
-                           acc_buf.data(), acc_stride, M, N, K0 / 8, true);
+                           acc_buf.data(), acc_stride, M, N, K0, true);
                 fin_art.fn(acc_buf.data(), out_flash_id.data(), N * 2, M, N, nc, ones.data());
                 ep_art.fn(acc_buf.data(), acc_stride, 0, 1, nullptr, { 0, 0 }, out_ep_none.data(),
                           { 16 * N * 2, N * 2 }, M, N, 0, 0, nullptr);
                 rs_art.fn(acc_buf.data(), M, nc, alpha.data());
                 acc_art.fn(p1_pack.data(), { (K1 / 8) * 256, 256 }, v1_pack.data(), { (K1 / 8) * 512, 512 },
-                           acc_buf.data(), acc_stride, M, N, K1 / 8, false);
+                           acc_buf.data(), acc_stride, M, N, K1, false);
                 fin_art.fn(acc_buf.data(), got.data(), N * 2, M, N, nc, l.data());
             });
 

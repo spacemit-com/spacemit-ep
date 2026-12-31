@@ -12,8 +12,9 @@
 #include <vector>
 
 namespace {
+namespace sk  = mlir::speir::spekernel;
 namespace ext = mlir::speir::spekernel_ext;
-using Kernel  = decltype(&ext::scalar::spe_softmax_nc<float>);
+using Kernel  = decltype(&sk::scalar::spe_softmax_nc<float>);
 
 struct Implementation {
     const char * name;
@@ -24,10 +25,10 @@ struct Implementation {
 template <class T, bool logarithmic = true> std::vector<Implementation> Implementations() {
     if constexpr (!logarithmic) {
         return {
-            { "scalar", ext::scalar::spe_softmax_nc<T>, ext::scalar::spe_softmax_cn<T> }
+            { "scalar", sk::scalar::spe_softmax_nc<T>, sk::scalar::spe_softmax_cn<T> }
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
             ,
-            { "rvv",    ext::rvv::spe_softmax_nc<T>,    ext::rvv::spe_softmax_cn<T>    }
+            { "rvv",    sk::rvv::spe_softmax_nc<T>,    sk::rvv::spe_softmax_cn<T>    }
 #endif
         };
     }
@@ -110,7 +111,7 @@ void Check(bool    nc,
             std::vector<unsigned char> output(guard + rows * output_row_bytes + 32, 0xA5);
             auto &                     result             = in_place ? input : output;
             auto                       expected_bytes     = result;
-            const int64_t              workspace_elements = ext::SoftmaxWorkspaceElements(nc, c, n);
+            const int64_t              workspace_elements = sk::SoftmaxWorkspaceElements(nc, c, n);
             constexpr float            workspace_guard    = -12345.5f;
             std::vector<float>         workspace(workspace_elements + 2, workspace_guard);
             (nc ? implementation.nc : implementation.cn)(input.data(), input_offset, { input_pitch, sizeof(T) },
@@ -167,7 +168,7 @@ template <class T, bool logarithmic> void CheckSingleColumn() {
         for (int64_t i = 0; i < n; ++i) {
             row[i] = static_cast<T>(((i * 37) % 97 - 48) / 16.0);
         }
-        std::vector<float> scratch(ext::SoftmaxWorkspaceElements(false, 1, n));
+        std::vector<float> scratch(sk::SoftmaxWorkspaceElements(false, 1, n));
         impl.cn(row.data(), 0, { n * bytes, bytes }, reference.data(), 0, { n * bytes, bytes }, 1, n, scratch.data());
         for (auto input_step : { 1, 2 }) {
             for (auto output_step : { 1, 2 }) {
@@ -279,39 +280,40 @@ TEST(LogSoftmaxTest, DispatchUsesTargetCapabilityAndRejectsIntegerStorage) {
     target.fields.vector_info              = 128;
     target.fields.core_ext_info.fields.rvv = 1;
     for (const auto dtype : { SpeKernelDTypeId("float"), SpeKernelDTypeId("_spe_fp16_") }) {
-        for (auto selector : { SelectSpeLogSoftmaxNcNs, SelectSpeLogSoftmaxCnNs, SelectSpeSoftmaxExtNs }) {
+        for (auto selector :
+             { SelectSpeLogSoftmaxNcNs, SelectSpeLogSoftmaxCnNs, SelectSpeSoftmaxNcNs, SelectSpeSoftmaxCnNs }) {
             // Cross-compilation describes the deployed library's capabilities,
             // independently of the host executing this selection test.
             EXPECT_EQ(selector(SpeKernelTarget{ 0, kSpeKernelRvv }, dtype).arch, SpeKernelArch::kScalar);
             EXPECT_EQ(selector(SpeKernelTarget{ target.value, 0 }, dtype).arch, SpeKernelArch::kScalar);
             const auto selected = selector(SpeKernelTarget{ target.value, kSpeKernelRvv }, dtype);
-            EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernelExt);
+            EXPECT_EQ(selected.scope, selector == SelectSpeLogSoftmaxNcNs || selector == SelectSpeLogSoftmaxCnNs ?
+                                          SpeKernelScope::kSpeKernelExt :
+                                          SpeKernelScope::kSpeKernel);
             EXPECT_EQ(selected.arch, SpeKernelArch::kRvv);
         }
     }
     EXPECT_THROW(SelectSpeLogSoftmaxNcNs(target.value, SpeKernelDTypeId("int8_t")), std::invalid_argument);
-    EXPECT_THROW(SelectSpeSoftmaxExtNs(target.value, SpeKernelDTypeId("int8_t")), std::invalid_argument);
+    EXPECT_THROW(SelectSpeSoftmaxCnNs(target.value, SpeKernelDTypeId("int8_t")), std::invalid_argument);
 }
 
 TEST(SoftmaxWorkspaceTest, SharedAllocationContractRejectsOverflow) {
     const int64_t limit = std::numeric_limits<int64_t>::max();
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(false, 9, 131), 139);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(true, 7, 13), 98);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(false, 0, limit), 0);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(true, limit, -1), 0);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(false, 1, limit - 8), limit);
-    EXPECT_THROW(ext::SoftmaxWorkspaceElements(false, 1, limit - 7), std::overflow_error);
-    EXPECT_THROW(ext::SoftmaxWorkspaceElements(true, 1, limit), std::overflow_error);
-    EXPECT_EQ(ext::SoftmaxWorkspaceElements(true, limit / 2, 1), limit - 1);
-    EXPECT_THROW(ext::SoftmaxWorkspaceElements(true, limit / 2 + 1, 1), std::overflow_error);
+    EXPECT_EQ(sk::SoftmaxWorkspaceElements(false, 9, 131), 139);
+    EXPECT_EQ(sk::SoftmaxWorkspaceElements(true, 7, 13), 98);
+    EXPECT_EQ(sk::SoftmaxWorkspaceElements(false, 0, limit), 0);
+    EXPECT_EQ(sk::SoftmaxWorkspaceElements(true, limit, -1), 0);
+    EXPECT_EQ(sk::SoftmaxWorkspaceElements(false, 1, limit - 8), limit);
+    EXPECT_THROW(sk::SoftmaxWorkspaceElements(false, 1, limit - 7), std::overflow_error);
+    EXPECT_THROW(sk::SoftmaxWorkspaceElements(true, 1, limit), std::overflow_error);
+    EXPECT_EQ(sk::SoftmaxWorkspaceElements(true, limit / 2, 1), limit - 1);
+    EXPECT_THROW(sk::SoftmaxWorkspaceElements(true, limit / 2 + 1, 1), std::overflow_error);
 }
 
-// The public spekernel keeps its original NC (rows) and CN (columns) ABI.
-// Its row and reduction counts map to c and n in the extension workspace rule.
-using PublicKernel = decltype(&mlir::speir::spekernel::scalar::spe_softmax_nc<float>);
+using PublicKernel = decltype(&sk::scalar::spe_softmax_cn<float>);
 
-// Compact inputs and independently pitched outputs ensure the CN fast path
-// respects output geometry. Exact scratch capacity guards the RVV NC row-max
+// Compact inputs and independently pitched outputs ensure the NC fast path
+// respects output geometry. Exact scratch capacity guards the RVV CN row-max
 // batch and its remainder without relying on allocator padding.
 template <class T> void CheckSoftmaxWorkspace(PublicKernel kernel, bool nc, int64_t n, int64_t c) {
     const int64_t  rows = nc ? n : c, columns = nc ? c : n;
@@ -326,9 +328,9 @@ template <class T> void CheckSoftmaxWorkspace(PublicKernel kernel, bool nc, int6
     }
     const auto         source          = input;
     constexpr float    workspace_guard = -12345.5f;
-    std::vector<float> workspace(ext::SoftmaxWorkspaceElements(!nc, n, c) + 2, workspace_guard);
-    kernel(input.data(), 0, columns * sizeof(T), output.data(), 0, output_pitch * sizeof(T), n, c,
-           workspace.data() + 1);
+    std::vector<float> workspace(sk::SoftmaxWorkspaceElements(!nc, n, c) + 2, workspace_guard);
+    kernel(input.data(), 0, { columns * int64_t(sizeof(T)), sizeof(T) }, output.data(), 0,
+           { output_pitch * int64_t(sizeof(T)), sizeof(T) }, n, c, workspace.data() + 1);
     EXPECT_EQ(workspace.front(), workspace_guard);
     EXPECT_EQ(workspace.back(), workspace_guard);
     EXPECT_EQ(input, source);
@@ -351,15 +353,15 @@ template <class T> void CheckSoftmaxWorkspace(PublicKernel kernel, bool nc, int6
     EXPECT_EQ(output.back(), output_guard);
 }
 
-TEST(SoftmaxWorkspaceTest, ScalarCnCompactInputRespectsOutputPitch) {
-    CheckSoftmaxWorkspace<float>(mlir::speir::spekernel::scalar::spe_softmax_cn<float>, false, 7, 13);
-    CheckSoftmaxWorkspace<_spe_fp16_>(mlir::speir::spekernel::scalar::spe_softmax_cn<_spe_fp16_>, false, 7, 13);
+TEST(SoftmaxWorkspaceTest, ScalarNcCompactInputRespectsOutputPitch) {
+    CheckSoftmaxWorkspace<float>(sk::scalar::spe_softmax_nc<float>, false, 7, 13);
+    CheckSoftmaxWorkspace<_spe_fp16_>(sk::scalar::spe_softmax_nc<_spe_fp16_>, false, 7, 13);
 }
 
-TEST(SoftmaxWorkspaceTest, Fp16NcRowBatchAndTailFitSharedCapacity) {
-    std::vector<PublicKernel> kernels{ mlir::speir::spekernel::scalar::spe_softmax_nc<_spe_fp16_> };
+TEST(SoftmaxWorkspaceTest, Fp16CnRowBatchAndTailFitSharedCapacity) {
+    std::vector<PublicKernel> kernels{ sk::scalar::spe_softmax_cn<_spe_fp16_> };
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
-    kernels.push_back(mlir::speir::spekernel::rvv::spe_softmax_nc<_spe_fp16_>);
+    kernels.push_back(sk::rvv::spe_softmax_cn<_spe_fp16_>);
 #endif
     for (auto kernel : kernels) {
         for (int64_t n : { 8, 9 }) {

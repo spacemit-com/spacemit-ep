@@ -1155,7 +1155,7 @@ ir::stmt::BlockRef LowerConv2dDwPackWeight(const OpTileInvocation & invocation, 
         {
             WholeBase(input_view), WholeBase(output_view), ir::Expr(ic), ir::Expr(kh), ir::Expr(kw), ir::Expr(nb)
     },
-        { ir::Expr(output_view.tensor) }, { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype } });
+        { ir::Expr(output_view.tensor) }, { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype } });
     return WrapWholeOutput(invocation, call);
 }
 
@@ -1191,7 +1191,7 @@ ir::stmt::BlockRef LowerConv2dGdwPackWeight(const OpTileInvocation & invocation,
         "spe_conv2d_gdw_pack_weight",
         { WholeBase(input_view), WholeBase(output_view), ir::Expr(ic), ir::Expr(kh), ir::Expr(kw), ir::Expr(nb),
           ir::Expr(mult) },
-        { ir::Expr(output_view.tensor) }, { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype } });
+        { ir::Expr(output_view.tensor) }, { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype } });
     return WrapWholeOutput(invocation, call);
 }
 
@@ -1216,7 +1216,7 @@ ir::stmt::BlockRef LowerCast(const OpTileInvocation & invocation, const TileLowe
           Fold(ir::Mul::Make(rectangle.output.row_stride_elements, E(out_bytes))),
           rectangle.output.rows, rectangle.output.cols },
         { ir::Expr(output.storage.tensor), out_offset },
-        { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", SpeDtypeName(input.tensor->type()) },
+        { { "spe.name_space", "spekernel" }, { "spe.dtype", SpeDtypeName(input.tensor->type()) },
           { "spe.out_dtype", SpeDtypeName(output.storage.tensor->type()) } });
     return WrapPointwiseLoopNest(rectangle.loop, ir::stmt::BlockRef({ ir::stmt::Evaluate(call) }));
 }

@@ -1,5 +1,7 @@
 # IME2 扩展内核
 
+IME2 的 DirectConv 打包和分 K 累加由[主库](../../thirdparty/spine-kernel/doc/operators/kchunk.md) 提供。累加传本次有效长度 `k`，打包步长仍按块计算。EP 的 FlashAttention 专用 PV 入口保留块数 `kc`。
+
 `spe_direct_conv2d_pack<Panel<T, MB, KB>>` 在 IME2 VLENB128 上导出 FP16 M16K8 和 INT8 M16K16 两种特化。
 两者都使用与数据类型对应的 IME2 `spe_pack_v2` 和 `spe_pack_slide_v2` 处理可读取的图像行。
 RVV 填充操作负责整行填充和开头需要完整填充的 M 块。三种调用使用相同的标量填充值，M/K 尾块也不例外。

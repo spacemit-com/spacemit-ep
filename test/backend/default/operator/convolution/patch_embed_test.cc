@@ -1581,9 +1581,9 @@ TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts
 
         // Ground-truth quantized inputs from actual spe_quantize_2d (under default FE_TONEAREST).
         std::vector<int8_t> expected_q(x_vals.size(), 0);
-        sk_ext::spe_quantize_2d<float, int8_t>(x_vals.data(), 0, static_cast<int64_t>(x_vals.size()), expected_q.data(),
-                                               0, static_cast<int64_t>(x_vals.size()), 1,
-                                               static_cast<int64_t>(x_vals.size()), kXs, kXz);
+        mlir::speir::spekernel::scalar::spe_quantize_2d<float, int8_t>(
+            x_vals.data(), 0, static_cast<int64_t>(x_vals.size()), expected_q.data(), 0,
+            static_cast<int64_t>(x_vals.size()), 1, static_cast<int64_t>(x_vals.size()), kXs, kXz);
 
         int64_t              mb = 8, nb = 16, kb = 8;
         const int64_t        nc = (kOc + nb - 1) / nb;
@@ -1667,9 +1667,9 @@ TEST(OperatorPatchEmbed, Int8DirectPackMultiPanelRoundingSpeQuantizeAndContracts
             -0.0f, 4.5f, -4.5f, 5.5f,  -5.5f, 6.5f,  7.5f, 8.5f,  9.5f,
         };
         std::vector<int8_t> expected_ties(half_ties.size(), 0);
-        sk_ext::spe_quantize_2d<float, int8_t>(half_ties.data(), 0, static_cast<int64_t>(half_ties.size()),
-                                               expected_ties.data(), 0, static_cast<int64_t>(half_ties.size()), 1,
-                                               static_cast<int64_t>(half_ties.size()), 1.0f, kXz);
+        mlir::speir::spekernel::scalar::spe_quantize_2d<float, int8_t>(
+            half_ties.data(), 0, static_cast<int64_t>(half_ties.size()), expected_ties.data(), 0,
+            static_cast<int64_t>(half_ties.size()), 1, static_cast<int64_t>(half_ties.size()), 1.0f, kXz);
         xs_v = 1.0f;
         std::vector<double> half_d(half_ties.begin(), half_ties.end());
         x_pit.Fill(half_d);

@@ -145,9 +145,11 @@ void spe_layernorm_quantize_nc(void *  in,
     auto *        half_beta  = values + 2 * c;
     // Affine parameters retain their external FP32 ABI, but the internal LN
     // operates on FP16 data and affine. Convert only once across all rows.
-    rvv::spe_cast_2d<float, _spe_fp16_>(gamma, gamma_offset, c * sizeof(float), half_gamma, 0, row_bytes, 1, c);
+    spekernel::rvv::spe_cast_2d<float, _spe_fp16_>(gamma, gamma_offset, c * sizeof(float), half_gamma, 0, row_bytes, 1,
+                                                   c);
     if (beta != nullptr) {
-        rvv::spe_cast_2d<float, _spe_fp16_>(beta, beta_offset, c * sizeof(float), half_beta, 0, row_bytes, 1, c);
+        spekernel::rvv::spe_cast_2d<float, _spe_fp16_>(beta, beta_offset, c * sizeof(float), half_beta, 0, row_bytes, 1,
+                                                       c);
     }
     const auto * input         = static_cast<const int8_t *>(in) + in_offset;
     auto *       output        = static_cast<int8_t *>(out) + out_offset;

@@ -656,20 +656,20 @@ __attribute__((always_inline)) inline void Boxes(const FusedGeometry & g,
 // Sigmoid over the class rows of one batch: a strided row map with no
 // workspace, so the registered kernel handles it.
 template <typename T>
-__attribute__((always_inline)) inline void Classes(const FusedGeometry &              g,
-                                                   const YoloOperand *                inputs,
-                                                   const YoloOperand &                output,
-                                                   const sk::spe_unary_function_def & sigmoid,
-                                                   int64_t                            batch,
-                                                   int64_t                            column_begin,
-                                                   int64_t                            output_column_begin,
-                                                   int64_t                            columns) {
+__attribute__((always_inline)) inline void Classes(const FusedGeometry &      g,
+                                                   const YoloOperand *        inputs,
+                                                   const YoloOperand &        output,
+                                                   const pointwise::Sigmoid & sigmoid,
+                                                   int64_t                    batch,
+                                                   int64_t                    column_begin,
+                                                   int64_t                    output_column_begin,
+                                                   int64_t                    columns) {
     const RowAccess raw = MakeRowAccess(inputs[0], batch, g.element_bytes);
     const RowAccess out = MakeRowAccess(output, batch, g.element_bytes);
     for (int64_t index = 0; index < g.classes; ++index) {
         sigmoid(const_cast<unsigned char *>(RowAddress(raw, g.class_channel + index, column_begin)), 0, g.element_bytes,
                 const_cast<unsigned char *>(RowAddress(out, g.grid + index, output_column_begin)), 0, g.element_bytes,
-                columns, nullptr);
+                1, columns, nullptr);
     }
 }
 
@@ -714,14 +714,14 @@ inline YoloOperand WindowDescriptor(void *              rows,
 }
 
 template <typename T>
-__attribute__((always_inline)) inline void DecodePositionMajor(const FusedGeometry &              g,
-                                                               const YoloOperand *                inputs,
-                                                               const YoloOperand &                output,
-                                                               const sk::spe_unary_function_def & sigmoid,
-                                                               float *                            scratch,
-                                                               int64_t                            window_lanes,
-                                                               int64_t                            begin,
-                                                               int64_t                            end) {
+__attribute__((always_inline)) inline void DecodePositionMajor(const FusedGeometry &      g,
+                                                               const YoloOperand *        inputs,
+                                                               const YoloOperand &        output,
+                                                               const pointwise::Sigmoid & sigmoid,
+                                                               float *                    scratch,
+                                                               int64_t                    window_lanes,
+                                                               int64_t                    begin,
+                                                               int64_t                    end) {
     const int64_t channels = g.grid * g.bins + g.classes;
     auto *        rows     = reinterpret_cast<T *>(scratch);
     const auto    rows_end = reinterpret_cast<uintptr_t>(rows + channels * window_lanes);
@@ -767,14 +767,14 @@ __attribute__((always_inline)) inline void DecodePositionMajor(const FusedGeomet
 //     on K3). So the worker stages a block of positions into a channel-major
 //     window first and runs the same kernel over the window.
 template <typename T, bool kPositionMajor>
-__attribute__((always_inline)) inline void DecodeFused(const FusedGeometry &              g,
-                                                       const YoloOperand *                inputs,
-                                                       const YoloOperand &                output,
-                                                       const sk::spe_unary_function_def & sigmoid,
-                                                       float *                            stage,
-                                                       int64_t                            window_lanes,
-                                                       int64_t                            begin,
-                                                       int64_t                            end) {
+__attribute__((always_inline)) inline void DecodeFused(const FusedGeometry &      g,
+                                                       const YoloOperand *        inputs,
+                                                       const YoloOperand &        output,
+                                                       const pointwise::Sigmoid & sigmoid,
+                                                       float *                    stage,
+                                                       int64_t                    window_lanes,
+                                                       int64_t                    begin,
+                                                       int64_t                    end) {
     if constexpr (kPositionMajor) {
         rvv::DecodePositionMajor<T>(g, inputs, output, sigmoid, stage, window_lanes, begin, end);
         return;
@@ -875,14 +875,14 @@ float * StagingRegion(const StagingPlan & plan, const spert::SharedBufferView & 
 
 // Dispatch for the row-dense case. Without RVV, or without a sigmoid kernel for
 // this dtype, the scalar reference answers -- it is the same math, just slower.
-void DecodeRowDense(const FusedGeometry &              g,
-                    const YoloOperand *                inputs,
-                    const YoloOperand &                output,
-                    const sk::spe_unary_function_def & sigmoid,
-                    const StagingPlan &                plan,
-                    float *                            stage,
-                    int64_t                            begin,
-                    int64_t                            end) {
+void DecodeRowDense(const FusedGeometry &      g,
+                    const YoloOperand *        inputs,
+                    const YoloOperand &        output,
+                    const pointwise::Sigmoid & sigmoid,
+                    const StagingPlan &        plan,
+                    float *                    stage,
+                    int64_t                    begin,
+                    int64_t                    end) {
 #if defined(__riscv_v)
     // The position-major driver reads and writes through the worker's scratch, so
     // it has nothing to run on without it.
@@ -915,14 +915,9 @@ void DecodeRowDense(const FusedGeometry &              g,
 
 // The kernel registry lookup is a process-wide constant (arch and dtype never
 // change), so it happens once rather than once per operator call.
-const sk::spe_unary_function_def & SigmoidKernel(DLDataType dtype) {
-    const auto resolve = [](DLDataType wanted) {
-        const std::type_info & type = wanted == ::spacemit::core::dtype::kFloat16 ? typeid(_Float16) : typeid(float);
-        return sk::get_spe_unary_function(workspace_detail::DefaultBackendArch(), type, type,
-                                          sk::spe_unary_op::Sigmoid);
-    };
-    static const sk::spe_unary_function_def fp32 = resolve(::spacemit::core::dtype::kFloat32);
-    static const sk::spe_unary_function_def fp16 = resolve(::spacemit::core::dtype::kFloat16);
+const pointwise::Sigmoid & SigmoidKernel(DLDataType dtype) {
+    static const auto fp32 = pointwise::SelectSigmoid<float>(workspace_detail::DefaultBackendArch());
+    static const auto fp16 = pointwise::SelectSigmoid<_spe_fp16_>(workspace_detail::DefaultBackendArch());
     return dtype == ::spacemit::core::dtype::kFloat16 ? fp16 : fp32;
 }
 

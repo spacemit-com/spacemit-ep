@@ -43,30 +43,6 @@ void spe_conv2d_transpose_mmt4d_pack_weight(const typename Dst::raw_elem_t * wei
     }
 }
 
-template <typename T>
-void spe_conv2d_transpose_finalize(const float *          acc,
-                                   const float *          bias,
-                                   T *                    output,
-                                   std::array<int64_t, 2> output_size,
-                                   std::array<int64_t, 2> acc_stride,
-                                   std::array<int64_t, 2> output_stride,
-                                   int64_t                channels,
-                                   float                  clip_min,
-                                   float                  clip_max) {
-    for (int64_t h = 0; h < output_size[0]; ++h) {
-        for (int64_t w = 0; w < output_size[1]; ++w) {
-            for (int64_t c = 0; c < channels; ++c) {
-                float v = acc[h * acc_stride[0] + w * acc_stride[1] + c];
-                if (bias) {
-                    v += bias[c];
-                }
-                output[h * output_stride[0] + w * output_stride[1] + c] =
-                    static_cast<T>(std::min(std::max(v, clip_min), clip_max));
-            }
-        }
-    }
-}
-
 template decltype(spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>)
     spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>;
 template decltype(spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 16, 8>>)
@@ -77,6 +53,4 @@ SPE_CONVTRANSPOSE_INSTANTIATE_PACK(float, 16, true)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, 32, false)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, 32, true)
 SPE_CONVTRANSPOSE_INSTANTIATE_PACK(_spe_fp16_, 16, true)
-SPE_CONVTRANSPOSE_INSTANTIATE_FINALIZE(float)
-SPE_CONVTRANSPOSE_INSTANTIATE_FINALIZE(_spe_fp16_)
 }  // namespace mlir::speir::spekernel_ext::scalar

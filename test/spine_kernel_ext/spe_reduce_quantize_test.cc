@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 #include <algorithm>
 #include <array>
 #include <cfenv>
@@ -14,20 +14,20 @@
 #include <vector>
 
 namespace {
-namespace ext = mlir::speir::spekernel_ext;
-using mlir::speir::spekernel::spe_reduce_op;
-using Kernel = decltype(&ext::scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceSum>);
+namespace sk = mlir::speir::spekernel;
+using sk::spe_reduce_op;
+using Kernel = decltype(&sk::scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceSum>);
 
 template <typename Check> void ForEachKernelPair(Check check) {
-    check(true, ext::scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceSum>,
-          ext::scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>);
-    check(false, ext::scalar::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceSum>,
-          ext::scalar::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceMean>);
+    check(true, sk::scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceSum>,
+          sk::scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>);
+    check(false, sk::scalar::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceSum>,
+          sk::scalar::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceMean>);
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
-    check(true, ext::rvv::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceSum>,
-          ext::rvv::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>);
-    check(false, ext::rvv::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceSum>,
-          ext::rvv::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceMean>);
+    check(true, sk::rvv::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceSum>,
+          sk::rvv::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>);
+    check(false, sk::rvv::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceSum>,
+          sk::rvv::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceMean>);
 #endif
 }
 
@@ -58,11 +58,11 @@ TEST(SpeReduceQuantized, SingleColumnRealMeanIgnoresOutputEncoding) {
         kernel(input, 1, { 1, 1 }, &output, 0, { sizeof(T), sizeof(T) }, 1, 3, .25f, 1, 4.f, 5);
         EXPECT_EQ(static_cast<float>(output), .5f);
     };
-    check(ext::scalar::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>, float{});
-    check(ext::scalar::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>, _spe_fp16_{});
+    check(sk::scalar::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>, float{});
+    check(sk::scalar::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>, _spe_fp16_{});
 #ifdef SPACEMIT_SPEKERNEL_TEST_RVV
-    check(ext::rvv::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>, float{});
-    check(ext::rvv::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>, _spe_fp16_{});
+    check(sk::rvv::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>, float{});
+    check(sk::rvv::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>, _spe_fp16_{});
 #endif
 }
 

@@ -598,7 +598,7 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                         PackBChunk(b, b_base, b_n_stride, b_k_stride, ni, nt, k_begin, k_valid, packed_b, b_row_local,
                                    pad_b, scratch + alias_stage_offset_);
                         kchunk_.mmt4d_acc(packed_a, { a_row_local, a_block_ }, packed_b, { b_row_local, b_block_ },
-                                          acc_buf, acc_stride, mt, nt, kc_local, k_begin == 0);
+                                          acc_buf, acc_stride, mt, nt, k_valid, k_begin == 0);
                     }
                     auto   ep      = MakeEpilogue(cols, rows, scales, biases);
                     auto * out_ptr = static_cast<uint8_t *>(detail::BufferData(outputs[0])) +
@@ -709,11 +709,11 @@ class SpineMatmulMmt4dDispatch final : public ComputeDispatch {
                                 if (stage_in_tcm) {
                                     kchunk_.mmt4d_acc(packed_a, { a_row_local, a_block_ }, packed_b,
                                                       { b_row_local, b_block_ }, acc_tcm, local_acc_str, mt, nt,
-                                                      kc_local, k_begin == range.k_begin);
+                                                      k_valid, k_begin == range.k_begin);
                                 } else {
                                     kchunk_.mmt4d_acc(packed_a, { a_row_local, a_block_ }, packed_b,
                                                       { b_row_local, b_block_ }, cur_partials + partial_off,
-                                                      macro_acc_stride, mt, nt, kc_local, k_begin == range.k_begin);
+                                                      macro_acc_stride, mt, nt, k_valid, k_begin == range.k_begin);
                                 }
                             }
                             if (stage_in_tcm) {

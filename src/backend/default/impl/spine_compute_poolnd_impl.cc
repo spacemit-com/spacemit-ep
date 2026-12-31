@@ -8,11 +8,11 @@
 #include "core/core.h"
 #include "paddle/common/pool_geometry.h"
 #include "spe_kernel_artifacts.h"
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 #include <tuple>
 
 namespace spacemit::operator_impl {
-namespace ext       = mlir::speir::spekernel_ext;
+namespace sk        = mlir::speir::spekernel;
 namespace artifacts = cinn::backends;
 
 namespace {
@@ -76,9 +76,9 @@ int64_t WindowTaps(const PoolNdConfig & config) {
 }
 
 template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDispatch {
-    using Max      = decltype(&ext::scalar::spe_poolnd_max_nc<T>);
-    using Avg      = decltype(&ext::scalar::spe_poolnd_avg_nc<T>);
-    using QuantAvg = decltype(&ext::scalar::spe_poolnd_avg_quantize_nc<int8_t>);
+    using Max      = decltype(&sk::scalar::spe_poolnd_max_nc<T>);
+    using Avg      = decltype(&sk::scalar::spe_poolnd_avg_nc<T>);
+    using QuantAvg = decltype(&sk::scalar::spe_poolnd_avg_quantize_nc<int8_t>);
 
   public:
     SpinePoolNdWindowDispatch(const OperatorItem &                 item,
@@ -114,25 +114,25 @@ template <typename T> class SpinePoolNdWindowDispatch final : public ComputeDisp
         }
         if (config_.average) {
             if constexpr (std::is_same_v<T, int8_t>) {
-                kernels.quantized = ext::scalar::spe_poolnd_avg_quantize_nc<int8_t>;
+                kernels.quantized = sk::scalar::spe_poolnd_avg_quantize_nc<int8_t>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
                 if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                    kernels.quantized = ext::rvv::spe_poolnd_avg_quantize_nc<int8_t>;
+                    kernels.quantized = sk::rvv::spe_poolnd_avg_quantize_nc<int8_t>;
                 }
 #endif
             } else {
-                kernels.average = ext::scalar::spe_poolnd_avg_nc<T>;
+                kernels.average = sk::scalar::spe_poolnd_avg_nc<T>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
                 if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                    kernels.average = ext::rvv::spe_poolnd_avg_nc<T>;
+                    kernels.average = sk::rvv::spe_poolnd_avg_nc<T>;
                 }
 #endif
             }
         } else {
-            kernels.maximum = ext::scalar::spe_poolnd_max_nc<T>;
+            kernels.maximum = sk::scalar::spe_poolnd_max_nc<T>;
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
             if (ns.arch == artifacts::SpeKernelArch::kRvv) {
-                kernels.maximum = ext::rvv::spe_poolnd_max_nc<T>;
+                kernels.maximum = sk::rvv::spe_poolnd_max_nc<T>;
             }
 #endif
         }

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "contrib_ops/pointwise_kernels.h"
 #include "contrib_ops/whole_operator_workspace.h"
 #include "core/core.h"
 #include "spacemit_epc_core.h"
@@ -20,8 +21,8 @@ struct Kernels {
     int64_t                                        mb{}, nb{}, kb{};
     spekernel::spe_pack_function_def               pack_a, pack_k, pack_v;
     spekernel::spe_mmt4d_function_def              gemm;
-    spekernel::spe_softmax_function_def            softmax;
-    spekernel::spe_binary_function_def             scale, add_mask;
+    pointwise::Softmax                             softmax{};
+    pointwise::Binary                              scale{}, add_mask{};
     spekernel::spe_memcpy2d_function_def           copy;
     bool                                           value_nk_view{};
     spekernel_ext::spe_mmt4d_kchunk_acc_fn         pv_acc{ nullptr };

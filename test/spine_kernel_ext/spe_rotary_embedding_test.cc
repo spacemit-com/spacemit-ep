@@ -129,8 +129,8 @@ TEST(SpeRotaryEmbeddingTest, RvvBitExactMatchesScalarAcrossAllLanes) {
     arch.fields.core_ext_info.fields.rvv = 1;
     auto fn_f32                          = ext::get_spe_rotary_non_interleaved_function(arch.value, typeid(float));
     auto fn_f16                          = ext::get_spe_rotary_non_interleaved_function(arch.value, typeid(_spe_fp16_));
-    ASSERT_EQ(fn_f32, &ext::rvv::spe_rotary_non_interleaved<float>);
-    ASSERT_EQ(fn_f16, &ext::rvv::spe_rotary_non_interleaved<_spe_fp16_>);
+    ASSERT_EQ(fn_f32, &mlir::speir::spekernel::rvv::spe_rotary_non_interleaved<float>);
+    ASSERT_EQ(fn_f16, &mlir::speir::spekernel::rvv::spe_rotary_non_interleaved<_spe_fp16_>);
 
     for (bool shared : { true, false }) {
         for (int64_t half : { int64_t(1), int64_t(5), int64_t(36), int64_t(65) }) {

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,8 +12,8 @@
 #include "core/core.h"
 #endif
 namespace {
-namespace ext  = mlir::speir::spekernel_ext;
-using Epilogue = mlir::speir::spekernel::spe_epilogue_params_t<float>;
+namespace sk   = mlir::speir::spekernel;
+using Epilogue = sk::spe_epilogue_params_t<float>;
 
 template <typename F> void RunKernel(F fn) {
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
@@ -100,11 +100,11 @@ template <int NB, int KH, int KW, int SH, int SW, int DH, int DW> void CheckGeom
                     });
                     EXPECT_EQ(expected, actual);
                 };
-                check(ext::scalar::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
-                                                    EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+                check(sk::scalar::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
+                                                   EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-                check(ext::rvv::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
-                                                 EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+                check(sk::rvv::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
+                                                EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #endif
             }
         }
@@ -197,12 +197,12 @@ TEST(QuantizedDepthwiseTest, K7S1P3SmallWidthsZeroVsNonZeroPadAndTails_Full) {
                 std::vector<int8_t> actual(expected);
                 int8_t *            pad_ptr = pad_mode == 0 ? nullptr : pad.data();
 
-                ext::scalar::spe_conv2d_dw_nc<int8_t, 64, 7, 7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                sk::scalar::spe_conv2d_dw_nc<int8_t, 64, 7, 7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
                     rows.data(), weights.data(), expected.data() + 1, row_count, begin, end, pitch, cin, oh, ow,
                     out_row_pitch, out_pitch, &epi, pad_ptr);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                 RunKernel([&] {
-                    ext::rvv::spe_conv2d_dw_nc<int8_t, 64, 7, 7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+                    sk::rvv::spe_conv2d_dw_nc<int8_t, 64, 7, 7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
                         rows.data(), weights.data(), actual.data() + 1, row_count, begin, end, pitch, cin, oh, ow,
                         out_row_pitch, out_pitch, &epi, pad_ptr);
                 });
@@ -292,9 +292,9 @@ void CheckCommonGeometry(int kh, int kw, int sh, int sw, int dh, int dw, int oh,
                 });
                 EXPECT_EQ(expected, actual);
             };
-            check(ext::scalar::spe_conv2d_dw_nc_common<int8_t, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+            check(sk::scalar::spe_conv2d_dw_nc_common<int8_t, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-            check(ext::rvv::spe_conv2d_dw_nc_common<int8_t, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+            check(sk::rvv::spe_conv2d_dw_nc_common<int8_t, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #endif
         }
     }
@@ -350,9 +350,9 @@ TEST(QuantizedDepthwiseTest, HalfTiesNonfiniteBiasAndWideCorrection) {
                 EXPECT_EQ(actual[c], 77);
             }
         };
-        check(ext::scalar::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+        check(sk::scalar::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-        check(ext::rvv::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+        check(sk::rvv::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #endif
     }
 }

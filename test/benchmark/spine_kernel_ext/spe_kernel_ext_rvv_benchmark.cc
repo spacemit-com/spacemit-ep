@@ -21,6 +21,7 @@
 using mlir::speir::spekernel_ext::Panel;
 
 namespace {
+namespace sk = mlir::speir::spekernel;
 
 constexpr size_t  kTargetSharedBytes    = 384 * 1024;
 constexpr size_t  kBufferAlignment      = 64;
@@ -327,9 +328,8 @@ template <typename T> void SpeTileCpyNc(benchmark::State & state) {
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kInnerCount; ++i) {
-                    mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<T, 2>(
-                        input, output, nullptr, channels, channels, { height, width }, { width * channels, channels },
-                        { 0, 0 }, { height, width });
+                    sk::rvv::spe_tile_cpy_nc<T, 2>(input, output, nullptr, channels, channels, { height, width },
+                                                   { width * channels, channels }, { 0, 0 }, { height, width });
                 }
             });
         },
@@ -367,11 +367,11 @@ void SpeIm2col2dNc(benchmark::State & state) {
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < inner_count; ++i) {
                     if constexpr (baseline) {
-                        mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc<T, kh, kw, sh, sw>(
+                        sk::scalar::spe_im2col_2d_nc<T, kh, kw, sh, sw>(
                             input, output, { input_size, input_size }, { input_size * channels, channels }, { 0, 0 },
                             { output_size, output_size }, 1, 1, channels, channels, &pad_value);
                     } else {
-                        mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<T, kh, kw, sh, sw>(
+                        sk::rvv::spe_im2col_2d_nc<T, kh, kw, sh, sw>(
                             input, output, { input_size, input_size }, { input_size * channels, channels }, { 0, 0 },
                             { output_size, output_size }, 1, 1, channels, channels, &pad_value);
                     }
@@ -420,15 +420,15 @@ void SpeIm2colCommon(benchmark::State & state) {
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < inner_count; ++i) {
                     if constexpr (baseline) {
-                        mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc_common<T>(
-                            input, output, { input_h, input_w }, { input_w * channels, channels }, { 0, 0 },
-                            { output_size, output_size }, kh, kw, sh, sw, dh, dw, 0, 0, group_channels, channels,
-                            &pad_value);
+                        sk::scalar::spe_im2col_2d_nc_common<T>(input, output, { input_h, input_w },
+                                                               { input_w * channels, channels }, { 0, 0 },
+                                                               { output_size, output_size }, kh, kw, sh, sw, dh, dw, 0,
+                                                               0, group_channels, channels, &pad_value);
                     } else {
-                        mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<T>(
-                            input, output, { input_h, input_w }, { input_w * channels, channels }, { 0, 0 },
-                            { output_size, output_size }, kh, kw, sh, sw, dh, dw, 0, 0, group_channels, channels,
-                            &pad_value);
+                        sk::rvv::spe_im2col_2d_nc_common<T>(input, output, { input_h, input_w },
+                                                            { input_w * channels, channels }, { 0, 0 },
+                                                            { output_size, output_size }, kh, kw, sh, sw, dh, dw, 0, 0,
+                                                            group_channels, channels, &pad_value);
                     }
                 }
             });
@@ -466,11 +466,11 @@ template <typename T, int64_t K, bool baseline = false> void SpeIm2colPatchTiles
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < inner_count; ++i) {
                     if constexpr (baseline) {
-                        mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc_common<T>(
+                        sk::scalar::spe_im2col_2d_nc_common<T>(
                             input, output, { input_side, input_side }, { input_side * channels, channels }, { 0, 0 },
                             { output_size, output_size }, K, K, K, K, 1, 1, 0, 0, channels, channels, &pad_value);
                     } else {
-                        mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<T>(
+                        sk::rvv::spe_im2col_2d_nc_common<T>(
                             input, output, { input_side, input_side }, { input_side * channels, channels }, { 0, 0 },
                             { output_size, output_size }, K, K, K, K, 1, 1, 0, 0, channels, channels, &pad_value);
                     }
@@ -553,11 +553,10 @@ template <typename T, bool kInterior, int64_t kCin, int64_t kOh, bool kAvg> void
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kInnerCount; ++i) {
                     if constexpr (kAvg) {
-                        mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1,
-                                                                           EPILOGUE_TYPE_MINMAXCLIP>(
+                        sk::rvv::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>(
                             rows, out, rows_count, W::kValidWBegin, W::kValidWEnd, cin, cin, kOh, ow, ow * cin, cin, 1);
                     } else {
-                        mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+                        sk::rvv::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
                             rows, out, rows_count, W::kValidWBegin, W::kValidWEnd, cin, cin, kOh, ow, ow * cin, cin);
                     }
                 }
@@ -607,7 +606,7 @@ void SpeConv2dDwNc(benchmark::State & state) {
                 bias[i] = 0.5f;
             }
             FillV2Rows<T, kInterior, kCin, W::kRows, W::kImageW>(data, rows);
-            std::array<mlir::speir::spekernel::spe_epilogue_params_t<float>, blocks> epis{};
+            std::array<sk::spe_epilogue_params_t<float>, blocks> epis{};
             for (int64_t block = 0; block < blocks; ++block) {
                 for (size_t h = 0; h < rows_count; ++h) {
                     rows[block * rows_count + h] = rows[h] ? rows[h] + block * NB : nullptr;
@@ -620,8 +619,7 @@ void SpeConv2dDwNc(benchmark::State & state) {
                 for (int64_t i = 0; i < kInnerCount; ++i) {
                     for (int64_t block = 0; block < blocks; ++block) {
                         const int64_t live = std::min<int64_t>(NB, cin - block * NB);
-                        mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<T, NB, 3, 3, 1, 1, 1, 1,
-                                                                          EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                        sk::rvv::spe_conv2d_dw_nc<T, NB, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
                             rows + block * rows_count, weight + block * 9 * NB, out + block * NB, rows_count,
                             W::kValidWBegin, W::kValidWEnd, cin, live, kOh, ow, ow * cin, cin, &epis[block], nullptr);
                     }
@@ -637,14 +635,14 @@ void SpeConv2dDwNc(benchmark::State & state) {
 // downsample, and a 3x upsample that exercises the generic (non-power-of-two)
 // coordinate path. GB/s counts input + output bytes (tile_cpy's convention).
 template <typename T,
-          bool                                                  kLinear,
-          int64_t                                               kIh,
-          int64_t                                               kIw,
-          int64_t                                               kC,
-          int64_t                                               kOh,
-          int64_t                                               kOw,
-          mlir::speir::spekernel::spe_resize_op_coordinate_mode kCoord,
-          mlir::speir::spekernel_ext::spe_resize2d_nearest_mode kNearest>
+          bool                              kLinear,
+          int64_t                           kIh,
+          int64_t                           kIw,
+          int64_t                           kC,
+          int64_t                           kOh,
+          int64_t                           kOw,
+          sk::spe_resize_op_coordinate_mode kCoord,
+          sk::spe_resize2d_nearest_mode     kNearest>
 void SpeResize2dExt(benchmark::State & state) {
     constexpr size_t input_elements  = kIh * kIw * kC;
     constexpr size_t output_elements = kOh * kOw * kC;
@@ -662,11 +660,11 @@ void SpeResize2dExt(benchmark::State & state) {
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kInnerCount; ++i) {
                     if constexpr (kLinear) {
-                        mlir::speir::spekernel_ext::rvv::spe_resize2d_linear_nc<T, 32, kCoord>(
-                            input, output, kC, { kIh, kIw }, { kOh, kOw }, { kIh, kIw }, { 0, 0 }, { 0, 0 },
-                            { kOh, kOw }, { kIw * kC, kC }, { kOw * kC, kC });
+                        sk::rvv::spe_resize2d_linear_nc<T, 32, kCoord>(input, output, kC, { kIh, kIw }, { kOh, kOw },
+                                                                       { kIh, kIw }, { 0, 0 }, { 0, 0 }, { kOh, kOw },
+                                                                       { kIw * kC, kC }, { kOw * kC, kC });
                     } else {
-                        mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<T, 32, kCoord, kNearest>(
+                        sk::rvv::spe_resize2d_nearest_nc<T, 32, kCoord, kNearest>(
                             input, output, kC, { kIh, kIw }, { kOh, kOw }, { kIh, kIw }, { 0, 0 }, { 0, 0 },
                             { kOh, kOw }, { kIw * kC, kC }, { kOw * kC, kC });
                     }
@@ -676,57 +674,12 @@ void SpeResize2dExt(benchmark::State & state) {
         kInnerCount, working_set);
 }
 
-// The legacy spine-kernel resize (flat-index ABI, pixel byte strides) on the
-// same shapes — the performance baseline the ext kernels must beat or match.
-template <typename T,
-          bool                                                  kLinear,
-          int64_t                                               kIh,
-          int64_t                                               kIw,
-          int64_t                                               kC,
-          int64_t                                               kOh,
-          int64_t                                               kOw,
-          mlir::speir::spekernel::spe_resize_op_coordinate_mode kCoord>
-void SpeResizeUpstream(benchmark::State & state) {
-    constexpr size_t input_elements  = kIh * kIw * kC;
-    constexpr size_t output_elements = kOh * kOw * kC;
-    constexpr size_t working_set     = SharedFootprint({ input_elements * sizeof(T), output_elements * sizeof(T) });
-    static_assert(working_set <= kTargetSharedBytes);
+constexpr auto kAsym             = sk::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC;
+constexpr auto kHalfPixel        = sk::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL;
+constexpr auto kFloor            = sk::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR;
+constexpr auto kRoundPreferFloor = sk::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR;
 
-    RunBenchmark(
-        state, static_cast<double>((input_elements + output_elements) * sizeof(T)), 0.0,
-        [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
-            T * input  = arena.Allocate<T>(input_elements);
-            T * output = arena.Allocate<T>(output_elements);
-            if (!arena.valid()) {
-                return;
-            }
-            const int64_t     in_shape[2]  = { kIh, kIw };
-            const int64_t     out_shape[2] = { kOh, kOw };
-            constexpr int64_t pixel_bytes  = kC * static_cast<int64_t>(sizeof(T));
-            MeasureKernel(elapsed_ns, [&] {
-                for (int64_t i = 0; i < kInnerCount; ++i) {
-                    if constexpr (kLinear) {
-                        mlir::speir::spekernel::rvv::spe_resize_linear_nc<T, kCoord, 2>(
-                            input, 0, pixel_bytes, output, 0, pixel_bytes, nullptr, kC, in_shape, out_shape, 0,
-                            kOh * kOw);
-                    } else {
-                        mlir::speir::spekernel::rvv::spe_resize_nearest_nc<T, kCoord, 2>(
-                            input, 0, pixel_bytes, output, 0, pixel_bytes, nullptr, kC, in_shape, out_shape, 0,
-                            kOh * kOw);
-                    }
-                }
-            });
-        },
-        kInnerCount, working_set);
-}
-
-constexpr auto kAsym      = mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC;
-constexpr auto kHalfPixel = mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL;
-constexpr auto kFloor     = mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR;
-constexpr auto kRoundPreferFloor =
-    mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR;
-
-template <typename T, int64_t kElements, bool kSwish> void SpeUnaryUpstream(benchmark::State & state) {
+template <typename T, int64_t kElements, bool kSwish> void SpeUnary2d(benchmark::State & state) {
     constexpr size_t working_set = SharedFootprint({ kElements * sizeof(T), kElements * sizeof(T) });
     static_assert(working_set <= kTargetSharedBytes);
 
@@ -738,17 +691,17 @@ template <typename T, int64_t kElements, bool kSwish> void SpeUnaryUpstream(benc
             if (!arena.valid()) {
                 return;
             }
-            mlir::speir::spekernel::spe_unary_config config{};
+            sk::spe_unary_config config{};
             config.parameters.Swish.alpha = 1.0f;
             void * cfg                    = kSwish ? &config : nullptr;
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kInnerCount; ++i) {
                     if constexpr (kSwish) {
-                        mlir::speir::spekernel::rvv::spe_unary<T, T, mlir::speir::spekernel::spe_unary_op::Swish>(
-                            input, 0, sizeof(T), output, 0, sizeof(T), kElements, cfg);
+                        sk::rvv::spe_unary_2d<T, T, sk::spe_unary_op::Swish>(input, 0, sizeof(T), output, 0, sizeof(T),
+                                                                             1, kElements, cfg);
                     } else {
-                        mlir::speir::spekernel::rvv::spe_unary<T, T, mlir::speir::spekernel::spe_unary_op::Sigmoid>(
-                            input, 0, sizeof(T), output, 0, sizeof(T), kElements, cfg);
+                        sk::rvv::spe_unary_2d<T, T, sk::spe_unary_op::Sigmoid>(input, 0, sizeof(T), output, 0,
+                                                                               sizeof(T), 1, kElements, cfg);
                     }
                 }
             });
@@ -810,8 +763,8 @@ template <typename I, typename O, typename Fn> void RegisterReduction(const char
 }
 
 template <typename I, typename O> void RegisterReductionPair(const std::string & types) {
-    using namespace mlir::speir::spekernel_ext::rvv;
-    using mlir::speir::spekernel::spe_reduce_op;
+    using namespace sk::rvv;
+    using sk::spe_reduce_op;
     const std::string prefix = "rvv/reduction/" + types;
     if constexpr (std::is_same_v<I, int8_t>) {
         RegisterReduction<I, O>((prefix + "/avg/nc").c_str(), true,
@@ -858,26 +811,19 @@ void SpeReduceNc(benchmark::State & state) {
             }
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
-                    using mlir::speir::spekernel::spe_reduce_op;
+                    using sk::spe_reduce_op;
                     if constexpr (op == NcReduction::QuantizedMean) {
-                        auto kernel =
-                            baseline ?
-                                mlir::speir::spekernel_ext::scalar::spe_reduce_quantize_nc<int8_t, T,
-                                                                                           spe_reduce_op::ReduceMean> :
-                                mlir::speir::spekernel_ext::rvv::spe_reduce_quantize_nc<int8_t, T,
-                                                                                        spe_reduce_op::ReduceMean>;
+                        auto kernel = baseline ?
+                                          sk::scalar::spe_reduce_quantize_nc<int8_t, T, spe_reduce_op::ReduceMean> :
+                                          sk::rvv::spe_reduce_quantize_nc<int8_t, T, spe_reduce_op::ReduceMean>;
                         kernel(input, 0, { c, 1 }, output, 0, { sizeof(T), sizeof(T) }, c, n, 0.125f, -17, 0.25f, 3);
                     } else if constexpr (op == NcReduction::Mean) {
-                        auto kernel =
-                            baseline ?
-                                mlir::speir::spekernel_ext::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean> :
-                                mlir::speir::spekernel_ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>;
+                        auto kernel = baseline ? sk::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean> :
+                                                 sk::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>;
                         kernel(input, 0, { c * sizeof(T), sizeof(T) }, output, 0, { sizeof(T), sizeof(T) }, c, n);
                     } else {
-                        auto kernel =
-                            baseline ?
-                                mlir::speir::spekernel_ext::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax> :
-                                mlir::speir::spekernel_ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>;
+                        auto kernel = baseline ? sk::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax> :
+                                                 sk::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMax>;
                         kernel(input, 0, { c * sizeof(T), sizeof(T) }, output, 0, { sizeof(T), sizeof(T) }, c, n);
                     }
                 }
@@ -900,10 +846,8 @@ template <bool baseline, bool edge, size_t EPI> void SpePoolAvgQuantize(benchmar
                 input[i] = static_cast<int8_t>(i % 256 - 128);
             }
             const int8_t * rows[ih] = { edge ? nullptr : input, input + iw * c, input + 2 * iw * c };
-            auto           kernel =
-                baseline ?
-                              mlir::speir::spekernel_ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPI> :
-                              mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPI>;
+            auto kernel = baseline ? sk::scalar::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPI> :
+                                     sk::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPI>;
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
                     kernel(rows, output, ih, edge ? 1 : 0, iw, c, c, oh, ow, ow * c, c, 1, 0.125f, -17, 0.25f, 3);
@@ -935,15 +879,15 @@ template <bool baseline> void SpeDirectPackInt8(benchmark::State & state) {
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
                     if constexpr (baseline) {
-                        mlir::speir::spekernel_ext::scalar::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>(
-                            input, Panel<int8_t, 16, 16>(output), { ih, iw }, { iw * c, c }, { 0, 0 }, { kh, mc, kc },
-                            1, 1, c, &pad);
+                        sk::scalar::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>(input, Panel<int8_t, 16, 16>(output),
+                                                                                  { ih, iw }, { iw * c, c }, { 0, 0 },
+                                                                                  { kh, mc, kc }, 1, 1, c, &pad);
                     }
 #if defined(SPACEMIT_SPEKERNEL_BENCH_IME2)
                     else {
-                        mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>(
-                            input, Panel<int8_t, 16, 16>(output), { ih, iw }, { iw * c, c }, { 0, 0 }, { kh, mc, kc },
-                            1, 1, c, &pad);
+                        sk::ime2::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>(input, Panel<int8_t, 16, 16>(output),
+                                                                                { ih, iw }, { iw * c, c }, { 0, 0 },
+                                                                                { kh, mc, kc }, 1, 1, c, &pad);
                     }
 #endif
                 }
@@ -987,8 +931,8 @@ void SpeQuantizedDepthwise(benchmark::State & state) {
                     colsum[c] -= int32_t(pad[c]) * weight[(c / NB * KH * KW + t) * NB + c % NB];
                 }
             }
-            const int8_t *                                                           rows[blocks][ih];
-            std::array<mlir::speir::spekernel::spe_epilogue_params_t<float>, blocks> epis{};
+            const int8_t *                                       rows[blocks][ih];
+            std::array<sk::spe_epilogue_params_t<float>, blocks> epis{};
             for (int64_t block = 0; block < blocks; ++block) {
                 for (int64_t h = 0; h < ih; ++h) {
                     rows[block][h] = edge && h == 0 ? nullptr : input + h * iw * cin + block * NB;
@@ -1001,12 +945,10 @@ void SpeQuantizedDepthwise(benchmark::State & state) {
                 epi.parameters.MinMaxClip.min_value         = -101;
                 epi.parameters.MinMaxClip.max_value         = 109;
             }
-            auto kernel =
-                baseline ?
-                    mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
-                                                                         EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT> :
-                    mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
-                                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>;
+            auto kernel = baseline ? sk::scalar::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
+                                                                  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT> :
+                                     sk::rvv::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
+                                                               EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>;
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
                     for (int64_t block = 0; block < blocks; ++block) {
@@ -1426,37 +1368,10 @@ BENCHMARK_TEMPLATE(SpeResize2dExt, float, true, 32, 32, 64, 16, 16, kHalfPixel, 
 BENCHMARK_TEMPLATE(SpeResize2dExt, _spe_fp16_, true, 32, 32, 128, 16, 16, kHalfPixel, kFloor)
     ->Name("rvv/spe_resize2d_linear/f16/down0.5_32x32x128")
     ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeResizeUpstream, float, false, 16, 16, 64, 32, 32, kAsym)
-    ->Name("upstream/spe_resize_nearest/f32/up2_16x16x64")
-    ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeResizeUpstream, _spe_fp16_, false, 16, 16, 128, 32, 32, kAsym)
-    ->Name("upstream/spe_resize_nearest/f16/up2_16x16x128")
-    ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeResizeUpstream, int8_t, false, 16, 16, 256, 32, 32, kAsym)
-    ->Name("upstream/spe_resize_nearest/i8/up2_16x16x256")
-    ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeResizeUpstream, float, false, 32, 32, 64, 16, 16, kAsym)
-    ->Name("upstream/spe_resize_nearest/f32/down0.5_32x32x64")
-    ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeResizeUpstream, float, true, 16, 16, 64, 32, 32, kHalfPixel)
-    ->Name("upstream/spe_resize_linear/f32/up2_16x16x64")
-    ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeResizeUpstream, _spe_fp16_, true, 16, 16, 128, 32, 32, kHalfPixel)
-    ->Name("upstream/spe_resize_linear/f16/up2_16x16x128")
-    ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeResizeUpstream, float, true, 32, 32, 64, 16, 16, kHalfPixel)
-    ->Name("upstream/spe_resize_linear/f32/down0.5_32x32x64")
-    ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeUnaryUpstream, float, 32768, false)
-    ->Name("upstream/spe_unary_sigmoid/f32/n32768")
-    ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeUnaryUpstream, float, 32768, true)->Name("upstream/spe_unary_swish/f32/n32768")->UseManualTime();
-BENCHMARK_TEMPLATE(SpeUnaryUpstream, _spe_fp16_, 65536, false)
-    ->Name("upstream/spe_unary_sigmoid/f16/n65536")
-    ->UseManualTime();
-BENCHMARK_TEMPLATE(SpeUnaryUpstream, _spe_fp16_, 65536, true)
-    ->Name("upstream/spe_unary_swish/f16/n65536")
-    ->UseManualTime();
+BENCHMARK_TEMPLATE(SpeUnary2d, float, 32768, false)->Name("rvv/spe_unary_2d_sigmoid/f32/n32768")->UseManualTime();
+BENCHMARK_TEMPLATE(SpeUnary2d, float, 32768, true)->Name("rvv/spe_unary_2d_swish/f32/n32768")->UseManualTime();
+BENCHMARK_TEMPLATE(SpeUnary2d, _spe_fp16_, 65536, false)->Name("rvv/spe_unary_2d_sigmoid/f16/n65536")->UseManualTime();
+BENCHMARK_TEMPLATE(SpeUnary2d, _spe_fp16_, 65536, true)->Name("rvv/spe_unary_2d_swish/f16/n65536")->UseManualTime();
 
 }  // namespace
 

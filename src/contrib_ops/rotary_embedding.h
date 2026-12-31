@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "contrib_ops/pointwise_kernels.h"
 #include "contrib_ops/whole_operator_workspace.h"
 #include "core/core.h"
 #include "spacemit_epc_core.h"
@@ -20,7 +21,7 @@ struct Geometry {
 };
 
 struct Kernels {
-    spekernel::spe_binary_function_def           multiply, add, subtract;
+    pointwise::Binary                            multiply, add, subtract;
     spekernel::spe_permute_3d_function_def       permute;
     spekernel::spe_memcpy_function_def           copy;
     spekernel_ext::spe_rotary_non_interleaved_fn rotary_non_interleaved;

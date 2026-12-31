@@ -22,8 +22,9 @@ using namespace mlir::speir::spekernel;
 namespace ext = mlir::speir::spekernel_ext;
 using namespace cinn::backends;
 
-template <auto Fn> void VerifyExported(SpeKernelNs ns, SpeKernelArch expected_arch) {
-    EXPECT_EQ(ns.scope, SpeKernelScope::kSpeKernelExt);
+template <auto Fn, SpeKernelScope scope = SpeKernelScope::kSpeKernel>
+void VerifyExported(SpeKernelNs ns, SpeKernelArch expected_arch) {
+    EXPECT_EQ(ns.scope, scope);
     EXPECT_EQ(ns.arch, expected_arch);
     EXPECT_NE(reinterpret_cast<uintptr_t>(Fn), uintptr_t{ 0 });
 }
@@ -161,10 +162,10 @@ template <spe_unary_op Op> double UnaryMathReference(double x, double alpha = 1.
 
 template <typename T, bool RVV, spe_unary_op Op = spe_unary_op::Round> void RunRoundTest() {
     SCOPED_TRACE(static_cast<int>(Op));
-    auto fn = &ext::scalar::spe_unary_2d<T, T, Op>;
+    auto fn = &scalar::spe_unary_2d<T, T, Op>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_unary_2d<T, T, Op>;
+        fn = &rvv::spe_unary_2d<T, T, Op>;
     }
 #endif
     const float    inf = std::numeric_limits<float>::infinity();
@@ -240,10 +241,10 @@ template <typename T, bool RVV, spe_unary_op Op = spe_unary_op::Round> void RunR
 }
 
 template <typename T, bool RVV> void RunSignTest() {
-    auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::Sign>;
+    auto fn = &scalar::spe_unary_2d<T, T, spe_unary_op::Sign>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::Sign>;
+        fn = &rvv::spe_unary_2d<T, T, spe_unary_op::Sign>;
     }
 #endif
     constexpr int64_t rows = 2, cols = 131, ip = cols + 5, opitch = cols + 7;
@@ -301,10 +302,10 @@ template <typename T, bool RVV> void RunSignTest() {
 }
 
 template <typename T, bool RVV> void RunThresholdedReluTest() {
-    auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::ThresholdedRelu>;
+    auto fn = &scalar::spe_unary_2d<T, T, spe_unary_op::ThresholdedRelu>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::ThresholdedRelu>;
+        fn = &rvv::spe_unary_2d<T, T, spe_unary_op::ThresholdedRelu>;
     }
 #endif
     constexpr int64_t rows = 2, cols = 139, ip = cols + 3, opitch = cols + 5;
@@ -352,10 +353,10 @@ template <typename T, bool RVV> void RunThresholdedReluTest() {
 }
 
 template <typename T, bool RVV> void RunShrinkTest() {
-    auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::Shrink>;
+    auto fn = &scalar::spe_unary_2d<T, T, spe_unary_op::Shrink>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::Shrink>;
+        fn = &rvv::spe_unary_2d<T, T, spe_unary_op::Shrink>;
     }
 #endif
     constexpr int64_t rows = 2, cols = 133, ip = cols + 5, opitch = cols + 7;
@@ -412,10 +413,10 @@ template <typename T, bool RVV> void RunShrinkTest() {
 }
 
 template <typename T, bool RVV> void RunMishTest() {
-    auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::Mish>;
+    auto fn = &scalar::spe_unary_2d<T, T, spe_unary_op::Mish>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::Mish>;
+        fn = &rvv::spe_unary_2d<T, T, spe_unary_op::Mish>;
     }
 #endif
     const float    inf = std::numeric_limits<float>::infinity();
@@ -484,10 +485,10 @@ template <typename T, spe_binary_op Op> T RefIntegerBinary(T a, T b) {
 
 template <typename T, spe_binary_op op, bool RVV> void RunIntBinaryTest() {
     SCOPED_TRACE(static_cast<int>(op));
-    auto fn = &ext::scalar::spe_binary_2d<T, T, T, op>;
+    auto fn = &scalar::spe_binary_2d<T, T, T, op>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_binary_2d<T, T, T, op>;
+        fn = &rvv::spe_binary_2d<T, T, T, op>;
     }
 #endif
     constexpr int64_t rows = 3, cols = 135, lp = cols + 5, rp = cols + 7, opitch = cols + 9;
@@ -977,22 +978,23 @@ TEST(Pointwise2DScalar, NewOpsArtifactSelectionAndSymbolRetention) {
                  std::invalid_argument);
 
     // Verify scalar symbols are retained in libspacemit_core.
-    VerifyExported<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Expm1>>(
+    VerifyExported<&scalar::spe_unary_2d<float, float, spe_unary_op::Expm1>>(
         SelectSpeUnary2DNs(0, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32), int(spe_unary_op::Expm1)),
         SpeKernelArch::kScalar);
-    VerifyExported<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Log1p>>(
+    VerifyExported<&scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Log1p>>(
         SelectSpeUnary2DNs(0, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16), int(spe_unary_op::Log1p)),
         SpeKernelArch::kScalar);
-    VerifyExported<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::ModTrunc>>(
+    VerifyExported<&scalar::spe_binary_2d<float, float, float, spe_binary_op::ModTrunc>>(
         SelectSpeBinary2DNs(0, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
                             int(SpeKernelDType::kFloat32), int(spe_binary_op::ModTrunc)),
         SpeKernelArch::kScalar);
-    VerifyExported<&ext::scalar::spe_bitwise_binary_2d<uint64_t, ext::spe_bitwise_op::ShiftLeft>>(
+    VerifyExported<&ext::scalar::spe_bitwise_binary_2d<uint64_t, ext::spe_bitwise_op::ShiftLeft>,
+                   SpeKernelScope::kSpeKernelExt>(
         SelectSpeBitwiseBinary2DNs(0, int(SpeKernelDType::kUInt64), int(ext::spe_bitwise_op::ShiftLeft)),
         SpeKernelArch::kScalar);
-    VerifyExported<&ext::scalar::spe_nary_2d<float, spe_nary_op::Sum>>(
+    VerifyExported<&ext::scalar::spe_nary_2d<float, spe_nary_op::Sum>, SpeKernelScope::kSpeKernelExt>(
         SelectSpeNary2DNs(0, int(SpeKernelDType::kFloat32), int(spe_nary_op::Sum)), SpeKernelArch::kScalar);
-    VerifyExported<&ext::scalar::spe_nary_2d<int64_t, spe_nary_op::Max>>(
+    VerifyExported<&ext::scalar::spe_nary_2d<int64_t, spe_nary_op::Max>, SpeKernelScope::kSpeKernelExt>(
         SelectSpeNary2DNs(0, int(SpeKernelDType::kInt64), int(spe_nary_op::Max)), SpeKernelArch::kScalar);
 }
 
@@ -1002,8 +1004,8 @@ TEST(Pointwise2DScalar, Expm1AndLog1pAccuracyAndBoundaries) {
     {
         std::array<float, 10> in{ -1e-7f, 1e-7f, -0.0f, 0.0f, 1.0f, -1.0f, 10.0f, inf, -inf, nan };
         std::array<float, 10> out{};
-        ext::scalar::spe_unary_2d<float, float, spe_unary_op::Expm1>(in.data(), 0, sizeof(in), out.data(), 0,
-                                                                     sizeof(out), 1, in.size(), nullptr);
+        scalar::spe_unary_2d<float, float, spe_unary_op::Expm1>(in.data(), 0, sizeof(in), out.data(), 0, sizeof(out), 1,
+                                                                in.size(), nullptr);
         for (size_t i = 0; i < in.size(); ++i) {
             ExpectExactWithSign(static_cast<float>(std::expm1(static_cast<double>(in[i]))), out[i]);
         }
@@ -1014,8 +1016,8 @@ TEST(Pointwise2DScalar, Expm1AndLog1pAccuracyAndBoundaries) {
     {
         std::array<float, 10> in{ -1e-7f, 1e-7f, -0.0f, 0.0f, 1.0f, -0.5f, -1.0f, -2.0f, inf, nan };
         std::array<float, 10> out{};
-        ext::scalar::spe_unary_2d<float, float, spe_unary_op::Log1p>(in.data(), 0, sizeof(in), out.data(), 0,
-                                                                     sizeof(out), 1, in.size(), nullptr);
+        scalar::spe_unary_2d<float, float, spe_unary_op::Log1p>(in.data(), 0, sizeof(in), out.data(), 0, sizeof(out), 1,
+                                                                in.size(), nullptr);
         for (size_t i = 0; i < in.size(); ++i) {
             ExpectExactWithSign(static_cast<float>(std::log1p(static_cast<double>(in[i]))), out[i]);
         }
@@ -1029,10 +1031,10 @@ TEST(Pointwise2DScalar, Expm1AndLog1pAccuracyAndBoundaries) {
         std::array<_spe_fp16_, 6> out_e, out_l;
         out_e.fill(static_cast<_spe_fp16_>(0.0f));
         out_l.fill(static_cast<_spe_fp16_>(0.0f));
-        ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Expm1>(in.data(), 0, sizeof(in), out_e.data(),
-                                                                               0, sizeof(out_e), 1, in.size(), nullptr);
-        ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Log1p>(in.data(), 0, sizeof(in), out_l.data(),
-                                                                               0, sizeof(out_l), 1, in.size(), nullptr);
+        scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Expm1>(in.data(), 0, sizeof(in), out_e.data(), 0,
+                                                                          sizeof(out_e), 1, in.size(), nullptr);
+        scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Log1p>(in.data(), 0, sizeof(in), out_l.data(), 0,
+                                                                          sizeof(out_l), 1, in.size(), nullptr);
         for (size_t i = 0; i < in.size(); ++i) {
             ExpectExactWithSign(static_cast<_spe_fp16_>(std::expm1(static_cast<double>(in[i]))), out_e[i]);
             ExpectExactWithSign(static_cast<_spe_fp16_>(std::log1p(static_cast<double>(in[i]))), out_l[i]);
@@ -1114,7 +1116,7 @@ TEST(Pointwise2DScalar, ModAndBitShiftKernels) {
     std::array<float, 8> fa{ 5.3f, -5.3f, 5.3f, -5.3f, 2.0f, inf, 2.0f, -0.0f };
     std::array<float, 8> fb{ 2.0f, 2.0f, -2.0f, -2.0f, 0.0f, 2.0f, inf, 2.0f };
     std::array<float, 8> fo{};
-    ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::ModTrunc>(
+    scalar::spe_binary_2d<float, float, float, spe_binary_op::ModTrunc>(
         fa.data(), 0, sizeof(fa), fb.data(), 0, sizeof(fb), fo.data(), 0, sizeof(fo), 1, fa.size(), 1, fb.size());
     for (size_t i = 0; i < fa.size(); ++i) {
         ExpectExactWithSign(std::fmod(fa[i], fb[i]), fo[i]);
@@ -1125,7 +1127,7 @@ TEST(Pointwise2DScalar, ModAndBitShiftKernels) {
                                   static_cast<_spe_fp16_>(-2.0f), static_cast<_spe_fp16_>(-2.0f) };
     std::array<_spe_fp16_, 4> ho;
     ho.fill(static_cast<_spe_fp16_>(0.0f));
-    ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::ModTrunc>(
+    scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::ModTrunc>(
         ha.data(), 0, sizeof(ha), hb.data(), 0, sizeof(hb), ho.data(), 0, sizeof(ho), 1, ha.size(), 1, hb.size());
     for (size_t i = 0; i < ha.size(); ++i) {
         ExpectExactWithSign(static_cast<_spe_fp16_>(std::fmod(static_cast<float>(ha[i]), static_cast<float>(hb[i]))),
@@ -1224,9 +1226,9 @@ template <typename T, spe_unary_op Op> void CheckFloatUnaryRows(float alpha = 1.
     for (bool inplace : { false, true }) {
         const int64_t offset = inplace ? 1 : 2, pitch = inplace ? ip : op;
         auto          output = inplace ? input : std::vector<T>(offset + rows * pitch, T(17));
-        ext::rvv::spe_unary_2d<T, T, Op>(inplace ? output.data() : input.data(), sizeof(T), ip * sizeof(T),
-                                         output.data(), offset * sizeof(T), pitch * sizeof(T), rows, cols,
-                                         Op == spe_unary_op::Celu ? &config : nullptr);
+        rvv::spe_unary_2d<T, T, Op>(inplace ? output.data() : input.data(), sizeof(T), ip * sizeof(T), output.data(),
+                                    offset * sizeof(T), pitch * sizeof(T), rows, cols,
+                                    Op == spe_unary_op::Celu ? &config : nullptr);
         for (int64_t i = 0; i < static_cast<int64_t>(output.size()); ++i) {
             if (i < offset || (i - offset) % pitch >= cols) {
                 ExpectExactValue(T(17), output[i]);
@@ -1252,7 +1254,7 @@ template <typename T, spe_unary_op Op> void CheckFloatUnaryRows(float alpha = 1.
 TEST(Pointwise2DRvv, SoftplusAvoidsDoubleRoundingInSubnormalTail) {
     float       x   = -0x1.63333ep+6f;
     const float ref = static_cast<float>(UnaryMathReference<spe_unary_op::Softplus>(x));
-    ext::rvv::spe_unary_2d<float, float, spe_unary_op::Softplus>(&x, 0, sizeof(x), &x, 0, sizeof(x), 1, 1, nullptr);
+    rvv::spe_unary_2d<float, float, spe_unary_op::Softplus>(&x, 0, sizeof(x), &x, 0, sizeof(x), 1, 1, nullptr);
     EXPECT_EQ(ref, x);
 }
 
@@ -1270,8 +1272,8 @@ template <spe_unary_op Op> void CheckAllHalfInputs(float alpha = 1.f) {
     }
     const auto        input = values;
     constexpr int64_t pitch = count * sizeof(_spe_fp16_);
-    ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, Op>(values.data(), 0, pitch, values.data(), 0, pitch, 1, count,
-                                                       Op == spe_unary_op::Celu ? &config : nullptr);
+    rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, Op>(values.data(), 0, pitch, values.data(), 0, pitch, 1, count,
+                                                  Op == spe_unary_op::Celu ? &config : nullptr);
     for (int64_t i = 0; i < count; ++i) {
         const auto ref = static_cast<_spe_fp16_>(UnaryMathReference<Op>(input[i], alpha));
         ExpectExactWithSign(ref, values[i]);
@@ -1341,7 +1343,7 @@ TEST(Pointwise2DRvv, CeluAndTrigHalfAllEncodings_Full) {
 
 template <typename T, spe_unary_op Op> void CheckByteLookup() {
     constexpr int lo = std::numeric_limits<T>::lowest(), hi = std::numeric_limits<T>::max();
-    const auto    fn = &ext::rvv::spe_unary_2d_quantize<T, T, Op>;
+    const auto    fn = &rvv::spe_unary_2d_quantize<T, T, Op>;
 
     struct Encoding {
         float in_scale;
@@ -1401,8 +1403,8 @@ template <typename T, spe_unary_op Op> void CheckByteLookup() {
             input[i] = static_cast<T>(i);
         }
         EXPECT_EQ(std::fesetround(mode), 0);
-        ext::scalar::spe_unary_2d_quantize<T, T, Op>(input.data(), 0, 256, expected.data(), 0, 256, 1, 256, nullptr,
-                                                     .125f, lo + 9, .25f, lo + 3);
+        scalar::spe_unary_2d_quantize<T, T, Op>(input.data(), 0, 256, expected.data(), 0, 256, 1, 256, nullptr, .125f,
+                                                lo + 9, .25f, lo + 3);
         fn(input.data(), 0, 256, actual.data(), 0, 256, 1, 256, nullptr, .125f, lo + 9, .25f, lo + 3);
         EXPECT_EQ(std::fegetround(), mode);
         std::fesetround(saved);
@@ -1420,19 +1422,19 @@ TEST(Pointwise2DRvv, QuantizedAbsErfAllCodesAndPitchedTails) {
 TEST(Pointwise2DRvv, NewUnaryKernels) {
     SpineArchInfoDef rvv_arch{};
     rvv_arch.fields.core_ext_info.fields.rvv = 1;
-    VerifyExported<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Round>>(
+    VerifyExported<&rvv::spe_unary_2d<float, float, spe_unary_op::Round>>(
         SelectSpeUnary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
                            int(spe_unary_op::Round)),
         SpeKernelArch::kRvv);
-    VerifyExported<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Mish>>(
+    VerifyExported<&rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Mish>>(
         SelectSpeUnary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
                            int(spe_unary_op::Mish)),
         SpeKernelArch::kRvv);
-    VerifyExported<&ext::rvv::spe_unary_2d<int64_t, int64_t, spe_unary_op::Sign>>(
+    VerifyExported<&rvv::spe_unary_2d<int64_t, int64_t, spe_unary_op::Sign>>(
         SelectSpeUnary2DNs(rvv_arch.value, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt64),
                            int(spe_unary_op::Sign)),
         SpeKernelArch::kRvv);
-    VerifyExported<&ext::rvv::spe_unary_2d<uint64_t, uint64_t, spe_unary_op::Shrink>>(
+    VerifyExported<&rvv::spe_unary_2d<uint64_t, uint64_t, spe_unary_op::Shrink>>(
         SelectSpeUnary2DNs(rvv_arch.value, int(SpeKernelDType::kUInt64), int(SpeKernelDType::kUInt64),
                            int(spe_unary_op::Shrink)),
         SpeKernelArch::kRvv);
@@ -1502,7 +1504,7 @@ template <typename T> void CheckFloatModRows() {
         { NAN, 1.f },
         { 1.f, NAN }
     };
-    const auto fn    = &ext::rvv::spe_binary_2d<T, T, T, spe_binary_op::ModTrunc>;
+    const auto fn    = &rvv::spe_binary_2d<T, T, T, spe_binary_op::ModTrunc>;
     const int  saved = std::fegetround();
     for (const auto [lr, lc, rr, rc] : std::array<std::array<int64_t, 4>, 5>{
              { { rows, cols, rows, cols },
@@ -1562,11 +1564,12 @@ TEST(Pointwise2DRvv, FloatModTruncHandlesBroadcastAliasesAndExtremeQuotients) {
 TEST(Pointwise2DRvv, ModAndBitShiftKernels) {
     SpineArchInfoDef rvv_arch{};
     rvv_arch.fields.core_ext_info.fields.rvv = 1;
-    VerifyExported<&ext::rvv::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::ModFloor>>(
+    VerifyExported<&rvv::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::ModFloor>>(
         SelectSpeBinary2DNs(rvv_arch.value, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt64),
                             int(SpeKernelDType::kInt64), int(spe_binary_op::ModFloor)),
         SpeKernelArch::kRvv);
-    VerifyExported<&ext::rvv::spe_bitwise_binary_2d<uint64_t, ext::spe_bitwise_op::ShiftRight>>(
+    VerifyExported<&ext::rvv::spe_bitwise_binary_2d<uint64_t, ext::spe_bitwise_op::ShiftRight>,
+                   SpeKernelScope::kSpeKernelExt>(
         SelectSpeBitwiseBinary2DNs(rvv_arch.value, int(SpeKernelDType::kUInt64), int(ext::spe_bitwise_op::ShiftRight)),
         SpeKernelArch::kRvv);
 
@@ -1601,11 +1604,11 @@ TEST(Pointwise2DRvv, ModAndBitShiftKernels) {
 TEST(Pointwise2DRvv, NaryKernels) {
     SpineArchInfoDef rvv_arch{};
     rvv_arch.fields.core_ext_info.fields.rvv = 1;
-    VerifyExported<&ext::rvv::spe_nary_2d<float, spe_nary_op::Sum>>(
+    VerifyExported<&ext::rvv::spe_nary_2d<float, spe_nary_op::Sum>, SpeKernelScope::kSpeKernelExt>(
         SelectSpeNary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat32), int(spe_nary_op::Sum)), SpeKernelArch::kRvv);
-    VerifyExported<&ext::rvv::spe_nary_2d<_spe_fp16_, spe_nary_op::Mean>>(
+    VerifyExported<&ext::rvv::spe_nary_2d<_spe_fp16_, spe_nary_op::Mean>, SpeKernelScope::kSpeKernelExt>(
         SelectSpeNary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat16), int(spe_nary_op::Mean)), SpeKernelArch::kRvv);
-    VerifyExported<&ext::rvv::spe_nary_2d<int64_t, spe_nary_op::Min>>(
+    VerifyExported<&ext::rvv::spe_nary_2d<int64_t, spe_nary_op::Min>, SpeKernelScope::kSpeKernelExt>(
         SelectSpeNary2DNs(rvv_arch.value, int(SpeKernelDType::kInt64), int(spe_nary_op::Min)), SpeKernelArch::kRvv);
 
     RunNaryTest<float, spe_nary_op::Sum, true>();

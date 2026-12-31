@@ -127,9 +127,12 @@ Kernels SelectKernels(DLDataType dtype, uint64_t arch) {
     const bool   half = dtype == ::spacemit::core::dtype::kFloat16;
     // The SPE registry uses its software FP16 type on hosts and native half on devices.
     const auto & type = half ? typeid(_spe_fp16_) : typeid(float);
-    return Kernels{ sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::MUL, false),
-                    sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::ADD, false),
-                    sk::get_spe_binary_function(arch, type, type, type, sk::spe_binary_op::SUB, false),
+    return Kernels{ half ? pointwise::SelectBinary<_spe_fp16_, sk::spe_binary_op::MUL>(arch) :
+                           pointwise::SelectBinary<float, sk::spe_binary_op::MUL>(arch),
+                    half ? pointwise::SelectBinary<_spe_fp16_, sk::spe_binary_op::ADD>(arch) :
+                           pointwise::SelectBinary<float, sk::spe_binary_op::ADD>(arch),
+                    half ? pointwise::SelectBinary<_spe_fp16_, sk::spe_binary_op::SUB>(arch) :
+                           pointwise::SelectBinary<float, sk::spe_binary_op::SUB>(arch),
                     sk::get_spe_permute_3d_function(arch, half ? sizeof(_Float16) : sizeof(float)),
                     sk::get_spe_memcpy_function(arch),
                     spekernel_ext::get_spe_rotary_non_interleaved_function(arch, type) };
@@ -361,8 +364,8 @@ void Execute(const Context &          context,
             cos = packed_cos;
             sin = packed_sin;
         }
-        const auto binary = [&](const sk::spe_binary_function_def & kernel, void * a, void * z, void * result) {
-            kernel(a, 0, element_bytes, z, 0, element_bytes, result, 0, element_bytes, elements, elements, elements);
+        const auto binary = [&](const pointwise::Binary & kernel, void * a, void * z, void * result) {
+            kernel(a, 0, element_bytes, z, 0, element_bytes, result, 0, element_bytes, 1, elements, 1, elements);
         };
         binary(kernels.multiply, real, cos, tmp0);
         binary(kernels.multiply, imag, sin, tmp1);

@@ -162,51 +162,13 @@ template <auto Fn> void RetainKernel() {
         mlir::speir::ConstPackedPtr<R, mlir::speir::Tile2D<nb, kb>>,     \
         mlir::speir::PackedPtr<O, mlir::speir::Tile2D<1, 1>>, epi>>()
 
-#define RETAIN_UNARY(ns, type, op) RetainKernel<&mlir::speir::spekernel::ns::spe_unary<type, type, spe_unary_op::op>>()
-
-#define RETAIN_UNARY_TYPES(ns, in_type, out_type, op) \
-    RetainKernel<&mlir::speir::spekernel::ns::spe_unary<in_type, out_type, spe_unary_op::op>>()
-
-#define RETAIN_BINARY(ns, type, op) \
-    RetainKernel<&mlir::speir::spekernel::ns::spe_binary<type, type, type, spe_binary_op::op, false>>()
-
-#define RETAIN_BINARY_TYPES(ns, lhs_type, rhs_type, out_type, op, vector_scalar) \
-    RetainKernel<                                                                \
-        &mlir::speir::spekernel::ns::spe_binary<lhs_type, rhs_type, out_type, spe_binary_op::op, vector_scalar>>()
-
-#define RETAIN_CAST(ns, in_type, out_type) RetainKernel<&mlir::speir::spekernel::ns::spe_cast<in_type, out_type>>()
-
-#define RETAIN_COL2IM(ns, IN, OUT)                                                          \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc<IN, OUT, 2, 2, 2, 2>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc<IN, OUT, 3, 3, 3, 3>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc<IN, OUT, 4, 4, 4, 4>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc<IN, OUT, 8, 8, 8, 8>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc<IN, OUT, 1, 4, 1, 1>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc<IN, OUT, 1, 8, 1, 8>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_col2im_2d_nc_common<IN, OUT>>();
 #define RETAIN_CONVTRANSPOSE(ns, T)                                                                                 \
-    RETAIN_COL2IM(ns, T, float)                                                                                     \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, 32, 8>>>();       \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, 32, 8, true>>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, 16, 8, true>>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_finalize<T>>();
+    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<T, 16, 8, true>>>();
 #define RETAIN_CONVTRANSPOSE_I32(ns)                                                                                \
-    RETAIN_COL2IM(ns, int32_t, int32_t)                                                                             \
-    RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_finalize_quantize>();                        \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 32, 16>>>(); \
     RetainKernel<&mlir::speir::spekernel_ext::ns::spe_conv2d_transpose_mmt4d_pack_weight<Panel<int8_t, 16, 8>>>();
-
-#define RETAIN_REDUCTION_OP(NS, T, OP)                                        \
-    RetainKernel<&mlir::speir::spekernel_ext::NS::spe_reduce_nc<T, T, OP>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::NS::spe_reduce_cn<T, T, OP>>();
-#define RETAIN_NUMERIC_REDUCTIONS(NS, T)                  \
-    RETAIN_REDUCTION_OP(NS, T, spe_reduce_op::ReduceSum)  \
-    RETAIN_REDUCTION_OP(NS, T, spe_reduce_op::ReduceMean) \
-    RETAIN_REDUCTION_OP(NS, T, spe_reduce_op::ReduceMin)  \
-    RETAIN_REDUCTION_OP(NS, T, spe_reduce_op::ReduceMax)
-#define RETAIN_QUANTIZED_REDUCE(NS, OP, O)                                                  \
-    RetainKernel<&mlir::speir::spekernel_ext::NS::spe_reduce_quantize_nc<int8_t, O, OP>>(); \
-    RetainKernel<&mlir::speir::spekernel_ext::NS::spe_reduce_quantize_cn<int8_t, O, OP>>();
 
 #define RETAIN_INT8_MV(NS, NB, KB, OUT, EPI) RetainKernel<&SPE_MV_INSTANCE(NS, int8_t, OUT, NB, KB, EPI, false)>();
 
@@ -215,25 +177,6 @@ void RetainScalarKernels() {
     SPE_MV_INT8_INSTANCES(RETAIN_INT8_MV, scalar, 16, 8)
     SPE_MV_INT8_INSTANCES(RETAIN_INT8_MV, scalar, 32, 8)
     SPE_MV_INT8_INSTANCES(RETAIN_INT8_MV, scalar, 32, 16)
-#define RETAIN_DEPTHWISE_COMMON_SCALAR(T, EPILOGUE, NB) \
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE>>();
-    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
-    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
-    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
-#undef RETAIN_DEPTHWISE_COMMON_SCALAR
-#define RETAIN_GDW_SCALAR(T, EPILOGUE, NB, MULT) \
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE>>();
-    SPE_GDW_FP32_INSTANCES(RETAIN_GDW_SCALAR)
-    SPE_GDW_FP16_INSTANCES(RETAIN_GDW_SCALAR)
-    SPE_GDW_INT8_INSTANCES(RETAIN_GDW_SCALAR)
-#undef RETAIN_GDW_SCALAR
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<_spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<int8_t>>();
-    SPE_REDUCE_NUMERIC_TYPES(RETAIN_NUMERIC_REDUCTIONS, scalar)
-    RETAIN_REDUCTION_OP(scalar, float, spe_reduce_op::ReduceL2)
-    RETAIN_REDUCTION_OP(scalar, _spe_fp16_, spe_reduce_op::ReduceL2)
-    SPE_REDUCE_QUANTIZE_INSTANCES(RETAIN_QUANTIZED_REDUCE, scalar)
     RETAIN_IM2COL_PACK_2D(scalar, 1, 8, 8, 3, 4, 2, 2, 1, 1);
     RETAIN_IM2COL_PACK_2D(scalar, 1, 8, 8, 6, 6, 2, 2, 1, 1);
     RETAIN_IM2COL_PACK_2D(scalar, 1, 8, 8, 7, 8, 2, 2, 1, 1);
@@ -247,11 +190,6 @@ void RetainScalarKernels() {
     RETAIN_CONVTRANSPOSE_I32(scalar)
     RETAIN_CONVTRANSPOSE(scalar, float)
     RETAIN_CONVTRANSPOSE(scalar, _spe_fp16_)
-    RETAIN_COL2IM(scalar, _spe_fp16_, _spe_fp16_)
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_softmax_nc<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_softmax_nc<_spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_softmax_cn<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_softmax_cn<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_log_softmax_nc<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_log_softmax_nc<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_log_softmax_cn<float>>();
@@ -259,8 +197,6 @@ void RetainScalarKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_col_scale<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_colsum<int8_t, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rotary_non_interleaved<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rotary_non_interleaved<_spe_fp16_>>();
     using namespace mlir::speir::spekernel;
 
     RETAIN_MMT4D_QUANTIZE(scalar, int8_t, int8_t, int32_t, 16, 32, 16, EPILOGUE_TYPE_NONE);
@@ -293,23 +229,7 @@ void RetainScalarKernels() {
     RETAIN_MMT4D_ADD_QUANTIZE(scalar, int8_t, int8_t, int8_t, 8, 16, 8, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
     RETAIN_MMT4D_ADD_QUANTIZE(scalar, int8_t, int8_t, int8_t, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT);
     RETAIN_MMT4D_ADD_QUANTIZE(scalar, int8_t, int8_t, int8_t, 32, 32, 16, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
-    RetainKernel<&scalar::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD, false>>();
-    RetainKernel<&scalar::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD, true>>();
-    RetainKernel<&scalar::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL, false>>();
-    RetainKernel<&scalar::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL, true>>();
-
-    RetainKernel<&scalar::spe_quantize<float, int8_t>>();
-    RetainKernel<&scalar::spe_quantize_with_scale_type<_spe_fp16_, float, int8_t>>();
-    RetainKernel<&scalar::spe_unary_quantize<int8_t, int8_t, spe_unary_op::Swish>>();
-    RetainKernel<&scalar::spe_unary_quantize<int8_t, int8_t, spe_unary_op::HardSwish>>();
-    RetainKernel<&scalar::spe_unary_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>>();
-
-    RetainKernel<&scalar::spe_dequantize<int8_t, float>>();
-    RetainKernel<&scalar::spe_dequantize<int32_t, float>>();
-
     RetainKernel<&scalar::spe_memcpy>();
-    RetainKernel<&scalar::spe_memcpy2d_quantize<int8_t>>();
-    RetainKernel<&scalar::spe_memcpy2d_quantize<uint8_t>>();
     RetainKernel<&scalar::spe_memcpy2d<1>>();
     RetainKernel<&scalar::spe_memcpy2d<2>>();
     RetainKernel<&scalar::spe_memcpy2d<4>>();
@@ -371,56 +291,6 @@ void RetainScalarKernels() {
     RETAIN_MMT4D_ADD(scalar, float, float, float, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
     RETAIN_MMT4D_ADD(scalar, float, float, float, 8, 32, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
 
-    RETAIN_UNARY(scalar, float, Relu);
-    RETAIN_UNARY(scalar, float, Sigmoid);
-    RETAIN_UNARY(scalar, float, Tanh);
-    RETAIN_UNARY(scalar, float, Exp);
-    RETAIN_UNARY(scalar, float, Clip);
-    RETAIN_UNARY(scalar, float, HardSigmoid);
-    RETAIN_UNARY(scalar, float, Swish);
-    RETAIN_UNARY(scalar, float, HardSwish);
-    RETAIN_UNARY(scalar, _spe_fp16_, Relu);
-    RETAIN_UNARY(scalar, _spe_fp16_, Sigmoid);
-    RETAIN_UNARY(scalar, _spe_fp16_, Tanh);
-    RETAIN_UNARY(scalar, _spe_fp16_, Exp);
-    RETAIN_UNARY(scalar, _spe_fp16_, Clip);
-    RETAIN_UNARY(scalar, _spe_fp16_, HardSigmoid);
-    RETAIN_UNARY(scalar, _spe_fp16_, Swish);
-    RETAIN_UNARY(scalar, _spe_fp16_, HardSwish);
-
-    RETAIN_BINARY(scalar, float, ADD);
-    RETAIN_BINARY(scalar, float, SUB);
-    RETAIN_BINARY(scalar, float, MUL);
-    RETAIN_BINARY(scalar, float, DIV);
-    RETAIN_BINARY(scalar, _spe_fp16_, ADD);
-    RETAIN_BINARY(scalar, _spe_fp16_, SUB);
-    RETAIN_BINARY(scalar, _spe_fp16_, MUL);
-    RETAIN_BINARY(scalar, _spe_fp16_, DIV);
-
-    RetainKernel<&scalar::spe_reduce_max_cn<float, float, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&scalar::spe_reduce_max_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&scalar::spe_reduce_avg_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_reduce_avg_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_reduce_sum_cn<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_reduce_sum_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_reduce_max_nc<float, float, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&scalar::spe_reduce_max_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&scalar::spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_reduce_avg_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_reduce_sum_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&scalar::spe_reduce_sum_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rms_norm_nc<float, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rms_norm_nc<float, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rms_norm_nc<_spe_fp16_, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_rms_norm_nc<_spe_fp16_, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_simplified_layer_norm_nc<float, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_simplified_layer_norm_nc<float, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_simplified_layer_norm_nc<_spe_fp16_, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_simplified_layer_norm_nc<_spe_fp16_, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_skip_simplified_layer_norm_nc<float, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_skip_simplified_layer_norm_nc<float, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_skip_simplified_layer_norm_nc<_spe_fp16_, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_skip_simplified_layer_norm_nc<_spe_fp16_, _spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_instance_norm_spatial<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_group_norm_spatial<float, false, false>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_group_norm_spatial<float, false, true>>();
@@ -437,57 +307,18 @@ void RetainScalarKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_group_norm_nc<float, true>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_group_norm_nc<_spe_fp16_, false>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_group_norm_nc<_spe_fp16_, true>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_layernorm_nc<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_layernorm_quantize_nc<int8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_layernorm_nc<_spe_fp16_>>();
-    RETAIN_CAST(scalar, uint8_t, float);
-    RETAIN_CAST(scalar, uint8_t, int32_t);
-    RETAIN_CAST(scalar, uint8_t, int64_t);
-    RETAIN_CAST(scalar, int32_t, float);
-    RETAIN_CAST(scalar, int32_t, uint8_t);
-    RETAIN_CAST(scalar, int32_t, int64_t);
-    RETAIN_CAST(scalar, int64_t, float);
-    RETAIN_CAST(scalar, int64_t, _spe_fp16_);
-    RETAIN_CAST(scalar, int64_t, uint8_t);
-    RETAIN_CAST(scalar, int64_t, int32_t);
-    RETAIN_CAST(scalar, float, _spe_fp16_);
-    RETAIN_CAST(scalar, float, int32_t);
-    RETAIN_CAST(scalar, float, int64_t);
-    RETAIN_CAST(scalar, _spe_fp16_, float);
-    RETAIN_CAST(scalar, _spe_fp16_, int32_t);
-    RETAIN_CAST(scalar, _spe_fp16_, int64_t);
 }
 
 #if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
 void RetainRvvKernels() {
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_softmax_nc<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_softmax_nc<_spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_softmax_cn<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_softmax_cn<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_log_softmax_nc<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_log_softmax_nc<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_log_softmax_cn<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_log_softmax_cn<_spe_fp16_>>();
-    RetainKernel<
-        &mlir::speir::spekernel::rvv::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD, false>>();
-    RetainKernel<&mlir::speir::spekernel::rvv::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD, true>>();
-    RetainKernel<
-        &mlir::speir::spekernel::rvv::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL, false>>();
-    RetainKernel<&mlir::speir::spekernel::rvv::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL, true>>();
     using namespace mlir::speir::spekernel;
 
-    RetainKernel<&rvv::spe_quantize<float, int8_t>>();
-    RetainKernel<&rvv::spe_quantize_with_scale_type<_spe_fp16_, float, int8_t>>();
-    RetainKernel<&rvv::spe_unary_quantize<int8_t, int8_t, spe_unary_op::Swish>>();
-    RetainKernel<&rvv::spe_unary_quantize<int8_t, int8_t, spe_unary_op::HardSwish>>();
-    RetainKernel<&rvv::spe_unary_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>>();
-
-    RetainKernel<&rvv::spe_dequantize<int8_t, float>>();
-    RetainKernel<&rvv::spe_dequantize<int32_t, float>>();
-
     RetainKernel<&rvv::spe_memcpy>();
-    RetainKernel<&rvv::spe_memcpy2d_quantize<int8_t>>();
-    RetainKernel<&rvv::spe_memcpy2d_quantize<uint8_t>>();
     RetainKernel<&rvv::spe_memcpy2d<1>>();
     RetainKernel<&rvv::spe_memcpy2d<2>>();
     RetainKernel<&rvv::spe_memcpy2d<4>>();
@@ -516,82 +347,6 @@ void RetainRvvKernels() {
     RETAIN_PACK(rvv, 4, 8, 8, true, false);
     RETAIN_PACK(rvv, 4, 8, 16, false, true);
 
-    RETAIN_UNARY(rvv, float, Relu);
-    RETAIN_UNARY(rvv, float, LeakyRelu);
-    RETAIN_UNARY(rvv, float, Tanh);
-    RETAIN_UNARY(rvv, float, Sigmoid);
-    RETAIN_UNARY(rvv, float, Clip);
-    RETAIN_UNARY(rvv, float, HardSigmoid);
-    RETAIN_UNARY(rvv, float, Swish);
-    RETAIN_UNARY(rvv, float, HardSwish);
-    RETAIN_UNARY(rvv, float, Elu);
-    RETAIN_UNARY(rvv, float, Selu);
-    RETAIN_UNARY(rvv, float, GeluTanh);
-    RETAIN_UNARY(rvv, float, GeluErf);
-    RETAIN_UNARY(rvv, float, Exp);
-    RETAIN_UNARY(rvv, float, Sqrt);
-    RETAIN_UNARY(rvv, float, Reciprocal);
-    RETAIN_UNARY(rvv, float, RSqrt);
-    RETAIN_UNARY(rvv, float, Abs);
-    RETAIN_UNARY(rvv, float, Neg);
-    RETAIN_UNARY(rvv, float, Log);
-    RETAIN_UNARY(rvv, float, Sin);
-    RETAIN_UNARY(rvv, float, Cos);
-    RETAIN_UNARY(rvv, float, Erf);
-    RETAIN_UNARY_TYPES(rvv, _spe_fp16_, float, Exp);
-    RETAIN_UNARY(rvv, _spe_fp16_, Relu);
-    RETAIN_UNARY(rvv, _spe_fp16_, LeakyRelu);
-    RETAIN_UNARY(rvv, _spe_fp16_, Tanh);
-    RETAIN_UNARY(rvv, _spe_fp16_, Sigmoid);
-    RETAIN_UNARY(rvv, _spe_fp16_, Clip);
-    RETAIN_UNARY(rvv, _spe_fp16_, HardSigmoid);
-    RETAIN_UNARY(rvv, _spe_fp16_, Swish);
-    RETAIN_UNARY(rvv, _spe_fp16_, HardSwish);
-    RETAIN_UNARY(rvv, _spe_fp16_, Elu);
-    RETAIN_UNARY(rvv, _spe_fp16_, Selu);
-    RETAIN_UNARY(rvv, _spe_fp16_, GeluTanh);
-    RETAIN_UNARY(rvv, _spe_fp16_, GeluErf);
-    RETAIN_UNARY(rvv, _spe_fp16_, Exp);
-    RETAIN_UNARY(rvv, _spe_fp16_, Sqrt);
-    RETAIN_UNARY(rvv, _spe_fp16_, Reciprocal);
-    RETAIN_UNARY(rvv, _spe_fp16_, RSqrt);
-    RETAIN_UNARY(rvv, _spe_fp16_, Abs);
-    RETAIN_UNARY(rvv, _spe_fp16_, Neg);
-    RETAIN_UNARY(rvv, _spe_fp16_, Log);
-    RETAIN_UNARY(rvv, _spe_fp16_, Sin);
-    RETAIN_UNARY(rvv, _spe_fp16_, Cos);
-    RETAIN_UNARY(rvv, _spe_fp16_, Erf);
-
-    RETAIN_BINARY_TYPES(rvv, float, float, float, ADD, false);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, SUB, false);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, MUL, false);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, DIV, false);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, MUL_ADD, false);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, POW, false);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, ADD, true);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, SUB, true);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, MUL, true);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, DIV, true);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, MUL_ADD, true);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, POW, true);
-    RETAIN_BINARY_TYPES(rvv, float, float, _spe_fp16_, MUL, true);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, PReLU, false);
-    RETAIN_BINARY_TYPES(rvv, float, float, float, PReLU, true);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, ADD, false);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, SUB, false);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, MUL, false);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, DIV, false);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, MUL_ADD, false);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, POW, false);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, ADD, true);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, SUB, true);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, MUL, true);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, DIV, true);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, MUL_ADD, true);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, POW, true);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, PReLU, false);
-    RETAIN_BINARY_TYPES(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, PReLU, true);
-
     RETAIN_MMT4D(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP);
     RETAIN_MMT4D(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_NONE);
     RETAIN_MMT4D(rvv, _spe_fp16_, _spe_fp16_, _spe_fp16_, 8, 16, 8, true, EPILOGUE_TYPE_MULSCALAR);
@@ -611,79 +366,16 @@ void RetainRvvKernels() {
     RETAIN_IM2COL_PACK_2D(rvv, 1, 8, 8, 3, 4, 2, 2, 1, 1);
     RETAIN_IM2COL_PACK_2D(rvv, 1, 8, 8, 6, 6, 2, 2, 1, 1);
     RETAIN_IM2COL_PACK_2D(rvv, 1, 8, 8, 7, 8, 2, 2, 1, 1);
-    RetainKernel<&rvv::spe_reduce_max_cn<float, float, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&rvv::spe_reduce_max_cn<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&rvv::spe_reduce_max_nc<float, float, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&rvv::spe_reduce_max_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&rvv::spe_reduce_avg_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&rvv::spe_reduce_avg_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&rvv::spe_reduce_sum_nc<float, float, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&rvv::spe_reduce_sum_nc<_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RETAIN_CAST(rvv, uint8_t, float);
-    RETAIN_CAST(rvv, uint8_t, int32_t);
-    RETAIN_CAST(rvv, uint8_t, int64_t);
-    RETAIN_CAST(rvv, int32_t, float);
-    RETAIN_CAST(rvv, int32_t, uint8_t);
-    RETAIN_CAST(rvv, int32_t, int64_t);
-    RETAIN_CAST(rvv, int64_t, float);
-    RETAIN_CAST(rvv, int64_t, uint8_t);
-    RETAIN_CAST(rvv, int64_t, int32_t);
-    RETAIN_CAST(rvv, float, _spe_fp16_);
-    RETAIN_CAST(rvv, float, int32_t);
-    RETAIN_CAST(rvv, float, int64_t);
-    RETAIN_CAST(rvv, _spe_fp16_, float);
-    RETAIN_CAST(rvv, _spe_fp16_, int32_t);
-    RETAIN_CAST(rvv, _spe_fp16_, int64_t);
 }
 
 void RetainRvvExtensionKernels() {
     SPE_MV_INT8_INSTANCES(RETAIN_INT8_MV, rvv, 1, 1)
-#define RETAIN_DEPTHWISE(T, EPILOGUE, NB, K, S, D) \
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<T, NB, K, K, S, S, D, D, EPILOGUE>>();
-    SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
-    SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
-    SPE_DEPTHWISE_INSTANCES(RETAIN_DEPTHWISE, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
-#undef RETAIN_DEPTHWISE
-#define RETAIN_DEPTHWISE_COMMON(T, EPILOGUE, NB) \
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc_common<T, NB, EPILOGUE>>();
-    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
-    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
-    SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
-#undef RETAIN_DEPTHWISE_COMMON
-#define RETAIN_GDW_RVV(T, EPILOGUE, NB, MULT) \
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE>>();
-    SPE_GDW_FP32_INSTANCES(RETAIN_GDW_RVV)
-    SPE_GDW_FP16_INSTANCES(RETAIN_GDW_RVV)
-    SPE_GDW_INT8_INSTANCES(RETAIN_GDW_RVV)
-#undef RETAIN_GDW_RVV
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_direct_conv2d_pack<Panel<int8_t, 8, 8>>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_col_scale<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum<int8_t, int32_t>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_colsum_colscale_hp<int8_t, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rotary_non_interleaved<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rotary_non_interleaved<_spe_fp16_>>();
     RETAIN_CONVTRANSPOSE_I32(rvv)
     RETAIN_CONVTRANSPOSE(rvv, float)
     RETAIN_CONVTRANSPOSE(rvv, _spe_fp16_)
-    RETAIN_COL2IM(rvv, _spe_fp16_, _spe_fp16_)
-
-    SPE_REDUCE_NUMERIC_TYPES(RETAIN_NUMERIC_REDUCTIONS, rvv)
-    RETAIN_REDUCTION_OP(rvv, float, spe_reduce_op::ReduceL2)
-    RETAIN_REDUCTION_OP(rvv, _spe_fp16_, spe_reduce_op::ReduceL2)
-    SPE_REDUCE_QUANTIZE_INSTANCES(RETAIN_QUANTIZED_REDUCE, rvv)
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rms_norm_nc<float, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rms_norm_nc<float, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rms_norm_nc<_spe_fp16_, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rms_norm_nc<_spe_fp16_, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_simplified_layer_norm_nc<float, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_simplified_layer_norm_nc<float, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_simplified_layer_norm_nc<_spe_fp16_, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_simplified_layer_norm_nc<_spe_fp16_, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_skip_simplified_layer_norm_nc<float, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_skip_simplified_layer_norm_nc<float, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_skip_simplified_layer_norm_nc<_spe_fp16_, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_skip_simplified_layer_norm_nc<_spe_fp16_, _spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_instance_norm_spatial<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_group_norm_spatial<float, false, false>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_group_norm_spatial<float, false, true>>();
@@ -700,76 +392,7 @@ void RetainRvvExtensionKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_group_norm_nc<float, true>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_group_norm_nc<_spe_fp16_, false>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_group_norm_nc<_spe_fp16_, true>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_layernorm_nc<float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_layernorm_quantize_nc<int8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_layernorm_nc<_spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 1, 1, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 1, 1, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 3, 3, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 3, 3, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 5, 5, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 5, 5, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 7, 7, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 1, 3, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 3, 1, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 1, 7, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<int8_t, 7, 1, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 2, 2, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 2, 2, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 2, 2, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 2, 2, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 5, 5, 1, 1, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 5, 5, 1, 1, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 5, 5, 1, 1, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 5, 5, 1, 1, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 5, 5, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 5, 5, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 5, 5, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 5, 5, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 7, 7, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 7, 7, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 7, 7, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 7, 7, 2, 2, 1, 1,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 2, 2,
-                                                                              EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 128, 3, 3, 1, 1, 2, 2,
-                                                                              EPILOGUE_TYPE_MINMAXCLIP>>();
     RetainKernel<&SPE_MV_INSTANCE(rvv, float, float, 1, 1, EPILOGUE_TYPE_NONE, false)>();
     RetainKernel<&SPE_MV_INSTANCE(rvv, float, float, 16, 8, EPILOGUE_TYPE_NONE, true)>();
     RetainKernel<&SPE_MV_INSTANCE(rvv, float, float, 16, 8, EPILOGUE_TYPE_MINMAXCLIP, true)>();
@@ -778,236 +401,6 @@ void RetainRvvExtensionKernels() {
     RetainKernel<&SPE_MV_INSTANCE(rvv, float, float, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false)>();
     RetainKernel<&SPE_MV_INSTANCE(rvv, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false)>();
     RetainKernel<&SPE_MV_INSTANCE(rvv, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false)>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<float, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<_spe_fp16_, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 1, 1, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 1, 1, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 3, 3, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 3, 3, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 3, 3, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 3, 3, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 7, 7, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 7, 7, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 1, 7, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 1, 7, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 7, 1, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 7, 1, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 1, 3, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 1, 3, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 3, 1, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 3, 1, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 5, 5, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 5, 5, 2, 2>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<float, 5, 5, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<_spe_fp16_, 5, 5, 1, 1>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<_spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<int8_t>>();
-    // v2 row-table window kernels (design §10): the RVV instantiation surface
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<float, 32, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<_spe_fp16_, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<float, 32, 7, 7, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<_spe_fp16_, 64, 7, 7, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<_spe_fp16_, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<float, 32, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<_spe_fp16_, 32, 3, 3, 1, 1, 1, 1,
-                                                                     EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<float, 32, 7, 7, 2, 2, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<_spe_fp16_, 64, 7, 7, 2, 2, 1, 1,
-                                                                     EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<_spe_fp16_, 32, 3, 3, 1, 1, 2, 2,
-                                                                     EPILOGUE_TYPE_MINMAXCLIP>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<float, 32, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<float, 32, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<float, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<_spe_fp16_, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<_spe_fp16_, 32, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<_spe_fp16_, 32, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<_spe_fp16_, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 32, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 32, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 32, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 32, 5, 5, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 32, 7, 7, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 128, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 128, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 128, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 128, 5, 5, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 128, 7, 7, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<int8_t, 128, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_linear_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_linear_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_linear_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_linear_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_linear_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_linear_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_linear_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_linear_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize1d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize3d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_linear_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_linear_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_linear_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_linear_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        _spe_fp16_, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<
-        int8_t, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL,
-        mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>>();
 }
 #endif
 
@@ -1070,8 +463,6 @@ void RetainIme2Kernels() {
     RETAIN_PACK(ime2, 2, 8, 16, true, true);
     RETAIN_PACK(ime2, 2, 8, 32, true, true);
     RETAIN_PACK(ime2, 2, 32, 8, false, false);
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>>();
-    RetainKernel<&mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>>();
     RetainKernel<&SPE_MV_INSTANCE(ime2, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_NONE, false)>();
     RetainKernel<&SPE_MV_INSTANCE(ime2, _spe_fp16_, _spe_fp16_, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false)>();
     RetainKernel<&SPE_MV_INSTANCE(ime2, _spe_fp16_, _spe_fp16_, 32, 8, EPILOGUE_TYPE_NONE, false)>();
@@ -1107,14 +498,8 @@ void RetainIme2Kernels() {
 #endif
 
 #undef RETAIN_INT8_MV
-#undef RETAIN_COL2IM
 #undef RETAIN_CONVTRANSPOSE
 #undef RETAIN_CONVTRANSPOSE_I32
-#undef RETAIN_QUANTIZED_REDUCE
-#undef RETAIN_NUMERIC_REDUCTIONS
-#undef RETAIN_REDUCTION_OP
-#undef RETAIN_BINARY
-#undef RETAIN_UNARY
 #undef RETAIN_MMT4D_ADD_QUANTIZE
 #undef RETAIN_MMT4D_ADD
 #undef RETAIN_MMT4D_QUANTIZE
@@ -1279,7 +664,7 @@ SpeKernelNs SelectFloatingTile(SpeKernelTarget arch, int dtype) {
     }
     static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32)),
                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16)) };
-    return SelectExtensionKernelArtifact(arch, artifacts, dtype);
+    return SelectKernelArtifact(arch, artifacts, dtype);
 }
 }  // namespace
 
@@ -1312,12 +697,12 @@ SpeKernelNs SelectSpeCol2im2dNcCommonNs(SpeKernelTarget arch, int in_dtype, int 
         throw std::invalid_argument("unregistered col2im type pair");
     }
     static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 0) };
-    return SelectExtensionKernelArtifact(arch, artifacts);
+    return SelectKernelArtifact(arch, artifacts);
 }
 
 SpeKernelNs SelectSpeConv2dTransposeFinalizeQuantizeNs(SpeKernelTarget arch) {
     static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 0) };
-    return SelectExtensionKernelArtifact(arch, artifacts);
+    return SelectKernelArtifact(arch, artifacts);
 }
 
 bool SupportsSpeConv2dTransposeMmt4dPackWeight(int dtype, int nb, int kb, bool perm_inner) {
@@ -1340,7 +725,7 @@ SpeKernelNs SelectSpeConv2dTransposeMmt4dPackWeightNs(SpeKernelTarget arch,
         static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 0) };
         return SelectExtensionKernelArtifact(arch, artifacts);
     }
-    return SelectFloatingTile(arch, dtype);
+    return { SpeKernelScope::kSpeKernelExt, SelectFloatingTile(arch, dtype).arch };
 }
 
 SpeKernelNs SelectSpeConv2dTransposeFinalizeNs(SpeKernelTarget arch, int dtype) {
@@ -1401,7 +786,7 @@ SpeKernelNs SelectSpeConv2dDirectPackNs(SpeKernelTarget arch, int dtype, int mb,
         Artifact(SpeKernelArch::kRvv, 32, DType(SpeKernelDType::kInt8), 8, 8),
         Artifact(SpeKernelArch::kRvv, 32, DType(SpeKernelDType::kInt8), 16, 16),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, mb, kb);
+    return SelectKernelArtifact(arch, kArtifacts, dtype, mb, kb);
 }
 
 SpeKernelNs SelectSpeDirectConv2dNs(SpeKernelTarget arch, int dtype) {
@@ -1424,7 +809,7 @@ SpeKernelNs SelectSpeConv2dDwPackWeightNs(SpeKernelTarget, int dtype) {
     if (!SupportsSpeConv2dDwPackWeight(dtype)) {
         throw std::invalid_argument("unregistered depthwise weight dtype");
     }
-    return Extension();
+    return Standard();
 }
 
 bool SupportsSpeConv2dGdwPackWeight(int dtype) {
@@ -1436,7 +821,7 @@ SpeKernelNs SelectSpeConv2dGdwPackWeightNs(SpeKernelTarget, int dtype) {
     if (!SupportsSpeConv2dGdwPackWeight(dtype)) {
         throw std::invalid_argument("unregistered grouped depthwise weight dtype");
     }
-    return Extension();
+    return Standard();
 }
 
 SpeKernelNs SelectSpeIm2col2dNcNs(SpeKernelTarget arch, int dtype, int kh, int kw, int sh, int sw) {
@@ -1473,7 +858,7 @@ SpeKernelNs SelectSpeIm2col2dNcNs(SpeKernelTarget arch, int dtype, int kh, int k
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 5, 5, 1, 1),
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 5, 5, 1, 1)
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, kh, kw, sh, sw);
+    return SelectKernelArtifact(arch, kArtifacts, dtype, kh, kw, sh, sw);
 }
 
 bool IsSpeIm2col2dNcSpecialized(int dtype, int kh, int kw, int sh, int sw) {
@@ -1518,7 +903,7 @@ SpeKernelNs SelectSpeIm2col2dNcCommonNs(SpeKernelTarget arch, int dtype) {
     static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32)),
                                                Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16)),
                                                Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8)) };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype);
+    return SelectKernelArtifact(arch, kArtifacts, dtype);
 }
 
 SpeKernelNs SelectSpePoolNdMaxNcNs(SpeKernelTarget target, int dtype) {
@@ -1526,42 +911,24 @@ SpeKernelNs SelectSpePoolNdMaxNcNs(SpeKernelTarget target, int dtype) {
         dtype != DType(SpeKernelDType::kInt8)) {
         throw std::invalid_argument("unregistered ND pooling dtype");
     }
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_poolnd_max_nc<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_poolnd_max_nc<_spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_poolnd_max_nc<int8_t>>();
-#if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_poolnd_max_nc<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_poolnd_max_nc<_spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_poolnd_max_nc<int8_t>>();
-#endif
     static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0) };
-    return SelectExtensionKernelArtifact(target, kArtifacts);
+    return SelectKernelArtifact(target, kArtifacts);
 }
 
 SpeKernelNs SelectSpePoolNdAvgNcNs(SpeKernelTarget target, int dtype) {
     if (dtype != DType(SpeKernelDType::kFloat32) && dtype != DType(SpeKernelDType::kFloat16)) {
         throw std::invalid_argument("unregistered ND pooling dtype");
     }
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_poolnd_avg_nc<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_poolnd_avg_nc<_spe_fp16_>>();
-#if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_poolnd_avg_nc<float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_poolnd_avg_nc<_spe_fp16_>>();
-#endif
     static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0) };
-    return SelectExtensionKernelArtifact(target, kArtifacts);
+    return SelectKernelArtifact(target, kArtifacts);
 }
 
 SpeKernelNs SelectSpePoolNdAvgQuantizeNcNs(SpeKernelTarget target, int dtype) {
     if (dtype != DType(SpeKernelDType::kInt8)) {
         throw std::invalid_argument("unregistered ND pooling dtype");
     }
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_poolnd_avg_quantize_nc<int8_t>>();
-#if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_poolnd_avg_quantize_nc<int8_t>>();
-#endif
     static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0) };
-    return SelectExtensionKernelArtifact(target, kArtifacts);
+    return SelectKernelArtifact(target, kArtifacts);
 }
 
 SpeKernelNs SelectSpeDeformIm2colPack2dNs(SpeKernelTarget target, int dtype, int mb, int kb, int64_t channels) {
@@ -1626,7 +993,7 @@ SpeKernelNs SelectSpeWhere1dNs(SpeKernelTarget target, int element_bytes) {
 SpeKernelNs SelectSpeTileCpyNcNs(SpeKernelTarget arch, int dtype, int rank) {
     static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), 2),
                                                Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 2) };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, rank);
+    return SelectKernelArtifact(arch, kArtifacts, dtype, rank);
 }
 
 SpeKernelNs SelectSpeResize1dLinearNcNs(SpeKernelTarget arch, int dtype, int nb, int coordinate_mode) {
@@ -1639,7 +1006,7 @@ SpeKernelNs SelectSpeResize1dLinearNcNs(SpeKernelTarget arch, int dtype, int nb,
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 0),
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 1),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode);
+    return SelectKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode);
 }
 
 SpeKernelNs SelectSpeResize1dNearestNcNs(SpeKernelTarget arch,
@@ -1663,7 +1030,7 @@ SpeKernelNs SelectSpeResize1dNearestNcNs(SpeKernelTarget arch,
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 1, 0),
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 1, 1),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode, nearest_mode);
+    return SelectKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode, nearest_mode);
 }
 
 SpeKernelNs SelectSpeResize3dLinearNcNs(SpeKernelTarget arch, int dtype, int nb, int coordinate_mode) {
@@ -1676,7 +1043,7 @@ SpeKernelNs SelectSpeResize3dLinearNcNs(SpeKernelTarget arch, int dtype, int nb,
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 0),
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 1),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode);
+    return SelectKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode);
 }
 
 SpeKernelNs SelectSpeResize3dNearestNcNs(SpeKernelTarget arch,
@@ -1700,7 +1067,7 @@ SpeKernelNs SelectSpeResize3dNearestNcNs(SpeKernelTarget arch,
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 1, 0),
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 1, 1),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode, nearest_mode);
+    return SelectKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode, nearest_mode);
 }
 
 SpeKernelNs SelectSpeResize2dLinearNcNs(SpeKernelTarget arch, int dtype, int nb, int coordinate_mode) {
@@ -1713,7 +1080,7 @@ SpeKernelNs SelectSpeResize2dLinearNcNs(SpeKernelTarget arch, int dtype, int nb,
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 0),
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), 32, 1),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode);
+    return SelectKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode);
 }
 
 SpeKernelNs SelectSpeResize2dNearestNcNs(SpeKernelTarget arch,
@@ -1737,7 +1104,7 @@ SpeKernelNs SelectSpeResize2dNearestNcNs(SpeKernelTarget arch,
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 1, 0),
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 32, 1, 1),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode, nearest_mode);
+    return SelectKernelArtifact(arch, kArtifacts, dtype, nb, coordinate_mode, nearest_mode);
 }
 
 // --- v2 row-table window kernels ------------------------------------------------
@@ -1797,7 +1164,7 @@ SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
         nb > DepthwiseLmul2Capacity(VectorInfo(arch) * 8, DepthwiseElementBits(dtype, epilogue))) {
         throw std::invalid_argument("depthwise NB exceeds the target LMUL=2 capacity");
     }
-    return { SpeKernelScope::kSpeKernelExt, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
+    return { SpeKernelScope::kSpeKernel, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
 }
 
 SpeKernelNs SelectSpeConv2dDwNcCommonNs(SpeKernelTarget arch, int dtype, int nb, uint64_t epilogue) {
@@ -1808,7 +1175,7 @@ SpeKernelNs SelectSpeConv2dDwNcCommonNs(SpeKernelTarget arch, int dtype, int nb,
         nb > DepthwiseLmul2Capacity(VectorInfo(arch) * 8, DepthwiseElementBits(dtype, epilogue))) {
         throw std::invalid_argument("depthwise NB exceeds the target LMUL=2 capacity");
     }
-    return { SpeKernelScope::kSpeKernelExt, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
+    return { SpeKernelScope::kSpeKernel, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
 }
 
 bool SupportsSpeConv2dGdwNc(int dtype, int nb, int mult, uint64_t epilogue) {
@@ -1830,7 +1197,7 @@ SpeKernelNs SelectSpeConv2dGdwNcNs(SpeKernelTarget arch, int dtype, int nb, int 
     if (ArchInfo(arch).fields.core_ext_info.fields.rvv && nb > GdwChannelCapacity(VectorInfo(arch) * 8, bits)) {
         throw std::invalid_argument("grouped depthwise NB exceeds the target capacity");
     }
-    return { SpeKernelScope::kSpeKernelExt, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
+    return { SpeKernelScope::kSpeKernel, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
 }
 
 namespace {
@@ -1931,7 +1298,7 @@ SpeKernelNs SelectSpePool2dAvgNcV2Ns(SpeKernelTarget arch,
     if (!mlir::speir::spekernel_ext::SupportsAveragePoolEpilogue(epilogue_type)) {
         throw std::invalid_argument("average pool supports only NONE and legacy ReLU");
     }
-    return SelectExtensionKernelArtifact(arch, kPoolAverage, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type);
+    return SelectKernelArtifact(arch, kPoolAverage, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type);
 }
 
 SpeKernelNs SelectSpePool2dMaxNcV2Ns(SpeKernelTarget arch,
@@ -1944,7 +1311,7 @@ SpeKernelNs SelectSpePool2dMaxNcV2Ns(SpeKernelTarget arch,
                                      int             dh,
                                      int             dw,
                                      uint64_t        epilogue_type) {
-    return SelectExtensionKernelArtifact(arch, kPoolMaximum, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type);
+    return SelectKernelArtifact(arch, kPoolMaximum, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type);
 }
 
 bool SupportsSpeMv(int lhs, int rhs, int out, uint64_t epilogue, int nb, int kb, bool perm_inner) {
@@ -2033,15 +1400,6 @@ SpeKernelNs SelectSpeMemcpy2dNs(SpeKernelTarget arch, int bytes) {
                                                Artifact(SpeKernelArch::kRvv, 0, 4),
                                                Artifact(SpeKernelArch::kRvv, 0, 8) };
     return SelectKernelArtifact(arch, kArtifacts, bytes);
-}
-
-SpeKernelNs SelectSpeMemcpy2dQuantizeNs(SpeKernelTarget arch, int in_dtype) {
-    static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8)),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kUInt8)) };
-    if (in_dtype != DType(SpeKernelDType::kInt8) && in_dtype != DType(SpeKernelDType::kUInt8)) {
-        throw std::invalid_argument("requantization requires int8 storage");
-    }
-    return SelectKernelArtifact(arch, kArtifacts, in_dtype);
 }
 
 SpeKernelNs SelectSpeFillNNs(SpeKernelTarget arch, int bytes) {
@@ -2215,114 +1573,6 @@ SpeKernelNs SelectSpeMmt4dNs(SpeKernelTarget arch,
     return SelectKernelArtifact(arch, kNormalArtifacts, lhs_dtype, rhs_dtype, out_dtype, mb, nb, kb, epilogue_type);
 }
 
-SpeKernelNs SelectSpeUnaryNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op) {
-    static constexpr std::array kArtifacts = {
-#define UNARY_ARTIFACT(dtype, op) \
-    Artifact(SpeKernelArch::kRvv, 0, DType(dtype), DType(dtype), static_cast<int>(spe_unary_op::op)),
-        UNARY_ARTIFACT(SpeKernelDType::kFloat16, Relu) UNARY_ARTIFACT(
-            SpeKernelDType::kFloat16, LeakyRelu) UNARY_ARTIFACT(SpeKernelDType::kFloat16,
-                                                                Tanh) UNARY_ARTIFACT(SpeKernelDType::kFloat16, Sigmoid)
-            UNARY_ARTIFACT(SpeKernelDType::kFloat16, Clip) UNARY_ARTIFACT(
-                SpeKernelDType::kFloat16, HardSigmoid) UNARY_ARTIFACT(SpeKernelDType::kFloat16, Swish)
-                UNARY_ARTIFACT(SpeKernelDType::kFloat16, HardSwish) UNARY_ARTIFACT(
-                    SpeKernelDType::kFloat16, Elu) UNARY_ARTIFACT(SpeKernelDType::kFloat16, Selu)
-                    UNARY_ARTIFACT(SpeKernelDType::kFloat16, GeluTanh) UNARY_ARTIFACT(
-                        SpeKernelDType::kFloat16, GeluErf) UNARY_ARTIFACT(SpeKernelDType::kFloat16, Exp)
-                        UNARY_ARTIFACT(SpeKernelDType::kFloat16, Sqrt) UNARY_ARTIFACT(
-                            SpeKernelDType::kFloat16, Reciprocal) UNARY_ARTIFACT(SpeKernelDType::kFloat16, RSqrt)
-                            UNARY_ARTIFACT(SpeKernelDType::kFloat16, Abs) UNARY_ARTIFACT(
-                                SpeKernelDType::kFloat16, Neg) UNARY_ARTIFACT(SpeKernelDType::kFloat16, Log)
-                                UNARY_ARTIFACT(SpeKernelDType::kFloat16, Sin) UNARY_ARTIFACT(
-                                    SpeKernelDType::kFloat16, Cos) UNARY_ARTIFACT(SpeKernelDType::kFloat16, Erf)
-                                    UNARY_ARTIFACT(SpeKernelDType::kFloat32, Relu) UNARY_ARTIFACT(
-                                        SpeKernelDType::kFloat32, LeakyRelu) UNARY_ARTIFACT(SpeKernelDType::kFloat32,
-                                                                                            Tanh)
-                                        UNARY_ARTIFACT(SpeKernelDType::kFloat32, Sigmoid) UNARY_ARTIFACT(
-                                            SpeKernelDType::kFloat32,
-                                            Clip) UNARY_ARTIFACT(SpeKernelDType::kFloat32, HardSigmoid)
-                                            UNARY_ARTIFACT(SpeKernelDType::kFloat32, Swish) UNARY_ARTIFACT(
-                                                SpeKernelDType::kFloat32,
-                                                HardSwish) UNARY_ARTIFACT(SpeKernelDType::kFloat32, Elu)
-                                                UNARY_ARTIFACT(SpeKernelDType::kFloat32, Selu) UNARY_ARTIFACT(
-                                                    SpeKernelDType::kFloat32,
-                                                    GeluTanh) UNARY_ARTIFACT(SpeKernelDType::kFloat32, GeluErf)
-                                                    UNARY_ARTIFACT(SpeKernelDType::kFloat32, Exp) UNARY_ARTIFACT(
-                                                        SpeKernelDType::kFloat32,
-                                                        Sqrt) UNARY_ARTIFACT(SpeKernelDType::kFloat32, Reciprocal)
-                                                        UNARY_ARTIFACT(SpeKernelDType::kFloat32, RSqrt) UNARY_ARTIFACT(
-                                                            SpeKernelDType::kFloat32,
-                                                            Abs) UNARY_ARTIFACT(SpeKernelDType::kFloat32, Neg)
-                                                            UNARY_ARTIFACT(SpeKernelDType::kFloat32, Log)
-                                                                UNARY_ARTIFACT(SpeKernelDType::kFloat32, Sin)
-                                                                    UNARY_ARTIFACT(SpeKernelDType::kFloat32, Cos)
-                                                                        UNARY_ARTIFACT(SpeKernelDType::kFloat32, Erf)
-#undef UNARY_ARTIFACT
-                                                                            Artifact(
-                                                                                SpeKernelArch::kRvv, 0,
-                                                                                DType(SpeKernelDType::kFloat16),
-                                                                                DType(SpeKernelDType::kFloat32),
-                                                                                static_cast<int>(spe_unary_op::Exp))
-    };
-    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype, op);
-}
-
-SpeKernelNs SelectSpeBinaryNs(SpeKernelTarget arch,
-                              int             lhs_dtype,
-                              int             rhs_dtype,
-                              int             out_dtype,
-                              int             op,
-                              bool            vector_scalar) {
-    if (op == static_cast<int>(spe_binary_op::GegluErf) || op == static_cast<int>(spe_binary_op::GegluTanh) ||
-        op == static_cast<int>(spe_binary_op::Swiglu)) {
-        throw std::invalid_argument("GeGLU/SwiGLU is only supported through 2D spe_binary_2d kernels");
-    }
-    static constexpr std::array kArtifacts = {
-#define BINARY_ARTIFACT(dtype, op, scalar)                                                                          \
-    Artifact(SpeKernelArch::kRvv, 0, DType(dtype), DType(dtype), DType(dtype), static_cast<int>(spe_binary_op::op), \
-             scalar),
-#define BINARY_FP16(op, scalar) BINARY_ARTIFACT(SpeKernelDType::kFloat16, op, scalar)
-#define BINARY_FP32(op, scalar) BINARY_ARTIFACT(SpeKernelDType::kFloat32, op, scalar)
-        BINARY_FP16(ADD, false) BINARY_FP16(SUB, false) BINARY_FP16(MUL, false) BINARY_FP16(DIV, false) BINARY_FP16(
-            MUL_ADD, false) BINARY_FP16(POW, false) BINARY_FP16(ADD, true) BINARY_FP16(SUB, true) BINARY_FP16(MUL, true)
-            BINARY_FP16(DIV, true) BINARY_FP16(MUL_ADD, true) BINARY_FP16(POW, true) BINARY_FP16(PReLU, false)
-                BINARY_FP16(PReLU, true) BINARY_FP32(ADD, false) BINARY_FP32(SUB, false) BINARY_FP32(MUL, false)
-                    BINARY_FP32(DIV, false) BINARY_FP32(MUL_ADD, false) BINARY_FP32(POW, false) BINARY_FP32(ADD, true)
-                        BINARY_FP32(SUB, true) BINARY_FP32(MUL, true) BINARY_FP32(DIV, true) BINARY_FP32(MUL_ADD, true)
-                            BINARY_FP32(POW, true) BINARY_FP32(PReLU, false) BINARY_FP32(PReLU, true)
-#undef BINARY_FP32
-#undef BINARY_FP16
-#undef BINARY_ARTIFACT
-                                Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32),
-                                         DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat16),
-                                         static_cast<int>(spe_binary_op::MUL), true)
-    };
-    return SelectKernelArtifact(arch, kArtifacts, lhs_dtype, rhs_dtype, out_dtype, op, vector_scalar);
-}
-
-SpeKernelNs SelectSpeReduceMaxCnNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
-    static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16),
-                                                        DType(SpeKernelDType::kFloat16), EPILOGUE_TYPE_NONE),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32),
-                                                        DType(SpeKernelDType::kFloat32), EPILOGUE_TYPE_NONE) };
-    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype, epilogue_type);
-}
-
-SpeKernelNs SelectSpeReduceAvgCnNs(SpeKernelTarget, int, int, uint64_t) {
-    return Standard();
-}
-
-SpeKernelNs SelectSpeReduceSumCnNs(SpeKernelTarget, int, int, uint64_t) {
-    return Standard();
-}
-
-SpeKernelNs SelectSpeReduceMaxNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
-    static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16),
-                                                        DType(SpeKernelDType::kFloat16), EPILOGUE_TYPE_NONE),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32),
-                                                        DType(SpeKernelDType::kFloat32), EPILOGUE_TYPE_NONE) };
-    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype, epilogue_type);
-}
-
 SpeKernelNs SelectSpeRmsNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
     static constexpr std::array kArtifacts = {
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16)),
@@ -2334,7 +1584,7 @@ SpeKernelNs SelectSpeRmsNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dty
         Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat16)),
         Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32)),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, in_dtype, out_dtype);
+    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype);
 }
 
 SpeKernelNs SelectSpeSimplifiedLayerNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
@@ -2348,7 +1598,7 @@ SpeKernelNs SelectSpeSimplifiedLayerNormNcNs(SpeKernelTarget arch, int in_dtype,
         Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat16)),
         Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32)),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, in_dtype, out_dtype);
+    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype);
 }
 
 SpeKernelNs SelectSpeSkipSimplifiedLayerNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
@@ -2362,7 +1612,7 @@ SpeKernelNs SelectSpeSkipSimplifiedLayerNormNcNs(SpeKernelTarget arch, int in_dt
         Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat16)),
         Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32)),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, in_dtype, out_dtype);
+    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype);
 }
 
 SpeKernelNs SelectSpeBatchNormSpatialNs(SpeKernelTarget arch, int dtype) {
@@ -2432,83 +1682,26 @@ SpeKernelNs SelectSpeLayernormNcNs(SpeKernelTarget arch, int dtype) {
         Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat16)),
         Artifact(SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32)),
     };
-    return SelectExtensionKernelArtifact(arch, kArtifacts, dtype);
+    return SelectKernelArtifact(arch, kArtifacts, dtype);
 }
 
-SpeKernelNs SelectSpeReduceAvgNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
-    static constexpr std::array kArtifacts = {
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
-                 EPILOGUE_TYPE_MINMAXCLIP),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
-                 EPILOGUE_TYPE_MINMAXCLIP),
-    };
-    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype, epilogue_type);
+SpeKernelNs SelectSpeSoftmaxNcNs(SpeKernelTarget arch, int dtype) {
+    return SelectFloatingTile(arch, dtype);
 }
 
-SpeKernelNs SelectSpeReduceSumNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type) {
-    static constexpr std::array kArtifacts = {
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
-                 EPILOGUE_TYPE_MINMAXCLIP),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
-                 EPILOGUE_TYPE_MINMAXCLIP),
-    };
-    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype, epilogue_type);
-}
-
-SpeKernelNs SelectSpeSoftmaxExtNs(SpeKernelTarget arch, int dtype) {
-    if (dtype != DType(SpeKernelDType::kFloat16) && dtype != DType(SpeKernelDType::kFloat32)) {
-        throw std::invalid_argument("softmax requires float16 or float32 storage");
-    }
-    static constexpr std::array artifacts = {
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32)),
-    };
-    return SelectExtensionKernelArtifact(arch, artifacts, dtype);
+SpeKernelNs SelectSpeSoftmaxCnNs(SpeKernelTarget arch, int dtype) {
+    return SelectFloatingTile(arch, dtype);
 }
 
 SpeKernelNs SelectSpeLogSoftmaxNcNs(SpeKernelTarget arch, int dtype) {
-    return SelectSpeSoftmaxExtNs(arch, dtype);
+    return { SpeKernelScope::kSpeKernelExt, SelectFloatingTile(arch, dtype).arch };
 }
 
 SpeKernelNs SelectSpeLogSoftmaxCnNs(SpeKernelTarget arch, int dtype) {
     return SelectSpeLogSoftmaxNcNs(arch, dtype);
 }
 
-// Compatibility selectors for Softmax calls in the original SPE namespace.
-SpeKernelNs SelectSpeSoftmaxNcNs(SpeKernelTarget arch, int dtype) {
-    static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16)),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32)) };
-    return SelectKernelArtifact(arch, kArtifacts, dtype);
-}
-
-SpeKernelNs SelectSpeSoftmaxCnNs(SpeKernelTarget arch, int dtype) {
-    static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16)),
-                                               Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32)) };
-    return SelectKernelArtifact(arch, kArtifacts, dtype);
-}
-
-SpeKernelNs SelectSpeCastNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
-    static constexpr std::array kArtifacts = {
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kFloat32)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kInt32)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kInt64)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kFloat32)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kUInt8)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt64)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kFloat32)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kUInt8)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt32)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat16)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kInt32)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kInt64)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat32)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kInt32)),
-        Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kInt64))
-    };
-    return SelectKernelArtifact(arch, kArtifacts, in_dtype, out_dtype);
-}
-
-// 2D artifact support is checked before fallback; the public 1D ABI is never selected.
+// Check the explicit 2D instances before choosing an architecture.
 bool SupportsSpeUnary2D(int in_dtype, int out_dtype, int op) {
     const auto                  requested        = std::make_tuple(in_dtype, out_dtype, op);
     static constexpr std::array scalar_instances = {
@@ -2715,7 +1908,7 @@ bool SupportsSpeUnary2D(int in_dtype, int out_dtype, int op) {
 SpeKernelNs SelectSpeUnary2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op) {
     const auto requested = std::make_tuple(in_dtype, out_dtype, op);
     if (!SupportsSpeUnary2D(in_dtype, out_dtype, op)) {
-        throw std::invalid_argument("unsupported ext spe_unary_2d instance");
+        throw std::invalid_argument("unsupported spe_unary_2d instance");
     }
     static constexpr std::array rvv_instances = {
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
@@ -2918,11 +2111,11 @@ SpeKernelNs SelectSpeUnary2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype
     if (HasRvv(arch)) {
         for (const auto & entry : rvv_instances) {
             if (entry == requested) {
-                return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+                return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
             }
         }
     }
-    return Extension();
+    return Standard();
 }
 
 bool SupportsSpeBinary2D(int lhs_dtype, int rhs_dtype, int out_dtype, int op) {
@@ -3059,7 +2252,7 @@ bool SupportsSpeBinary2D(int lhs_dtype, int rhs_dtype, int out_dtype, int op) {
 SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dtype, int out_dtype, int op) {
     const auto requested = std::make_tuple(lhs_dtype, rhs_dtype, out_dtype, op);
     if (!SupportsSpeBinary2D(lhs_dtype, rhs_dtype, out_dtype, op)) {
-        throw std::invalid_argument("unsupported ext spe_binary_2d instance");
+        throw std::invalid_argument("unsupported spe_binary_2d instance");
     }
     static constexpr std::array rvv_instances = {
         std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
@@ -3160,11 +2353,11 @@ SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dty
     if (HasRvv(arch)) {
         for (const auto & entry : rvv_instances) {
             if (entry == requested) {
-                return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+                return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
             }
         }
     }
-    return Extension();
+    return Standard();
 }
 
 namespace {
@@ -3195,15 +2388,22 @@ constexpr bool IsNumericKernelDType(int dtype) {
 }
 }  // namespace
 
-// NC and CN differ only in the physical direction of N. All ordinary
-// reductions share a same-type inventory. Reject nonexistent scalar pairs
+// NC and CN differ only in the physical direction of N. Arg reductions
+// return indices. Other reductions preserve the input dtype. Reject nonexistent scalar pairs
 // before choosing the ISA, including on a target without RVV.
 namespace {
 SpeKernelNs SelectNumericReduction(SpeKernelTarget target, int input, int output, int op) {
-    const auto kind = static_cast<spe_reduce_op>(op);
-    if (kind == spe_reduce_op::ReduceL2) {
-        if (input != DType(SpeKernelDType::kFloat16) && input != DType(SpeKernelDType::kFloat32)) {
-            throw std::invalid_argument("L2 reduction requires F16 or F32");
+    const auto kind     = static_cast<spe_reduce_op>(op);
+    const bool floating = input == DType(SpeKernelDType::kFloat16) || input == DType(SpeKernelDType::kFloat32);
+    if (kind == spe_reduce_op::ArgMax || kind == spe_reduce_op::ArgMin) {
+        if ((!floating && input != DType(SpeKernelDType::kInt8)) || output != DType(SpeKernelDType::kInt64)) {
+            throw std::invalid_argument("Arg reduction requires F16/F32/I8 to I64");
+        }
+        return Standard(HasRvv(target) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar);
+    }
+    if (kind == spe_reduce_op::ReduceL2 || kind == spe_reduce_op::ReduceMinMax) {
+        if (!floating) {
+            throw std::invalid_argument("L2 and MinMax require F16 or F32");
         }
     } else if (kind != spe_reduce_op::ReduceSum && kind != spe_reduce_op::ReduceMean &&
                kind != spe_reduce_op::ReduceMin && kind != spe_reduce_op::ReduceMax) {
@@ -3212,7 +2412,7 @@ SpeKernelNs SelectNumericReduction(SpeKernelTarget target, int input, int output
     if (input != output || !IsNumericKernelDType(input)) {
         throw std::invalid_argument("reduction requires matching numeric input and output types");
     }
-    return { SpeKernelScope::kSpeKernelExt, HasRvv(target) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
+    return { SpeKernelScope::kSpeKernel, HasRvv(target) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
 }
 
 SpeKernelNs SelectQuantizedReduction(SpeKernelTarget target, int input, int output, int op) {
@@ -3225,15 +2425,15 @@ SpeKernelNs SelectQuantizedReduction(SpeKernelTarget target, int input, int outp
     if (input != DType(SpeKernelDType::kInt8) || (output != DType(SpeKernelDType::kInt8) && !real_average)) {
         throw std::invalid_argument("unsupported quantized reduction input/output types");
     }
-    return { SpeKernelScope::kSpeKernelExt, HasRvv(target) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
+    return { SpeKernelScope::kSpeKernel, HasRvv(target) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
 }
 }  // namespace
 
-SpeKernelNs SelectSpeReduceNcExtNs(SpeKernelTarget target, int input, int output, int op) {
+SpeKernelNs SelectSpeReduceNcNs(SpeKernelTarget target, int input, int output, int op) {
     return SelectNumericReduction(target, input, output, op);
 }
 
-SpeKernelNs SelectSpeReduceCnExtNs(SpeKernelTarget target, int input, int output, int op) {
+SpeKernelNs SelectSpeReduceCnNs(SpeKernelTarget target, int input, int output, int op) {
     return SelectNumericReduction(target, input, output, op);
 }
 
@@ -3247,28 +2447,28 @@ SpeKernelNs SelectSpeReduceQuantizeCnNs(SpeKernelTarget target, int input, int o
 
 SpeKernelNs SelectSpeCast2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
     if (!IsScalarCastDType(in_dtype) || !IsScalarCastDType(out_dtype)) {
-        throw std::invalid_argument("unsupported ext spe_cast_2d instance");
+        throw std::invalid_argument("unsupported spe_cast_2d instance");
     }
     if (HasRvv(arch)) {
-        return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+        return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
     }
-    return Extension();
+    return Standard();
 }
 
 SpeKernelNs SelectSpeClip2DNs(SpeKernelTarget arch, int dtype) {
     if (!IsNumericKernelDType(dtype)) {
-        throw std::invalid_argument("unsupported ext spe_clip_2d instance");
+        throw std::invalid_argument("unsupported spe_clip_2d instance");
     }
     if (HasRvv(arch)) {
-        return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+        return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
     }
-    return Extension();
+    return Standard();
 }
 
 SpeKernelNs SelectSpeLogicalUnary2DNs(SpeKernelTarget arch, int op) {
     using mlir::speir::spekernel_ext::spe_logical_op;
     if (op != static_cast<int>(spe_logical_op::Not)) {
-        throw std::invalid_argument("unsupported ext spe_logical_unary_2d instance");
+        throw std::invalid_argument("unsupported spe_logical_unary_2d instance");
     }
     if (HasRvv(arch)) {
         return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
@@ -3280,7 +2480,7 @@ SpeKernelNs SelectSpeLogicalBinary2DNs(SpeKernelTarget arch, int op) {
     using mlir::speir::spekernel_ext::spe_logical_op;
     if (op != static_cast<int>(spe_logical_op::And) && op != static_cast<int>(spe_logical_op::Or) &&
         op != static_cast<int>(spe_logical_op::Xor)) {
-        throw std::invalid_argument("unsupported ext spe_logical_binary_2d instance");
+        throw std::invalid_argument("unsupported spe_logical_binary_2d instance");
     }
     if (HasRvv(arch)) {
         return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
@@ -3291,7 +2491,7 @@ SpeKernelNs SelectSpeLogicalBinary2DNs(SpeKernelTarget arch, int op) {
 SpeKernelNs SelectSpeBitwiseUnary2DNs(SpeKernelTarget arch, int dtype, int op) {
     using mlir::speir::spekernel_ext::spe_bitwise_op;
     if (!IsIntegerKernelDType(dtype) || op != static_cast<int>(spe_bitwise_op::Not)) {
-        throw std::invalid_argument("unsupported ext spe_bitwise_unary_2d instance");
+        throw std::invalid_argument("unsupported spe_bitwise_unary_2d instance");
     }
     if (HasRvv(arch)) {
         return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
@@ -3307,7 +2507,7 @@ SpeKernelNs SelectSpeBitwiseBinary2DNs(SpeKernelTarget arch, int dtype, int op) 
         op == static_cast<int>(spe_bitwise_op::ShiftLeft) || op == static_cast<int>(spe_bitwise_op::ShiftRight);
     if ((is_logic && !IsIntegerKernelDType(dtype)) || (is_shift && !IsUnsignedIntegerKernelDType(dtype)) ||
         (!is_logic && !is_shift)) {
-        throw std::invalid_argument("unsupported ext spe_bitwise_binary_2d instance");
+        throw std::invalid_argument("unsupported spe_bitwise_binary_2d instance");
     }
     if (HasRvv(arch)) {
         return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
@@ -3329,7 +2529,7 @@ bool SupportsSpeNary2D(int dtype, int op) {
 
 SpeKernelNs SelectSpeNary2DNs(SpeKernelTarget arch, int dtype, int op) {
     if (!SupportsSpeNary2D(dtype, op)) {
-        throw std::invalid_argument("unsupported ext spe_nary_2d instance");
+        throw std::invalid_argument("unsupported spe_nary_2d instance");
     }
     if (HasRvv(arch)) {
         return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
@@ -3400,7 +2600,7 @@ SpeKernelNs SelectSpeUnary2DQuantizeNs(SpeKernelTarget arch, int in_dtype, int o
         supported |= entry == requested;
     }
     if (!supported) {
-        throw std::invalid_argument("unsupported ext spe_unary_2d_quantize instance");
+        throw std::invalid_argument("unsupported spe_unary_2d_quantize instance");
     }
     static constexpr std::array rvv_instances = {
         std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
@@ -3461,11 +2661,11 @@ SpeKernelNs SelectSpeUnary2DQuantizeNs(SpeKernelTarget arch, int in_dtype, int o
     if (HasRvv(arch)) {
         for (const auto & entry : rvv_instances) {
             if (entry == requested) {
-                return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+                return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
             }
         }
     }
-    return Extension();
+    return Standard();
 }
 
 bool SupportsSpeBinary2DQuantize(int lhs_dtype, int rhs_dtype, int out_dtype, int op) {
@@ -3488,7 +2688,7 @@ bool SupportsSpeBinary2DQuantize(int lhs_dtype, int rhs_dtype, int out_dtype, in
 SpeKernelNs SelectSpeBinary2DQuantizeNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dtype, int out_dtype, int op) {
     const auto requested = std::make_tuple(lhs_dtype, rhs_dtype, out_dtype, op);
     if (!SupportsSpeBinary2DQuantize(lhs_dtype, rhs_dtype, out_dtype, op)) {
-        throw std::invalid_argument("unsupported ext spe_binary_2d_quantize instance");
+        throw std::invalid_argument("unsupported spe_binary_2d_quantize instance");
     }
     static constexpr std::array rvv_instances = {
         std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
@@ -3505,18 +2705,18 @@ SpeKernelNs SelectSpeBinary2DQuantizeNs(SpeKernelTarget arch, int lhs_dtype, int
     if (HasRvv(arch)) {
         for (const auto & entry : rvv_instances) {
             if (entry == requested) {
-                return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+                return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
             }
         }
     }
-    return Extension();
+    return Standard();
 }
 
 SpeKernelNs SelectSpeQuantize2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int division_dtype) {
     const bool real =
         division_dtype == DType(SpeKernelDType::kFloat32) || division_dtype == DType(SpeKernelDType::kFloat16);
     if (!real || (out_dtype != DType(SpeKernelDType::kInt8) && out_dtype != DType(SpeKernelDType::kUInt8))) {
-        throw std::invalid_argument("unsupported ext spe_quantize_2d division instance");
+        throw std::invalid_argument("unsupported spe_quantize_2d division instance");
     }
     return SelectSpeQuantize2DNs(arch, in_dtype, out_dtype);
 }
@@ -3537,7 +2737,7 @@ bool SupportsSpeQuantize2D(int in_dtype, int out_dtype) {
 SpeKernelNs SelectSpeQuantize2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
     const auto requested = std::make_tuple(in_dtype, out_dtype);
     if (!SupportsSpeQuantize2D(in_dtype, out_dtype)) {
-        throw std::invalid_argument("unsupported ext spe_quantize_2d instance");
+        throw std::invalid_argument("unsupported spe_quantize_2d instance");
     }
     static constexpr std::array rvv_instances = {
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kInt16)),
@@ -3550,11 +2750,11 @@ SpeKernelNs SelectSpeQuantize2DNs(SpeKernelTarget arch, int in_dtype, int out_dt
     if (HasRvv(arch)) {
         for (const auto & entry : rvv_instances) {
             if (entry == requested) {
-                return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+                return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
             }
         }
     }
-    return Extension();
+    return Standard();
 }
 
 SpeKernelNs SelectSpeDequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
@@ -3572,7 +2772,7 @@ SpeKernelNs SelectSpeDequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_
         supported |= entry == requested;
     }
     if (!supported) {
-        throw std::invalid_argument("unsupported ext spe_dequantize_2d instance");
+        throw std::invalid_argument("unsupported spe_dequantize_2d instance");
     }
     static constexpr std::array rvv_instances = {
         std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kFloat32)),
@@ -3584,11 +2784,11 @@ SpeKernelNs SelectSpeDequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_
     if (HasRvv(arch)) {
         for (const auto & entry : rvv_instances) {
             if (entry == requested) {
-                return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+                return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
             }
         }
     }
-    return Extension();
+    return Standard();
 }
 
 SpeKernelNs SelectSpeRequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
@@ -3602,7 +2802,7 @@ SpeKernelNs SelectSpeRequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_
         supported |= entry == requested;
     }
     if (!supported) {
-        throw std::invalid_argument("unsupported ext spe_requantize_2d instance");
+        throw std::invalid_argument("unsupported spe_requantize_2d instance");
     }
     static constexpr std::array rvv_instances = {
         std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8)),
@@ -3611,195 +2811,15 @@ SpeKernelNs SelectSpeRequantize2DNs(SpeKernelTarget arch, int in_dtype, int out_
     if (HasRvv(arch)) {
         for (const auto & entry : rvv_instances) {
             if (entry == requested) {
-                return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+                return { SpeKernelScope::kSpeKernel, SpeKernelArch::kRvv };
             }
         }
     }
-    return Extension();
+    return Standard();
 }
 
 namespace {
 void RetainPointwise2DKernels() {
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Relu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::LeakyRelu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::HardSigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Swish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::HardSwish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Elu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Selu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Celu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::GeluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::GeluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Exp>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sqrt>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Reciprocal>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::RSqrt>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Abs>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Neg>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Log>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Erf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Softplus>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Softsign>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sin>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Cos>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Tan>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sinh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Cosh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Tanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Floor>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<float, float, spe_unary_op::Ceil>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, float, spe_unary_op::Exp>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Relu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::LeakyRelu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Tanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sigmoid>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Swish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSwish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Elu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Selu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Celu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Exp>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sqrt>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Reciprocal>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::RSqrt>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Abs>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Neg>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Log>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Erf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Softplus>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Softsign>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sin>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Cos>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Tan>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sinh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Cosh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Floor>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Ceil>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::SUB>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::MUL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::DIV>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::MUL_ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::POW>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::SUB>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::MUL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::DIV>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::MUL_ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::POW>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::SUB>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::MUL>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::DIV>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_,
-                                                                    spe_binary_op::MUL_ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::POW>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::SUB>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::MUL>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::DIV>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::MUL_ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::POW>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::SUB>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::MUL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::DIV>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::MUL_ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::POW>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::SUB>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::MUL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::DIV>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::MUL_ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::POW>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::PReLU>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::PReLU>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::GegluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::GegluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_,
-                                                                    spe_binary_op::GegluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_,
-                                                                    spe_binary_op::GegluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::Swiglu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_,
-                                                                    spe_binary_op::Swiglu>>();
-#define RETAIN_EXT_ABS_SCALAR(T) \
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<T, T, spe_unary_op::Abs>>();
-    RETAIN_EXT_ABS_SCALAR(double)
-    RETAIN_EXT_ABS_SCALAR(int8_t)
-    RETAIN_EXT_ABS_SCALAR(uint8_t)
-    RETAIN_EXT_ABS_SCALAR(int16_t)
-    RETAIN_EXT_ABS_SCALAR(uint16_t)
-    RETAIN_EXT_ABS_SCALAR(int32_t)
-    RETAIN_EXT_ABS_SCALAR(uint32_t)
-    RETAIN_EXT_ABS_SCALAR(int64_t)
-    RETAIN_EXT_ABS_SCALAR(uint64_t)
-#undef RETAIN_EXT_ABS_SCALAR
-
-#define RETAIN_EXT_UNARY_SCALAR(T, OP) \
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<T, T, spe_unary_op::OP>>();
-#define RETAIN_EXT_UNARY_SCALAR_FLOAT(OP) \
-    RETAIN_EXT_UNARY_SCALAR(float, OP)    \
-    RETAIN_EXT_UNARY_SCALAR(_spe_fp16_, OP)
-#define RETAIN_EXT_UNARY_SCALAR_TEN(OP)   \
-    RETAIN_EXT_UNARY_SCALAR_FLOAT(OP)     \
-    RETAIN_EXT_UNARY_SCALAR(int8_t, OP)   \
-    RETAIN_EXT_UNARY_SCALAR(uint8_t, OP)  \
-    RETAIN_EXT_UNARY_SCALAR(int16_t, OP)  \
-    RETAIN_EXT_UNARY_SCALAR(uint16_t, OP) \
-    RETAIN_EXT_UNARY_SCALAR(int32_t, OP)  \
-    RETAIN_EXT_UNARY_SCALAR(uint32_t, OP) \
-    RETAIN_EXT_UNARY_SCALAR(int64_t, OP)  \
-    RETAIN_EXT_UNARY_SCALAR(uint64_t, OP)
-    RETAIN_EXT_UNARY_SCALAR_FLOAT(Expm1)
-    RETAIN_EXT_UNARY_SCALAR_FLOAT(Log1p)
-    RETAIN_EXT_UNARY_SCALAR_FLOAT(Round)
-    RETAIN_EXT_UNARY_SCALAR_FLOAT(Mish)
-    RETAIN_EXT_UNARY_SCALAR_FLOAT(ThresholdedRelu)
-    RETAIN_EXT_UNARY_SCALAR_TEN(Sign)
-    RETAIN_EXT_UNARY_SCALAR_TEN(Shrink)
-#undef RETAIN_EXT_UNARY_SCALAR_TEN
-#undef RETAIN_EXT_UNARY_SCALAR_FLOAT
-#undef RETAIN_EXT_UNARY_SCALAR
-
-#define RETAIN_EXT_MOD_SCALAR(T, OP) \
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<T, T, T, spe_binary_op::OP>>();
-#define RETAIN_EXT_MOD_SCALAR_INT(OP)   \
-    RETAIN_EXT_MOD_SCALAR(int8_t, OP)   \
-    RETAIN_EXT_MOD_SCALAR(uint8_t, OP)  \
-    RETAIN_EXT_MOD_SCALAR(int16_t, OP)  \
-    RETAIN_EXT_MOD_SCALAR(uint16_t, OP) \
-    RETAIN_EXT_MOD_SCALAR(int32_t, OP)  \
-    RETAIN_EXT_MOD_SCALAR(uint32_t, OP) \
-    RETAIN_EXT_MOD_SCALAR(int64_t, OP)  \
-    RETAIN_EXT_MOD_SCALAR(uint64_t, OP)
-    RETAIN_EXT_MOD_SCALAR_INT(ModFloor)
-    RETAIN_EXT_MOD_SCALAR_INT(ModTrunc)
-    RETAIN_EXT_MOD_SCALAR(float, ModTrunc)
-    RETAIN_EXT_MOD_SCALAR(_spe_fp16_, ModTrunc)
-#undef RETAIN_EXT_MOD_SCALAR_INT
-#undef RETAIN_EXT_MOD_SCALAR
-
 #define RETAIN_EXT_NARY_SCALAR(T, OP) \
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_nary_2d<T, spe_nary_op::OP>>();
     RETAIN_EXT_NARY_SCALAR(float, Sum)
@@ -3821,49 +2841,6 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_NARY_EXTREMA_SCALAR(uint64_t)
 #undef RETAIN_EXT_NARY_EXTREMA_SCALAR
 #undef RETAIN_EXT_NARY_SCALAR
-
-#define RETAIN_EXT_CAST_SCALAR_PAIR(I, O) RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<I, O>>();
-#define RETAIN_EXT_CAST_SCALAR_FROM(I)         \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, bool)       \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, int8_t)     \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, uint8_t)    \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, int16_t)    \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, uint16_t)   \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, int32_t)    \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, uint32_t)   \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, int64_t)    \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, uint64_t)   \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, _spe_fp16_) \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, float)      \
-    RETAIN_EXT_CAST_SCALAR_PAIR(I, double)
-    RETAIN_EXT_CAST_SCALAR_FROM(bool)
-    RETAIN_EXT_CAST_SCALAR_FROM(int8_t)
-    RETAIN_EXT_CAST_SCALAR_FROM(uint8_t)
-    RETAIN_EXT_CAST_SCALAR_FROM(int16_t)
-    RETAIN_EXT_CAST_SCALAR_FROM(uint16_t)
-    RETAIN_EXT_CAST_SCALAR_FROM(int32_t)
-    RETAIN_EXT_CAST_SCALAR_FROM(uint32_t)
-    RETAIN_EXT_CAST_SCALAR_FROM(int64_t)
-    RETAIN_EXT_CAST_SCALAR_FROM(uint64_t)
-    RETAIN_EXT_CAST_SCALAR_FROM(_spe_fp16_)
-    RETAIN_EXT_CAST_SCALAR_FROM(float)
-    RETAIN_EXT_CAST_SCALAR_FROM(double)
-#undef RETAIN_EXT_CAST_SCALAR_FROM
-#undef RETAIN_EXT_CAST_SCALAR_PAIR
-
-#define RETAIN_EXT_CLIP_SCALAR(T) RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_clip_2d<T>>();
-    RETAIN_EXT_CLIP_SCALAR(int8_t)
-    RETAIN_EXT_CLIP_SCALAR(uint8_t)
-    RETAIN_EXT_CLIP_SCALAR(int16_t)
-    RETAIN_EXT_CLIP_SCALAR(uint16_t)
-    RETAIN_EXT_CLIP_SCALAR(int32_t)
-    RETAIN_EXT_CLIP_SCALAR(uint32_t)
-    RETAIN_EXT_CLIP_SCALAR(int64_t)
-    RETAIN_EXT_CLIP_SCALAR(uint64_t)
-    RETAIN_EXT_CLIP_SCALAR(_spe_fp16_)
-    RETAIN_EXT_CLIP_SCALAR(float)
-    RETAIN_EXT_CLIP_SCALAR(double)
-#undef RETAIN_EXT_CLIP_SCALAR
 
     RetainKernel<
         &mlir::speir::spekernel_ext::scalar::spe_logical_unary_2d<mlir::speir::spekernel_ext::spe_logical_op::Not>>();
@@ -3902,209 +2879,7 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_BITSHIFT_SCALAR(uint32_t)
     RETAIN_EXT_BITSHIFT_SCALAR(uint64_t)
 #undef RETAIN_EXT_BITSHIFT_SCALAR
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Relu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::LeakyRelu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Tanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Clip>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::HardSigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::HardSwish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Elu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Abs>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Erf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Relu>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::LeakyRelu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Tanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Sigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Clip>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::HardSigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Swish>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::HardSwish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Elu>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Abs>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Erf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, float, spe_unary_op::Exp>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::PReLU>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d_quantize<uint8_t, uint8_t, uint8_t, spe_binary_op::ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::scalar::spe_binary_2d_quantize<uint8_t, uint8_t, uint8_t, spe_binary_op::MUL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_quantize_2d<float, int16_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_quantize_2d<float, int32_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_quantize_2d<float, uint8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_quantize_2d<float, int8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_quantize_2d<_spe_fp16_, uint8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_quantize_2d<_spe_fp16_, int8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_dequantize_2d<int16_t, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_dequantize_2d<int32_t, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_dequantize_2d<uint8_t, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_dequantize_2d<int8_t, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_dequantize_2d<int8_t, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_dequantize_2d<uint8_t, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_requantize_2d<int8_t, int8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_requantize_2d<uint8_t, uint8_t>>();
 #if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Relu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::LeakyRelu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Tanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Sigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::HardSigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Swish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::HardSwish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Elu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Selu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::GeluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::GeluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Exp>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Sqrt>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Reciprocal>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::RSqrt>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Abs>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Neg>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Log>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Sin>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Cos>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<float, float, spe_unary_op::Erf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, float, spe_unary_op::Exp>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Relu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::LeakyRelu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Tanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Swish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSwish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Elu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Selu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Exp>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sqrt>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Reciprocal>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::RSqrt>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Abs>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Neg>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Log>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sin>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Cos>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Erf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::SUB>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::MUL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::DIV>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::MUL_ADD>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::POW>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::PReLU>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::GegluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::GegluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::Swiglu>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::SUB>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::MUL>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::DIV>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::MUL_ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::POW>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::PReLU>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_,
-                                                                 spe_binary_op::GegluTanh>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::Swiglu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::MUL>>();
-#define RETAIN_EXT_ABS_RVV(T) RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<T, T, spe_unary_op::Abs>>();
-    RETAIN_EXT_ABS_RVV(double)
-    RETAIN_EXT_ABS_RVV(int8_t)
-    RETAIN_EXT_ABS_RVV(uint8_t)
-    RETAIN_EXT_ABS_RVV(int16_t)
-    RETAIN_EXT_ABS_RVV(uint16_t)
-    RETAIN_EXT_ABS_RVV(int32_t)
-    RETAIN_EXT_ABS_RVV(uint32_t)
-    RETAIN_EXT_ABS_RVV(int64_t)
-    RETAIN_EXT_ABS_RVV(uint64_t)
-#undef RETAIN_EXT_ABS_RVV
-
-#define RETAIN_EXT_UNARY_RVV(T, OP) \
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<T, T, spe_unary_op::OP>>();
-#define RETAIN_EXT_UNARY_RVV_FLOAT(OP) \
-    RETAIN_EXT_UNARY_RVV(float, OP)    \
-    RETAIN_EXT_UNARY_RVV(_spe_fp16_, OP)
-#define RETAIN_EXT_UNARY_RVV_TEN(OP)   \
-    RETAIN_EXT_UNARY_RVV_FLOAT(OP)     \
-    RETAIN_EXT_UNARY_RVV(int8_t, OP)   \
-    RETAIN_EXT_UNARY_RVV(uint8_t, OP)  \
-    RETAIN_EXT_UNARY_RVV(int16_t, OP)  \
-    RETAIN_EXT_UNARY_RVV(uint16_t, OP) \
-    RETAIN_EXT_UNARY_RVV(int32_t, OP)  \
-    RETAIN_EXT_UNARY_RVV(uint32_t, OP) \
-    RETAIN_EXT_UNARY_RVV(int64_t, OP)  \
-    RETAIN_EXT_UNARY_RVV(uint64_t, OP)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Softplus)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Expm1)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Log1p)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Floor)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Ceil)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Softsign)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Celu)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Tan)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Sinh)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Cosh)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Round)
-    RETAIN_EXT_UNARY_RVV_FLOAT(Mish)
-    RETAIN_EXT_UNARY_RVV_FLOAT(ThresholdedRelu)
-    RETAIN_EXT_UNARY_RVV_TEN(Sign)
-    RETAIN_EXT_UNARY_RVV_TEN(Shrink)
-#undef RETAIN_EXT_UNARY_RVV_TEN
-#undef RETAIN_EXT_UNARY_RVV_FLOAT
-#undef RETAIN_EXT_UNARY_RVV
-
-#define RETAIN_EXT_BINARY_RVV(T, OP) \
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<T, T, T, spe_binary_op::OP>>();
-#define RETAIN_EXT_MOD_RVV_INT(OP)      \
-    RETAIN_EXT_BINARY_RVV(int8_t, OP)   \
-    RETAIN_EXT_BINARY_RVV(uint8_t, OP)  \
-    RETAIN_EXT_BINARY_RVV(int16_t, OP)  \
-    RETAIN_EXT_BINARY_RVV(uint16_t, OP) \
-    RETAIN_EXT_BINARY_RVV(int32_t, OP)  \
-    RETAIN_EXT_BINARY_RVV(uint32_t, OP) \
-    RETAIN_EXT_BINARY_RVV(int64_t, OP)  \
-    RETAIN_EXT_BINARY_RVV(uint64_t, OP)
-    RETAIN_EXT_MOD_RVV_INT(ModFloor)
-    RETAIN_EXT_MOD_RVV_INT(ModTrunc)
-    RETAIN_EXT_BINARY_RVV(float, ModTrunc)
-    RETAIN_EXT_BINARY_RVV(_spe_fp16_, ModTrunc)
-#undef RETAIN_EXT_MOD_RVV_INT
-    RETAIN_EXT_BINARY_RVV(int32_t, ADD)
-    RETAIN_EXT_BINARY_RVV(int32_t, SUB)
-    RETAIN_EXT_BINARY_RVV(int32_t, MUL)
-    RETAIN_EXT_BINARY_RVV(int32_t, DIV)
-    RETAIN_EXT_BINARY_RVV(int64_t, ADD)
-    RETAIN_EXT_BINARY_RVV(int64_t, SUB)
-    RETAIN_EXT_BINARY_RVV(int64_t, MUL)
-    RETAIN_EXT_BINARY_RVV(int64_t, DIV)
-#undef RETAIN_EXT_BINARY_RVV
-
 #define RETAIN_EXT_NARY_RVV(T, OP) RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_nary_2d<T, spe_nary_op::OP>>();
     RETAIN_EXT_NARY_RVV(float, Sum)
     RETAIN_EXT_NARY_RVV(_spe_fp16_, Sum)
@@ -4125,49 +2900,6 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_NARY_EXTREMA_RVV(uint64_t)
 #undef RETAIN_EXT_NARY_EXTREMA_RVV
 #undef RETAIN_EXT_NARY_RVV
-
-#define RETAIN_EXT_CAST_RVV_PAIR(I, O) RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<I, O>>();
-#define RETAIN_EXT_CAST_RVV_FROM(I)         \
-    RETAIN_EXT_CAST_RVV_PAIR(I, bool)       \
-    RETAIN_EXT_CAST_RVV_PAIR(I, int8_t)     \
-    RETAIN_EXT_CAST_RVV_PAIR(I, uint8_t)    \
-    RETAIN_EXT_CAST_RVV_PAIR(I, int16_t)    \
-    RETAIN_EXT_CAST_RVV_PAIR(I, uint16_t)   \
-    RETAIN_EXT_CAST_RVV_PAIR(I, int32_t)    \
-    RETAIN_EXT_CAST_RVV_PAIR(I, uint32_t)   \
-    RETAIN_EXT_CAST_RVV_PAIR(I, int64_t)    \
-    RETAIN_EXT_CAST_RVV_PAIR(I, uint64_t)   \
-    RETAIN_EXT_CAST_RVV_PAIR(I, _spe_fp16_) \
-    RETAIN_EXT_CAST_RVV_PAIR(I, float)      \
-    RETAIN_EXT_CAST_RVV_PAIR(I, double)
-    RETAIN_EXT_CAST_RVV_FROM(bool)
-    RETAIN_EXT_CAST_RVV_FROM(int8_t)
-    RETAIN_EXT_CAST_RVV_FROM(uint8_t)
-    RETAIN_EXT_CAST_RVV_FROM(int16_t)
-    RETAIN_EXT_CAST_RVV_FROM(uint16_t)
-    RETAIN_EXT_CAST_RVV_FROM(int32_t)
-    RETAIN_EXT_CAST_RVV_FROM(uint32_t)
-    RETAIN_EXT_CAST_RVV_FROM(int64_t)
-    RETAIN_EXT_CAST_RVV_FROM(uint64_t)
-    RETAIN_EXT_CAST_RVV_FROM(_spe_fp16_)
-    RETAIN_EXT_CAST_RVV_FROM(float)
-    RETAIN_EXT_CAST_RVV_FROM(double)
-#undef RETAIN_EXT_CAST_RVV_FROM
-#undef RETAIN_EXT_CAST_RVV_PAIR
-
-#define RETAIN_EXT_CLIP_RVV(T) RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_clip_2d<T>>();
-    RETAIN_EXT_CLIP_RVV(int8_t)
-    RETAIN_EXT_CLIP_RVV(uint8_t)
-    RETAIN_EXT_CLIP_RVV(int16_t)
-    RETAIN_EXT_CLIP_RVV(uint16_t)
-    RETAIN_EXT_CLIP_RVV(int32_t)
-    RETAIN_EXT_CLIP_RVV(uint32_t)
-    RETAIN_EXT_CLIP_RVV(int64_t)
-    RETAIN_EXT_CLIP_RVV(uint64_t)
-    RETAIN_EXT_CLIP_RVV(_spe_fp16_)
-    RETAIN_EXT_CLIP_RVV(float)
-    RETAIN_EXT_CLIP_RVV(double)
-#undef RETAIN_EXT_CLIP_RVV
 
     RetainKernel<
         &mlir::speir::spekernel_ext::rvv::spe_logical_unary_2d<mlir::speir::spekernel_ext::spe_logical_op::Not>>();
@@ -4206,57 +2938,6 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_BITSHIFT_RVV(uint32_t)
     RETAIN_EXT_BITSHIFT_RVV(uint64_t)
 #undef RETAIN_EXT_BITSHIFT_RVV
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Relu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::LeakyRelu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Tanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Clip>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::HardSigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::HardSwish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Elu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Abs>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Erf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Relu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::LeakyRelu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Tanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Sigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Clip>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::HardSigmoid>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Swish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::HardSwish>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Elu>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluTanh>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluErf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Abs>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Erf>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, float, spe_unary_op::Exp>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::PReLU>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d_quantize<uint8_t, uint8_t, uint8_t, spe_binary_op::ADD>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL>>();
-    RetainKernel<
-        &mlir::speir::spekernel_ext::rvv::spe_binary_2d_quantize<uint8_t, uint8_t, uint8_t, spe_binary_op::MUL>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_quantize_2d<float, int16_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_quantize_2d<float, int32_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_quantize_2d<float, uint8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_quantize_2d<float, int8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_quantize_2d<_spe_fp16_, uint8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_quantize_2d<_spe_fp16_, int8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_dequantize_2d<int16_t, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_dequantize_2d<int32_t, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_dequantize_2d<uint8_t, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_dequantize_2d<int8_t, float>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_dequantize_2d<int8_t, _spe_fp16_>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_requantize_2d<int8_t, int8_t>>();
-    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_requantize_2d<uint8_t, uint8_t>>();
 #endif
 }
 
@@ -4277,42 +2958,6 @@ void InitSpeKernelContext() {
     RetainIme1Kernels();
 #endif
     RetainDenseKChunkKernels();
-}
-
-SpeKernelNs SelectSpeQuantizeNs(SpeKernelTarget arch, int in_dtype, int out_dtype) {
-    const bool quantize =
-        (in_dtype == DType(SpeKernelDType::kFloat32) || in_dtype == DType(SpeKernelDType::kFloat16)) &&
-        out_dtype == DType(SpeKernelDType::kInt8);
-    const bool dequantize = (in_dtype == DType(SpeKernelDType::kInt8) || in_dtype == DType(SpeKernelDType::kInt32)) &&
-                            out_dtype == DType(SpeKernelDType::kFloat32);
-    if (!quantize && !dequantize) {
-        throw std::invalid_argument("unsupported public QDQ boundary dtype");
-    }
-    return { SpeKernelScope::kSpeKernel, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
-}
-
-SpeKernelNs SelectSpeBinaryQuantizeNs(SpeKernelTarget arch, int lhs, int rhs, int out, int op, bool vector_scalar) {
-    if (lhs != DType(SpeKernelDType::kInt8) || rhs != lhs || out != lhs ||
-        (op != static_cast<int>(spe_binary_op::ADD) && op != static_cast<int>(spe_binary_op::MUL))) {
-        throw std::invalid_argument("unsupported quantized binary artifact");
-    }
-    static constexpr std::array artifacts = {
-        Artifact(SpeKernelArch::kRvv, 0, static_cast<int>(spe_binary_op::ADD), false),
-        Artifact(SpeKernelArch::kRvv, 0, static_cast<int>(spe_binary_op::ADD), true),
-        Artifact(SpeKernelArch::kRvv, 0, static_cast<int>(spe_binary_op::MUL), false),
-        Artifact(SpeKernelArch::kRvv, 0, static_cast<int>(spe_binary_op::MUL), true)
-    };
-    return SelectKernelArtifact(arch, artifacts, op, vector_scalar);
-}
-
-SpeKernelNs SelectSpeUnaryQuantizeNs(SpeKernelTarget arch, int in, int out, int op) {
-    if (in != DType(SpeKernelDType::kInt8) || out != in ||
-        (op != static_cast<int>(spe_unary_op::Swish) && op != static_cast<int>(spe_unary_op::HardSwish) &&
-         op != static_cast<int>(spe_unary_op::Sigmoid))) {
-        throw std::invalid_argument("unsupported quantized unary artifact");
-    }
-    static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 0) };
-    return SelectKernelArtifact(arch, artifacts);
 }
 
 SpeKernelNs SelectSpeColScaleNs(SpeKernelTarget, int in_dtype, int out_dtype) {
@@ -4351,7 +2996,7 @@ SpeKernelNs SelectSpePool2dAvgQuantizeNcV2Ns(SpeKernelTarget arch,
         throw std::invalid_argument("unsupported quantized average-pool geometry");
     }
     static constexpr std::array artifacts = { Artifact(SpeKernelArch::kRvv, 0) };
-    return SelectExtensionKernelArtifact(arch, artifacts);
+    return SelectKernelArtifact(arch, artifacts);
 }
 
 SpeKernelNs SelectSpeIm2colPack2dNs(SpeKernelTarget arch,
@@ -4745,145 +3390,145 @@ const std::vector<Mmt4dKChunkAccEntry> & Mmt4dKChunkAccTable() {
             KCHUNK_IME2_FN((&ske::spe_mmt4d_kchunk_acc_entry<
                             ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
                             PackedPtr<float, Ime2AccTile>,
-                            ske::ime2::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
-                                                            ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
-                                                            PackedPtr<float, Ime2AccTile>>>) )),
+                            sk::ime2::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                           ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                                           PackedPtr<float, Ime2AccTile>>>) )),
         MakeMmt4dKChunkAccEntry<int8_t, 16, 32, 16, false, Ime2AccTile>(
             SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kInt8),
             KCHUNK_IME2_FN((&ske::spe_mmt4d_kchunk_acc_entry<
                             ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,
                             PackedPtr<int32_t, Ime2AccTile>,
-                            ske::ime2::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
-                                                            ConstPackedPtr<int8_t, Tile2D<32, 16>>,
-                                                            PackedPtr<int32_t, Ime2AccTile>>>) )),
+                            sk::ime2::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                           ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                           PackedPtr<int32_t, Ime2AccTile>>>) )),
         MakeMmt4dKChunkAccEntry<int8_t, 8, 16, 8, false, Ime1AccTile>(
             SpeKernelArch::kIme1, 32, DType(SpeKernelDType::kInt8),
             KCHUNK_IME1_FN((
                 &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
                                                  ConstPackedPtr<int8_t, Tile2D<16, 8>>, PackedPtr<int32_t, Ime1AccTile>,
-                                                 ske::ime1::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                                                 ConstPackedPtr<int8_t, Tile2D<16, 8>>,
-                                                                                 PackedPtr<int32_t, Ime1AccTile>>>) )),
+                                                 sk::ime1::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                                ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                                PackedPtr<int32_t, Ime1AccTile>>>) )),
         MakeMmt4dKChunkAccEntry<float, 4, 16, 8, true, Tile2D<4, 16>>(
             SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32),
             KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
                            ConstPackedPtr<float, Tile2D<4, 8>>, ConstPackedPtr<float, Tile2D_T<16, 8>>,
                            PackedPtr<float, Tile2D<4, 16>>,
-                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<4, 8>>,
-                                                          ConstPackedPtr<float, Tile2D_T<16, 8>>,
-                                                          PackedPtr<float, Tile2D<4, 16>>>>) )),
+                           sk::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<4, 8>>,
+                                                         ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                                                         PackedPtr<float, Tile2D<4, 16>>>>) )),
         MakeMmt4dKChunkAccEntry<float, 8, 16, 8, true, Tile2D<8, 16>>(
             SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32),
             KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
                            ConstPackedPtr<float, Tile2D<8, 8>>, ConstPackedPtr<float, Tile2D_T<16, 8>>,
                            PackedPtr<float, Tile2D<8, 16>>,
-                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
-                                                          ConstPackedPtr<float, Tile2D_T<16, 8>>,
-                                                          PackedPtr<float, Tile2D<8, 16>>>>) )),
+                           sk::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                                         ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                                                         PackedPtr<float, Tile2D<8, 16>>>>) )),
         MakeMmt4dKChunkAccEntry<float, 8, 32, 8, true, Tile2D<8, 32>>(
             SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat32),
             KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
                            ConstPackedPtr<float, Tile2D<8, 8>>, ConstPackedPtr<float, Tile2D_T<32, 8>>,
                            PackedPtr<float, Tile2D<8, 32>>,
-                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
-                                                          ConstPackedPtr<float, Tile2D_T<32, 8>>,
-                                                          PackedPtr<float, Tile2D<8, 32>>>>) )),
+                           sk::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                                         ConstPackedPtr<float, Tile2D_T<32, 8>>,
+                                                         PackedPtr<float, Tile2D<8, 32>>>>) )),
         MakeMmt4dKChunkAccEntry<_spe_fp16_, 4, 16, 8, true, Tile2D<4, 16>>(
             SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16),
             KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
                            ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
                            PackedPtr<float, Tile2D<4, 16>>,
-                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>,
-                                                          ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
-                                                          PackedPtr<float, Tile2D<4, 16>>>>) )),
+                           sk::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>,
+                                                         ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                                                         PackedPtr<float, Tile2D<4, 16>>>>) )),
         MakeMmt4dKChunkAccEntry<_spe_fp16_, 8, 16, 8, true, Tile2D<8, 16>>(
             SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kFloat16),
             KCHUNK_RVV_FN((&ske::spe_mmt4d_kchunk_acc_entry<
                            ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
                            PackedPtr<float, Tile2D<8, 16>>,
-                           ske::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>,
-                                                          ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
-                                                          PackedPtr<float, Tile2D<8, 16>>>>) )),
+                           sk::rvv::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>,
+                                                         ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                                                         PackedPtr<float, Tile2D<8, 16>>>>) )),
         MakeMmt4dKChunkAccEntry<float, 4, 16, 8, true, Tile2D<4, 16>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32),
             &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<float, Tile2D<4, 8>>,
                                              ConstPackedPtr<float, Tile2D_T<16, 8>>, PackedPtr<float, Tile2D<4, 16>>,
-                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<4, 8>>,
-                                                                               ConstPackedPtr<float, Tile2D_T<16, 8>>,
-                                                                               PackedPtr<float, Tile2D<4, 16>>>>),
+                                             sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<4, 8>>,
+                                                                              ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                                                                              PackedPtr<float, Tile2D<4, 16>>>>),
         MakeMmt4dKChunkAccEntry<float, 8, 16, 8, true, Tile2D<8, 16>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32),
             &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<float, Tile2D<8, 8>>,
                                              ConstPackedPtr<float, Tile2D_T<16, 8>>, PackedPtr<float, Tile2D<8, 16>>,
-                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
-                                                                               ConstPackedPtr<float, Tile2D_T<16, 8>>,
-                                                                               PackedPtr<float, Tile2D<8, 16>>>>),
+                                             sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                                                              ConstPackedPtr<float, Tile2D_T<16, 8>>,
+                                                                              PackedPtr<float, Tile2D<8, 16>>>>),
         MakeMmt4dKChunkAccEntry<float, 8, 32, 8, true, Tile2D<8, 32>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32),
             &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<float, Tile2D<8, 8>>,
                                              ConstPackedPtr<float, Tile2D_T<32, 8>>, PackedPtr<float, Tile2D<8, 32>>,
-                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
-                                                                               ConstPackedPtr<float, Tile2D_T<32, 8>>,
-                                                                               PackedPtr<float, Tile2D<8, 32>>>>),
+                                             sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<8, 8>>,
+                                                                              ConstPackedPtr<float, Tile2D_T<32, 8>>,
+                                                                              PackedPtr<float, Tile2D<8, 32>>>>),
         MakeMmt4dKChunkAccEntry<float, 16, 32, 8, false, Tile2D<16, 32>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat32),
             &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<float, Tile2D<16, 8>>, ConstPackedPtr<float, Tile2D<32, 8>>,
                                              PackedPtr<float, Tile2D<16, 32>>,
-                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<16, 8>>,
-                                                                               ConstPackedPtr<float, Tile2D<32, 8>>,
-                                                                               PackedPtr<float, Tile2D<16, 32>>>>),
+                                             sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<float, Tile2D<16, 8>>,
+                                                                              ConstPackedPtr<float, Tile2D<32, 8>>,
+                                                                              PackedPtr<float, Tile2D<16, 32>>>>),
         MakeMmt4dKChunkAccEntry<_spe_fp16_, 4, 16, 8, true, Tile2D<4, 16>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat16),
             &ske::spe_mmt4d_kchunk_acc_entry<
                 ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
                 PackedPtr<float, Tile2D<4, 16>>,
-                ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>,
-                                                  ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
-                                                  PackedPtr<float, Tile2D<4, 16>>>>),
+                sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<4, 8>>,
+                                                 ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                                                 PackedPtr<float, Tile2D<4, 16>>>>),
         MakeMmt4dKChunkAccEntry<_spe_fp16_, 8, 16, 8, true, Tile2D<8, 16>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat16),
             &ske::spe_mmt4d_kchunk_acc_entry<
                 ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
                 PackedPtr<float, Tile2D<8, 16>>,
-                ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>,
-                                                  ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
-                                                  PackedPtr<float, Tile2D<8, 16>>>>),
+                sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<8, 8>>,
+                                                 ConstPackedPtr<_spe_fp16_, Tile2D_T<16, 8>>,
+                                                 PackedPtr<float, Tile2D<8, 16>>>>),
         MakeMmt4dKChunkAccEntry<_spe_fp16_, 16, 32, 8, false, Tile2D<16, 32>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kFloat16),
-            &ske::spe_mmt4d_kchunk_acc_entry<
-                ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
-                PackedPtr<float, Tile2D<16, 32>>,
-                ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
-                                                  ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
-                                                  PackedPtr<float, Tile2D<16, 32>>>>),
+            &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                             ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                             PackedPtr<float, Tile2D<16, 32>>,
+                                             sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                                              ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                                                              PackedPtr<float, Tile2D<16, 32>>>>),
         MakeMmt4dKChunkAccEntry<int8_t, 8, 8, 8, false, Tile2D<8, 8>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
             &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<8, 8>>,
                                              PackedPtr<int32_t, Tile2D<8, 8>>,
-                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                                               ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                                               PackedPtr<int32_t, Tile2D<8, 8>>>>),
+                                             sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                              ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                              PackedPtr<int32_t, Tile2D<8, 8>>>>),
         MakeMmt4dKChunkAccEntry<int8_t, 8, 16, 8, false, Tile2D<8, 16>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
             &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
                                              ConstPackedPtr<int8_t, Tile2D<16, 8>>, PackedPtr<int32_t, Tile2D<8, 16>>,
-                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                                               ConstPackedPtr<int8_t, Tile2D<16, 8>>,
-                                                                               PackedPtr<int32_t, Tile2D<8, 16>>>>),
+                                             sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                              ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                              PackedPtr<int32_t, Tile2D<8, 16>>>>),
         MakeMmt4dKChunkAccEntry<int8_t, 16, 8, 8, false, Tile2D<16, 8>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
             &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<16, 8>>,
                                              ConstPackedPtr<int8_t, Tile2D<8, 8>>, PackedPtr<int32_t, Tile2D<16, 8>>,
-                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 8>>,
-                                                                               ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                                               PackedPtr<int32_t, Tile2D<16, 8>>>>),
+                                             sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                              ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                              PackedPtr<int32_t, Tile2D<16, 8>>>>),
         MakeMmt4dKChunkAccEntry<int8_t, 16, 32, 16, false, Tile2D<16, 32>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
             &ske::spe_mmt4d_kchunk_acc_entry<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
                                              ConstPackedPtr<int8_t, Tile2D<32, 16>>, PackedPtr<int32_t, Tile2D<16, 32>>,
-                                             ske::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
-                                                                               ConstPackedPtr<int8_t, Tile2D<32, 16>>,
-                                                                               PackedPtr<int32_t, Tile2D<16, 32>>>>),
+                                             sk::scalar::spe_mmt4d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                                              ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                              PackedPtr<int32_t, Tile2D<16, 32>>>>),
     };
     return kTable;
 }
@@ -4935,52 +3580,52 @@ const std::vector<DirectConv2dKChunkAccEntry> & DirectConv2dKChunkAccTable() {
         KCHUNK_IME2_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<                                       \
                         ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>, \
                         PackedPtr<int32_t, Ime2AccTile>,                                                \
-                        ske::ime2::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>, \
-                                                                ConstPackedPtr<int8_t, Tile2D<32, 16>>, \
-                                                                PackedPtr<int32_t, Ime2AccTile>, 1, KW, 1, 1>>) ))
-#define DIRECT_CONV_1XN_IME1_ENTRY(KW)                                                                 \
-    MakeDirectConv2dKChunkAccEntry<int8_t, 8, 16, 8, 1, KW, 1, 1, Ime1AccTile>(                        \
-        SpeKernelArch::kIme1, 32, DType(SpeKernelDType::kInt8),                                        \
-        KCHUNK_IME1_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<                                      \
-                        ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,   \
-                        PackedPtr<int32_t, Ime1AccTile>,                                               \
-                        ske::ime1::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,  \
-                                                                ConstPackedPtr<int8_t, Tile2D<16, 8>>, \
-                                                                PackedPtr<int32_t, Ime1AccTile>, 1, KW, 1, 1>>) ))
-#define DIRECT_CONV_1XN_SCALAR_ENTRIES(KW)                                                                \
-    MakeDirectConv2dKChunkAccEntry<int8_t, 16, 32, 16, 1, KW, 1, 1, Tile2D<16, 32>>(                      \
-        SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),                                          \
-        &ske::spe_direct_conv2d_kchunk_acc_entry<                                                         \
-            ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,               \
-            PackedPtr<int32_t, Tile2D<16, 32>>,                                                           \
-            ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,             \
-                                                      ConstPackedPtr<int8_t, Tile2D<32, 16>>,             \
-                                                      PackedPtr<int32_t, Tile2D<16, 32>>, 1, KW, 1, 1>>), \
-        MakeDirectConv2dKChunkAccEntry<int8_t, 8, 16, 8, 1, KW, 1, 1, Tile2D<8, 16>>(                     \
-            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),                                      \
-            &ske::spe_direct_conv2d_kchunk_acc_entry<                                                     \
-                ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,              \
-                PackedPtr<int32_t, Tile2D<8, 16>>,                                                        \
-                ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,           \
-                                                          ConstPackedPtr<int8_t, Tile2D<16, 8>>,          \
-                                                          PackedPtr<int32_t, Tile2D<8, 16>>, 1, KW, 1, 1>>)
+                        sk::ime2::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,  \
+                                                               ConstPackedPtr<int8_t, Tile2D<32, 16>>,  \
+                                                               PackedPtr<int32_t, Ime2AccTile>, 1, KW, 1, 1>>) ))
+#define DIRECT_CONV_1XN_IME1_ENTRY(KW)                                                                \
+    MakeDirectConv2dKChunkAccEntry<int8_t, 8, 16, 8, 1, KW, 1, 1, Ime1AccTile>(                       \
+        SpeKernelArch::kIme1, 32, DType(SpeKernelDType::kInt8),                                       \
+        KCHUNK_IME1_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<                                     \
+                        ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,  \
+                        PackedPtr<int32_t, Ime1AccTile>,                                              \
+                        sk::ime1::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,  \
+                                                               ConstPackedPtr<int8_t, Tile2D<16, 8>>, \
+                                                               PackedPtr<int32_t, Ime1AccTile>, 1, KW, 1, 1>>) ))
+#define DIRECT_CONV_1XN_SCALAR_ENTRIES(KW)                                                               \
+    MakeDirectConv2dKChunkAccEntry<int8_t, 16, 32, 16, 1, KW, 1, 1, Tile2D<16, 32>>(                     \
+        SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),                                         \
+        &ske::spe_direct_conv2d_kchunk_acc_entry<                                                        \
+            ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,              \
+            PackedPtr<int32_t, Tile2D<16, 32>>,                                                          \
+            sk::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,             \
+                                                     ConstPackedPtr<int8_t, Tile2D<32, 16>>,             \
+                                                     PackedPtr<int32_t, Tile2D<16, 32>>, 1, KW, 1, 1>>), \
+        MakeDirectConv2dKChunkAccEntry<int8_t, 8, 16, 8, 1, KW, 1, 1, Tile2D<8, 16>>(                    \
+            SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),                                     \
+            &ske::spe_direct_conv2d_kchunk_acc_entry<                                                    \
+                ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,             \
+                PackedPtr<int32_t, Tile2D<8, 16>>,                                                       \
+                sk::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,           \
+                                                         ConstPackedPtr<int8_t, Tile2D<16, 8>>,          \
+                                                         PackedPtr<int32_t, Tile2D<8, 16>>, 1, KW, 1, 1>>)
     static const std::vector<DirectConv2dKChunkAccEntry> kTable = {
         MakeDirectConv2dKChunkAccEntry<_spe_fp16_, 16, 32, 8, 3, 3, 1, 1, Ime2AccTile>(
             SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kFloat16),
             KCHUNK_IME2_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<
                             ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
                             PackedPtr<float, Ime2AccTile>,
-                            ske::ime2::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
-                                                                    ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
-                                                                    PackedPtr<float, Ime2AccTile>, 3, 3, 1, 1>>) )),
+                            sk::ime2::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                                   ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                                                   PackedPtr<float, Ime2AccTile>, 3, 3, 1, 1>>) )),
         MakeDirectConv2dKChunkAccEntry<int8_t, 16, 32, 16, 3, 3, 1, 1, Ime2AccTile>(
             SpeKernelArch::kIme2, 128, DType(SpeKernelDType::kInt8),
             KCHUNK_IME2_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<
                             ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,
                             PackedPtr<int32_t, Ime2AccTile>,
-                            ske::ime2::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
-                                                                    ConstPackedPtr<int8_t, Tile2D<32, 16>>,
-                                                                    PackedPtr<int32_t, Ime2AccTile>, 3, 3, 1, 1>>) )),
+                            sk::ime2::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                                   ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                                   PackedPtr<int32_t, Ime2AccTile>, 3, 3, 1, 1>>) )),
         DIRECT_CONV_1XN_IME2_ENTRY(3),
         DIRECT_CONV_1XN_IME2_ENTRY(5),
         DIRECT_CONV_1XN_IME2_ENTRY(7),
@@ -4990,9 +3635,9 @@ const std::vector<DirectConv2dKChunkAccEntry> & DirectConv2dKChunkAccTable() {
             KCHUNK_IME1_FN((&ske::spe_direct_conv2d_kchunk_acc_entry<
                             ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,
                             PackedPtr<int32_t, Ime1AccTile>,
-                            ske::ime1::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                                    ConstPackedPtr<int8_t, Tile2D<16, 8>>,
-                                                                    PackedPtr<int32_t, Ime1AccTile>, 3, 3, 1, 1>>) )),
+                            sk::ime1::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                                   ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                                   PackedPtr<int32_t, Ime1AccTile>, 3, 3, 1, 1>>) )),
         DIRECT_CONV_1XN_IME1_ENTRY(3),
         DIRECT_CONV_1XN_IME1_ENTRY(5),
         DIRECT_CONV_1XN_IME1_ENTRY(7),
@@ -5002,25 +3647,25 @@ const std::vector<DirectConv2dKChunkAccEntry> & DirectConv2dKChunkAccTable() {
             &ske::spe_direct_conv2d_kchunk_acc_entry<
                 ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>, ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
                 PackedPtr<float, Tile2D<16, 32>>,
-                ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
-                                                          ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
-                                                          PackedPtr<float, Tile2D<16, 32>>, 3, 3, 1, 1>>),
+                sk::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                                         ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                                         PackedPtr<float, Tile2D<16, 32>>, 3, 3, 1, 1>>),
         MakeDirectConv2dKChunkAccEntry<int8_t, 16, 32, 16, 3, 3, 1, 1, Tile2D<16, 32>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
             &ske::spe_direct_conv2d_kchunk_acc_entry<
                 ConstPackedPtr<int8_t, Tile2D<16, 16>>, ConstPackedPtr<int8_t, Tile2D<32, 16>>,
                 PackedPtr<int32_t, Tile2D<16, 32>>,
-                ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
-                                                          ConstPackedPtr<int8_t, Tile2D<32, 16>>,
-                                                          PackedPtr<int32_t, Tile2D<16, 32>>, 3, 3, 1, 1>>),
+                sk::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                                         ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                                         PackedPtr<int32_t, Tile2D<16, 32>>, 3, 3, 1, 1>>),
         MakeDirectConv2dKChunkAccEntry<int8_t, 8, 16, 8, 3, 3, 1, 1, Tile2D<8, 16>>(
             SpeKernelArch::kScalar, 0, DType(SpeKernelDType::kInt8),
             &ske::spe_direct_conv2d_kchunk_acc_entry<
                 ConstPackedPtr<int8_t, Tile2D<8, 8>>, ConstPackedPtr<int8_t, Tile2D<16, 8>>,
                 PackedPtr<int32_t, Tile2D<8, 16>>,
-                ske::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
-                                                          ConstPackedPtr<int8_t, Tile2D<16, 8>>,
-                                                          PackedPtr<int32_t, Tile2D<8, 16>>, 3, 3, 1, 1>>),
+                sk::scalar::spe_direct_conv2d_kchunk_acc<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                         ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                         PackedPtr<int32_t, Tile2D<8, 16>>, 3, 3, 1, 1>>),
         DIRECT_CONV_1XN_SCALAR_ENTRIES(3),
         DIRECT_CONV_1XN_SCALAR_ENTRIES(5),
         DIRECT_CONV_1XN_SCALAR_ENTRIES(7),
@@ -5059,29 +3704,29 @@ void AppendFloatFinalizeEntries(std::vector<DenseFinalizeEntry> & out, SpeKernel
         out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_NONE>(
             arch, vec_info,
             KCHUNK_RVV_FN((&ske::spe_dense_epilogue_finalize_entry<
-                           AccT, OutV, ske::rvv::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_NONE>>) )));
+                           AccT, OutV, sk::rvv::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_NONE>>) )));
         out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_ADD_BIAS>(
             arch, vec_info,
             KCHUNK_RVV_FN((&ske::spe_dense_epilogue_finalize_entry<
-                           AccT, OutV, ske::rvv::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS>>) )));
+                           AccT, OutV, sk::rvv::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS>>) )));
         out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
             arch, vec_info,
             KCHUNK_RVV_FN((&ske::spe_dense_epilogue_finalize_entry<
                            AccT, OutV,
-                           ske::rvv::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>) )));
+                           sk::rvv::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>) )));
     } else {
         out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_NONE>(
             arch, vec_info,
             &ske::spe_dense_epilogue_finalize_entry<
-                AccT, OutV, ske::scalar::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_NONE>>));
+                AccT, OutV, sk::scalar::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_NONE>>));
         out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_ADD_BIAS>(
             arch, vec_info,
             &ske::spe_dense_epilogue_finalize_entry<
-                AccT, OutV, ske::scalar::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS>>));
+                AccT, OutV, sk::scalar::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS>>));
         out.push_back(MakeDenseFinalizeEntry<AccT, OutT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
             arch, vec_info,
             &ske::spe_dense_epilogue_finalize_entry<
-                AccT, OutV, ske::scalar::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>));
+                AccT, OutV, sk::scalar::spe_dense_epilogue_finalize<AccT, OutV, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>));
     }
 }
 
@@ -5095,36 +3740,36 @@ template <size_t MB, size_t NB> void AppendScalarQuantFinalizeEntries(std::vecto
         SpeKernelArch::kScalar, 0,
         &ske::spe_dense_epilogue_finalize_entry<
             AccT, I8Out,
-            ske::scalar::spe_dense_epilogue_finalize<AccT, I8Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>));
+            sk::scalar::spe_dense_epilogue_finalize<AccT, I8Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>));
     out.push_back(MakeDenseFinalizeEntry<AccT, int8_t, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
         SpeKernelArch::kScalar, 0,
         &ske::spe_dense_epilogue_finalize_entry<
             AccT, I8Out,
-            ske::scalar::spe_dense_epilogue_finalize<AccT, I8Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>));
+            sk::scalar::spe_dense_epilogue_finalize<AccT, I8Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>));
     out.push_back(MakeDenseFinalizeEntry<AccT, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
         SpeKernelArch::kScalar, 0,
         &ske::spe_dense_epilogue_finalize_entry<
             AccT, F32Out,
-            ske::scalar::spe_dense_epilogue_finalize<AccT, F32Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
+            sk::scalar::spe_dense_epilogue_finalize<AccT, F32Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
     out.push_back(MakeDenseFinalizeEntry<AccT, float, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
         SpeKernelArch::kScalar, 0,
         &ske::spe_dense_epilogue_finalize_entry<
             AccT, F32Out,
-            ske::scalar::spe_dense_epilogue_finalize<AccT, F32Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
+            sk::scalar::spe_dense_epilogue_finalize<AccT, F32Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
     out.push_back(MakeDenseFinalizeEntry<AccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
         SpeKernelArch::kScalar, 0,
         &ske::spe_dense_epilogue_finalize_entry<
             AccT, F16Out,
-            ske::scalar::spe_dense_epilogue_finalize<AccT, F16Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
+            sk::scalar::spe_dense_epilogue_finalize<AccT, F16Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
     out.push_back(MakeDenseFinalizeEntry<AccT, _spe_fp16_, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
         SpeKernelArch::kScalar, 0,
         &ske::spe_dense_epilogue_finalize_entry<
             AccT, F16Out,
-            ske::scalar::spe_dense_epilogue_finalize<AccT, F16Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
+            sk::scalar::spe_dense_epilogue_finalize<AccT, F16Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>));
     out.push_back(MakeDenseFinalizeEntry<AccT, int32_t, EPILOGUE_TYPE_NONE>(
         SpeKernelArch::kScalar, 0,
         &ske::spe_dense_epilogue_finalize_entry<
-            AccT, I32Out, ske::scalar::spe_dense_epilogue_finalize<AccT, I32Out, EPILOGUE_TYPE_NONE>>));
+            AccT, I32Out, sk::scalar::spe_dense_epilogue_finalize<AccT, I32Out, EPILOGUE_TYPE_NONE>>));
 }
 
 const std::vector<DenseFinalizeEntry> & DenseFinalizeTable() {
@@ -5144,48 +3789,48 @@ const std::vector<DenseFinalizeEntry> & DenseFinalizeTable() {
                 SpeKernelArch::kIme2, 128,
                 KCHUNK_IME2_FN(
                     (&ske::spe_dense_epilogue_finalize_entry<
-                        FAccT, F16Out, ske::ime2::spe_dense_epilogue_finalize<FAccT, F16Out, EPILOGUE_TYPE_NONE>>) )));
+                        FAccT, F16Out, sk::ime2::spe_dense_epilogue_finalize<FAccT, F16Out, EPILOGUE_TYPE_NONE>>) )));
             t.push_back(MakeDenseFinalizeEntry<FAccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS>(
                 SpeKernelArch::kIme2, 128,
                 KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 FAccT, F16Out,
-                                ske::ime2::spe_dense_epilogue_finalize<FAccT, F16Out, EPILOGUE_TYPE_ADD_BIAS>>) )));
+                                sk::ime2::spe_dense_epilogue_finalize<FAccT, F16Out, EPILOGUE_TYPE_ADD_BIAS>>) )));
             t.push_back(MakeDenseFinalizeEntry<FAccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
                 SpeKernelArch::kIme2, 128,
                 KCHUNK_IME2_FN(
                     (&ske::spe_dense_epilogue_finalize_entry<
                         FAccT, F16Out,
-                        ske::ime2::spe_dense_epilogue_finalize<FAccT, F16Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>) )));
+                        sk::ime2::spe_dense_epilogue_finalize<FAccT, F16Out, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>>) )));
             t.push_back(MakeDenseFinalizeEntry<FAccT, _spe_fp16_, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>(
                 SpeKernelArch::kIme2, 128,
                 KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 FAccT, F16Out,
-                                ske::ime2::spe_dense_epilogue_finalize<FAccT, F16Out,
-                                                                       EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>>) )));
+                                sk::ime2::spe_dense_epilogue_finalize<FAccT, F16Out,
+                                                                      EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>>) )));
 
             t.push_back(MakeDenseFinalizeEntry<IAccT, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
                 SpeKernelArch::kIme2, 128,
                 KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 IAccT, I8Out,
-                                ske::ime2::spe_dense_epilogue_finalize<IAccT, I8Out,
-                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>) )));
+                                sk::ime2::spe_dense_epilogue_finalize<IAccT, I8Out,
+                                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>) )));
             t.push_back(MakeDenseFinalizeEntry<IAccT, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
                 SpeKernelArch::kIme2, 128,
                 KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 IAccT, F32Out,
-                                ske::ime2::spe_dense_epilogue_finalize<IAccT, F32Out,
-                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+                                sk::ime2::spe_dense_epilogue_finalize<IAccT, F32Out,
+                                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
             t.push_back(MakeDenseFinalizeEntry<IAccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
                 SpeKernelArch::kIme2, 128,
                 KCHUNK_IME2_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 IAccT, F16Out,
-                                ske::ime2::spe_dense_epilogue_finalize<IAccT, F16Out,
-                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+                                sk::ime2::spe_dense_epilogue_finalize<IAccT, F16Out,
+                                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
             t.push_back(MakeDenseFinalizeEntry<IAccT, int32_t, EPILOGUE_TYPE_NONE>(
                 SpeKernelArch::kIme2, 128,
                 KCHUNK_IME2_FN(
                     (&ske::spe_dense_epilogue_finalize_entry<
-                        IAccT, I32Out, ske::ime2::spe_dense_epilogue_finalize<IAccT, I32Out, EPILOGUE_TYPE_NONE>>) )));
+                        IAccT, I32Out, sk::ime2::spe_dense_epilogue_finalize<IAccT, I32Out, EPILOGUE_TYPE_NONE>>) )));
         }
         {
             using Ime1AccTile = TileLayout<R<2>, C<4>, R<4>, C<4>>;
@@ -5200,43 +3845,43 @@ const std::vector<DenseFinalizeEntry> & DenseFinalizeTable() {
                 SpeKernelArch::kIme1, 32,
                 KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 IAccT, I8Out,
-                                ske::ime1::spe_dense_epilogue_finalize<IAccT, I8Out,
-                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>) )));
+                                sk::ime1::spe_dense_epilogue_finalize<IAccT, I8Out,
+                                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>>) )));
             t.push_back(MakeDenseFinalizeEntry<IAccT, int8_t, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>(
                 SpeKernelArch::kIme1, 32,
                 KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 IAccT, I8Out,
-                                ske::ime1::spe_dense_epilogue_finalize<
+                                sk::ime1::spe_dense_epilogue_finalize<
                                     IAccT, I8Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT>>) )));
             t.push_back(MakeDenseFinalizeEntry<IAccT, float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
                 SpeKernelArch::kIme1, 32,
                 KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 IAccT, F32Out,
-                                ske::ime1::spe_dense_epilogue_finalize<IAccT, F32Out,
-                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+                                sk::ime1::spe_dense_epilogue_finalize<IAccT, F32Out,
+                                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
             t.push_back(MakeDenseFinalizeEntry<IAccT, float, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
                 SpeKernelArch::kIme1, 32,
                 KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 IAccT, F32Out,
-                                ske::ime1::spe_dense_epilogue_finalize<
+                                sk::ime1::spe_dense_epilogue_finalize<
                                     IAccT, F32Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
             t.push_back(MakeDenseFinalizeEntry<IAccT, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>(
                 SpeKernelArch::kIme1, 32,
                 KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 IAccT, F16Out,
-                                ske::ime1::spe_dense_epilogue_finalize<IAccT, F16Out,
-                                                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
+                                sk::ime1::spe_dense_epilogue_finalize<IAccT, F16Out,
+                                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
             t.push_back(MakeDenseFinalizeEntry<IAccT, _spe_fp16_, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>(
                 SpeKernelArch::kIme1, 32,
                 KCHUNK_IME1_FN((&ske::spe_dense_epilogue_finalize_entry<
                                 IAccT, F16Out,
-                                ske::ime1::spe_dense_epilogue_finalize<
+                                sk::ime1::spe_dense_epilogue_finalize<
                                     IAccT, F16Out, EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_DEQUANT>>) )));
             t.push_back(MakeDenseFinalizeEntry<IAccT, int32_t, EPILOGUE_TYPE_NONE>(
                 SpeKernelArch::kIme1, 32,
                 KCHUNK_IME1_FN(
                     (&ske::spe_dense_epilogue_finalize_entry<
-                        IAccT, I32Out, ske::ime1::spe_dense_epilogue_finalize<IAccT, I32Out, EPILOGUE_TYPE_NONE>>) )));
+                        IAccT, I32Out, sk::ime1::spe_dense_epilogue_finalize<IAccT, I32Out, EPILOGUE_TYPE_NONE>>) )));
         }
         AppendFloatFinalizeEntries<float, 4, 16, true>(t, SpeKernelArch::kRvv, 0);
         AppendFloatFinalizeEntries<float, 8, 16, true>(t, SpeKernelArch::kRvv, 0);
@@ -5256,9 +3901,9 @@ const std::vector<DenseFinalizeEntry> & DenseFinalizeTable() {
             SpeKernelArch::kScalar, 0,
             &ske::spe_dense_epilogue_finalize_entry<
                 ConstPackedPtr<float, Tile2D<16, 32>>, PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
-                ske::scalar::spe_dense_epilogue_finalize<ConstPackedPtr<float, Tile2D<16, 32>>,
-                                                         PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
-                                                         EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>>));
+                sk::scalar::spe_dense_epilogue_finalize<ConstPackedPtr<float, Tile2D<16, 32>>,
+                                                        PackedPtr<_spe_fp16_, Tile2D<1, 1>>,
+                                                        EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP>>));
 
         AppendScalarQuantFinalizeEntries<8, 8>(t);
         AppendScalarQuantFinalizeEntries<8, 16>(t);
@@ -5298,11 +3943,11 @@ void AppendIm2colPackEntry(std::vector<Im2colPackKSliceEntry> & out, SpeKernelAr
         out.push_back(MakeIm2colPackKSliceEntry<Bytes, MB, KB>(
             arch, 0,
             KCHUNK_RVV_FN(
-                (&ske::spe_im2col_pack_kslice_2d_entry<InT, OutT, ske::rvv::spe_im2col_pack_kslice_2d<InT, OutT>>) )));
+                (&ske::spe_im2col_pack_kslice_2d_entry<InT, OutT, sk::rvv::spe_im2col_pack_kslice_2d<InT, OutT>>) )));
         return;
     }
     out.push_back(MakeIm2colPackKSliceEntry<Bytes, MB, KB>(
-        arch, 0, &ske::spe_im2col_pack_kslice_2d_entry<InT, OutT, ske::scalar::spe_im2col_pack_kslice_2d<InT, OutT>>));
+        arch, 0, &ske::spe_im2col_pack_kslice_2d_entry<InT, OutT, sk::scalar::spe_im2col_pack_kslice_2d<InT, OutT>>));
 }
 
 const std::vector<Im2colPackKSliceEntry> & Im2colPackKSliceTable() {
@@ -5353,11 +3998,11 @@ void AppendIm2colPack3dEntry(std::vector<Im2colPackKSlice3dEntry> & out, SpeKern
         out.push_back(MakeIm2colPackKSlice3dEntry<Bytes, MB, KB>(
             arch, 0,
             KCHUNK_RVV_FN(
-                (&ske::spe_im2col_pack_kslice_3d_entry<InT, OutT, ske::rvv::spe_im2col_pack_kslice_3d<InT, OutT>>) )));
+                (&ske::spe_im2col_pack_kslice_3d_entry<InT, OutT, sk::rvv::spe_im2col_pack_kslice_3d<InT, OutT>>) )));
         return;
     }
     out.push_back(MakeIm2colPackKSlice3dEntry<Bytes, MB, KB>(
-        arch, 0, &ske::spe_im2col_pack_kslice_3d_entry<InT, OutT, ske::scalar::spe_im2col_pack_kslice_3d<InT, OutT>>));
+        arch, 0, &ske::spe_im2col_pack_kslice_3d_entry<InT, OutT, sk::scalar::spe_im2col_pack_kslice_3d<InT, OutT>>));
 }
 
 const std::vector<Im2colPackKSlice3dEntry> & Im2colPackKSlice3dTable() {
@@ -5515,10 +4160,10 @@ SpeKernelNs SelectSpeMmt4dKChunkAccNs(SpeKernelTarget arch, int dtype, int mb, i
     for (const auto & entry : Mmt4dKChunkAccTable()) {
         if (entry.dtype == dtype && entry.mb == mb && entry.nb == nb && entry.kb == kb &&
             entry.perm_inner == perm_inner && MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
-            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+            return { SpeKernelScope::kSpeKernel, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_mmt4d_kchunk_acc instance");
+    throw std::invalid_argument("unsupported spe_mmt4d_kchunk_acc instance");
 }
 
 SpeKernelNs SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget arch,
@@ -5535,10 +4180,10 @@ SpeKernelNs SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget arch,
     for (const auto & entry : DirectConv2dKChunkAccTable()) {
         if (entry.dtype == dtype && entry.mb == mb && entry.nb == nb && entry.kb == kb && entry.kernel == kernel &&
             entry.strides == strides && MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
-            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+            return { SpeKernelScope::kSpeKernel, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_direct_conv2d_kchunk_acc instance");
+    throw std::invalid_argument("unsupported spe_direct_conv2d_kchunk_acc instance");
 }
 
 SpeKernelNs SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget arch,
@@ -5548,10 +4193,10 @@ SpeKernelNs SelectSpeDenseEpilogueFinalizeNs(SpeKernelTarget arch,
     for (const auto & entry : DenseFinalizeTable()) {
         if (entry.acc_type == acc_type && entry.out_type == out_type && entry.epilogue == epilogue &&
             MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
-            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+            return { SpeKernelScope::kSpeKernel, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_dense_epilogue_finalize instance");
+    throw std::invalid_argument("unsupported spe_dense_epilogue_finalize instance");
 }
 
 SpeKernelNs SelectSpeIm2colPackKSlice2dNs(SpeKernelTarget arch, int dtype, int mb, int kb) {
@@ -5559,10 +4204,10 @@ SpeKernelNs SelectSpeIm2colPackKSlice2dNs(SpeKernelTarget arch, int dtype, int m
     for (const auto & entry : Im2colPackKSliceTable()) {
         if (entry.bytes == bytes && entry.mb == mb && entry.kb == kb &&
             MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
-            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+            return { SpeKernelScope::kSpeKernel, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_im2col_pack_kslice_2d instance");
+    throw std::invalid_argument("unsupported spe_im2col_pack_kslice_2d instance");
 }
 
 SpeKernelNs SelectSpeIm2colPackKSlice3dNs(SpeKernelTarget arch, int dtype, int mb, int kb) {
@@ -5570,10 +4215,10 @@ SpeKernelNs SelectSpeIm2colPackKSlice3dNs(SpeKernelTarget arch, int dtype, int m
     for (const auto & entry : Im2colPackKSlice3dTable()) {
         if (entry.bytes == bytes && entry.mb == mb && entry.kb == kb &&
             MatchesTargetArch(arch, entry.arch, entry.vector_info)) {
-            return { SpeKernelScope::kSpeKernelExt, entry.arch };
+            return { SpeKernelScope::kSpeKernel, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_im2col_pack_kslice_3d instance");
+    throw std::invalid_argument("unsupported spe_im2col_pack_kslice_3d instance");
 }
 
 SpeKernelNs SelectSpeFlashOnlineSoftmaxF16Ns(SpeKernelTarget arch) {
@@ -5582,7 +4227,7 @@ SpeKernelNs SelectSpeFlashOnlineSoftmaxF16Ns(SpeKernelTarget arch) {
             return { SpeKernelScope::kSpeKernelExt, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_flash_online_softmax_f16 instance");
+    throw std::invalid_argument("unsupported spe_flash_online_softmax_f16 instance");
 }
 
 SpeKernelNs SelectSpeFlashAccRescaleF32Ns(SpeKernelTarget arch, std::type_index acc_type) {
@@ -5591,7 +4236,7 @@ SpeKernelNs SelectSpeFlashAccRescaleF32Ns(SpeKernelTarget arch, std::type_index 
             return { SpeKernelScope::kSpeKernelExt, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_flash_acc_rescale_f32 instance");
+    throw std::invalid_argument("unsupported spe_flash_acc_rescale_f32 instance");
 }
 
 SpeKernelNs SelectSpeFlashAccFinalizeF16Ns(SpeKernelTarget arch, std::type_index acc_type) {
@@ -5600,7 +4245,7 @@ SpeKernelNs SelectSpeFlashAccFinalizeF16Ns(SpeKernelTarget arch, std::type_index
             return { SpeKernelScope::kSpeKernelExt, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_flash_acc_finalize_f16 instance");
+    throw std::invalid_argument("unsupported spe_flash_acc_finalize_f16 instance");
 }
 
 SpeKernelNs SelectSpeFlashPackVF16Ns(SpeKernelTarget arch) {
@@ -5609,7 +4254,7 @@ SpeKernelNs SelectSpeFlashPackVF16Ns(SpeKernelTarget arch) {
             return { SpeKernelScope::kSpeKernelExt, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_flash_pack_v_f16 instance");
+    throw std::invalid_argument("unsupported spe_flash_pack_v_f16 instance");
 }
 
 SpeKernelNs SelectSpeFlashPvAccNs(SpeKernelTarget arch, std::type_index acc_type) {
@@ -5618,7 +4263,7 @@ SpeKernelNs SelectSpeFlashPvAccNs(SpeKernelTarget arch, std::type_index acc_type
             return { SpeKernelScope::kSpeKernelExt, entry.arch };
         }
     }
-    throw std::invalid_argument("unsupported ext spe_flash_pv_acc instance");
+    throw std::invalid_argument("unsupported spe_flash_pv_acc instance");
 }
 
 }  // namespace backends
@@ -5745,20 +4390,20 @@ spe_rotary_non_interleaved_fn get_spe_rotary_non_interleaved_function(uint64_t a
     const cinn::backends::SpeKernelTarget target(arch);
     if (cinn::backends::HasRvv(target)) {
         if (dtype == typeid(float)) {
-            return &rvv::spe_rotary_non_interleaved<float>;
+            return &spekernel::rvv::spe_rotary_non_interleaved<float>;
         }
         if (dtype == typeid(_spe_fp16_)) {
-            return &rvv::spe_rotary_non_interleaved<_spe_fp16_>;
+            return &spekernel::rvv::spe_rotary_non_interleaved<_spe_fp16_>;
         }
     }
 #else
     (void) arch;
 #endif
     if (dtype == typeid(float)) {
-        return &scalar::spe_rotary_non_interleaved<float>;
+        return &spekernel::scalar::spe_rotary_non_interleaved<float>;
     }
     if (dtype == typeid(_spe_fp16_)) {
-        return &scalar::spe_rotary_non_interleaved<_spe_fp16_>;
+        return &spekernel::scalar::spe_rotary_non_interleaved<_spe_fp16_>;
     }
     return nullptr;
 }

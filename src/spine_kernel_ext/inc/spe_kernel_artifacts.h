@@ -77,7 +77,7 @@ int         SpeKernelBitwiseOpId(std::string_view semantic);
 int         SpeKernelNaryOpId(std::string_view semantic);
 std::string SpeNs(SpeKernelNs ns);
 
-// Exact supported ext 2D instances; unsupported dtype/op tuples throw.
+// Exact supported 2D instances; unsupported dtype/op tuples throw.
 bool        SupportsSpeUnary2D(int in_dtype, int out_dtype, int op);
 bool        SupportsSpeBinary2D(int lhs_dtype, int rhs_dtype, int out_dtype, int op);
 bool        SupportsSpeNary2D(int dtype, int op);
@@ -290,10 +290,6 @@ SelectSpeMvNs(SpeKernelTarget arch, int lhs, int rhs, int out, uint64_t epilogue
 
 SpeKernelNs SelectSpeMemcpyNs(SpeKernelTarget arch);
 SpeKernelNs SelectSpeMemcpy2dNs(SpeKernelTarget arch, int bytes);
-/// Fused int8->int8 requantization boundary. The kernel's offsets and strides
-/// are ELEMENT counts (see doc/tile_compiler/spe_kernel.md), unlike the
-/// byte-based spe_memcpy2d family above.
-SpeKernelNs SelectSpeMemcpy2dQuantizeNs(SpeKernelTarget arch, int in_dtype);
 SpeKernelNs SelectSpeFillNNs(SpeKernelTarget arch, int bytes);
 SpeKernelNs SelectSpePermuteNs(SpeKernelTarget arch, int bytes);
 // Direct callers default to the established contiguous-K contract. ABI
@@ -349,17 +345,6 @@ SpeKernelNs SelectSpeMmt4dAddQuantizeNs(SpeKernelTarget arch,
                                         int             nb,
                                         int             kb,
                                         uint64_t        epilogue_type);
-SpeKernelNs SelectSpeUnaryNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
-SpeKernelNs SelectSpeBinaryNs(SpeKernelTarget arch,
-                              int             lhs_dtype,
-                              int             rhs_dtype,
-                              int             out_dtype,
-                              int             op,
-                              bool            vector_scalar);
-SpeKernelNs SelectSpeReduceMaxCnNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceAvgCnNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceSumCnNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceMaxNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
 // Row-wise LayerNorm: dtype-keyed only (geometry is runtime).
 SpeKernelNs SelectSpeRmsNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeSimplifiedLayerNormNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
@@ -371,28 +356,13 @@ SpeKernelNs SelectSpeGroupNormSpatialNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeGroupNormNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLayernormNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLayernormQuantizeNcNs(SpeKernelTarget arch, int dtype);
-SpeKernelNs SelectSpeReduceAvgNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceSumNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, uint64_t epilogue_type);
-SpeKernelNs SelectSpeReduceNcExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
-SpeKernelNs SelectSpeReduceCnExtNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
+SpeKernelNs SelectSpeReduceNcNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
+SpeKernelNs SelectSpeReduceCnNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpeSoftmaxNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeSoftmaxCnNs(SpeKernelTarget arch, int dtype);
-// Extension Softmax NC/CN share an exact FP16/FP32 inventory.
-SpeKernelNs SelectSpeSoftmaxExtNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLogSoftmaxNcNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLogSoftmaxCnNs(SpeKernelTarget arch, int dtype);
-SpeKernelNs SelectSpeCastNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
 
-// QDQ extensions preserve round-to-nearest-even before adding output zp.
-SpeKernelNs SelectSpeQuantizeNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
-// Public i8 ADD/MUL: contiguous vector/vector or vector/scalar ABI.
-SpeKernelNs SelectSpeBinaryQuantizeNs(SpeKernelTarget arch,
-                                      int             lhs_dtype,
-                                      int             rhs_dtype,
-                                      int             out_dtype,
-                                      int             op,
-                                      bool            vector_scalar);
-SpeKernelNs SelectSpeUnaryQuantizeNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpeColScaleNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeColsumNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeColsumColscaleHpNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
@@ -428,7 +398,7 @@ SpeKernelNs SelectSpeDirectConv2dQuantizeNs(SpeKernelTarget arch,
                                             int             sw,
                                             int             epilogue);
 
-// Dense K-blocking / Split-K extension kernel inventory selectors.
+// Dense K-blocking / Split-K kernel inventory selectors.
 SpeKernelNs SelectSpeMmt4dKChunkAccNs(SpeKernelTarget arch, int dtype, int mb, int nb, int kb, bool perm_inner);
 SpeKernelNs SelectSpeDirectConv2dKChunkAccNs(SpeKernelTarget arch,
                                              int             dtype,

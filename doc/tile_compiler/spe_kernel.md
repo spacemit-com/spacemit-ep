@@ -13,7 +13,7 @@
 
 ## LayerNorm 工作空间与有效归一化行
 
-`spekernel_ext::spe_layernorm_nc<T>` 在原有的字节步幅 NC ABI 末尾追加可为空、当前未使用的 `void *workspace`（共 16 个读参数）。
+`spekernel::spe_layernorm_nc<T>` 在原有的字节步幅 NC ABI 末尾追加可为空、当前未使用的 `void *workspace`（共 16 个读参数）。
 `spe_layernorm_quantize_nc<int8_t>` 沿用前 15 个参数，gamma/beta 为 FP32，再依次传入输入缩放因子、输入 int32 零点、输出缩放因子、输出 int32 零点和工作空间（共 20 个参数）。
 注册的标量和 RVV 实现复用一行 FP16 数据执行 DQ、归一化和 Q。标量实现原地调用 FP16 LayerNorm。
 RVV 将 DQ 与统计、仿射与 Q 分别融合为两轮遍历，保留有序归约和两处 FP16 舍入边界。
@@ -46,7 +46,7 @@ DirectConv 特征打包按逻辑 input_channels 限制读取，不能按目标�
 
 ## 统一显式调用契约
 
-Softmax 和 LogSoftmax 与扩展归约共用二维字节步幅 memref。
+Softmax 和 LogSoftmax 与归约内核共用二维字节步幅 memref。
 九个有序参数为 `input, input_offset_bytes, input_strides_bytes, output, output_offset_bytes,
 output_strides_bytes, c, n, workspace`。
 两个步幅数组分别由 `MakeSpeArray({row_pitch_bytes, sizeof(T)})` 构造，两个视图保留各自的形状。
@@ -63,8 +63,8 @@ lowering 证明工作线程拥有完整归约轴，通过两个已绑定存储�
 LogSoftmax 用它保存中心化的 FP32 logits 并稳定计算 logsumexp。
 
 注册表对 FP32/FP16 存储选择标量或 RVV。EmitC 同时按作用域和名称解析声明。
-公共 `spekernel` Softmax 入口保留原有标量行距参数。
-部署新版 core 前须重新生成 JIT 代码，并重新导出包含旧 `spekernel_ext` Softmax 或 LogSoftmax 调用的 EPC 包。
+Softmax 使用主库的二维步长签名，LogSoftmax 保留在扩展库中。
+升级后请用同版 ccpkg 和 core 重新生成 JIT 代码及 EPC 包。旧产物引用的扩展符号和标量行距 ABI 已撤下。
 
 SPE lowering 通过 `MakeSpeCall(func_name, reads, writes, attrs)` 生成统一的 `ir::Call` 表示。
 `reads` 是完整且按 ABI 排列的运行时参数，`writes` 是依赖分析、分配和验证使用的副作用集合。
@@ -164,23 +164,22 @@ template <size_t element_bytes> void* spe_fill_n(void* dst, int64_t size, const 
 
 ## 内核总表
 
-下表列出保留的公共和扩展 ABI 族。当前编译器的逐点路径采用下表列出的扩展 2D 接口，旧的 1D 入口仍兼容。
+下表列出公共和扩展 ABI 族。完整实例见 [spine-kernel 索引](../../thirdparty/spine-kernel/doc/operators/INDEX.md)。
 架构可用性取决于实际注册的 dtype 和算子实例，不能仅按族名判断。
 
 | 内核 | 作用域 | 标量 | rvv | ime1 | ime2 | 详细说明 |
 |---|---|:---:|:---:|:---:|:---:|---|
-| `spe_unary_2d` | `spekernel_ext` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
-| `spe_clip_2d` | `spekernel_ext` | 是 | 全部 11 种数值类型 | 否 | 否 | [2D 契约](#pointwise-2d) |
-| `spe_binary_2d` | `spekernel_ext` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
-| `spe_cast_2d` | `spekernel_ext` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
-| `spe_unary_2d_quantize` | `spekernel_ext` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
-| `spe_binary_2d_quantize` | `spekernel_ext` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
-| `spe_quantize_2d` | `spekernel_ext` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
-| `spe_dequantize_2d` | `spekernel_ext` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
-| `spe_requantize_2d` | `spekernel_ext` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
+| `spe_unary_2d` | `spekernel` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
+| `spe_clip_2d` | `spekernel` | 是 | 全部 11 种数值类型 | 否 | 否 | [2D 契约](#pointwise-2d) |
+| `spe_binary_2d` | `spekernel` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
+| `spe_cast_2d` | `spekernel` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
+| `spe_unary_2d_quantize` | `spekernel` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
+| `spe_binary_2d_quantize` | `spekernel` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
+| `spe_quantize_2d` | `spekernel` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
+| `spe_dequantize_2d` | `spekernel` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
+| `spe_requantize_2d` | `spekernel` | 是 | 已注册实例 | 否 | 否 | [2D 契约](#pointwise-2d) |
 | `spe_memcpy` | `spekernel` | 是 | 是 | 否 | 否 | [spe_memcpy](#spe_memcpy) |
 | `spe_memcpy2d` | `spekernel` | 是 | 是 | 否 | 否 | [spe_memcpy2d](#spe_memcpy2d) |
-| `spe_memcpy2d_quantize` | `spekernel` | 是 | 是 | 否 | 否 | [spe_memcpy2d_quantize](#spe_memcpy2d_quantize) |
 | `spe_permute` | `spekernel` | 是 | 是 | 否 | 是 | [spe_permute](#spe_permute) |
 | `spe_pack_v2` | `spekernel` | 是 | 是 | 否 | 是 | [spe_pack_v2](#spe_pack) |
 | `spe_im2col_pack_2d_v2` | `spekernel` | 是 | 是 | 否 | 是 | [融合 im2col 打包](#spe_im2col_pack_2d-融合-im2colpack-spekernel-ime2) |
@@ -188,29 +187,24 @@ template <size_t element_bytes> void* spe_fill_n(void* dst, int64_t size, const 
 | `spe_mmt4d_quantize_v2` | `spekernel` | 是 | 否 | 是 | 是 | [量化 mmt4d 分派](#spe_mmt4d) |
 | `spe_mmt4d_add_v2` | `spekernel` | 是 | 是（`Tile2D_T`） | 否 | 是（`Tile2D`） | [残差融合 mmt4d](#spe_mmt4d) |
 | `spe_mmt4d_add_quantize_v2` | `spekernel` | 是 | 否 | 是 | 是 | [残差融合量化 mmt4d](#spe_mmt4d) |
-| `spe_col2im_2d_nc` | `spekernel_ext` | 是 | F16/F16、F16/F32、F32/F32、I32/I32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
-| `spe_col2im_2d_nc_common` | `spekernel_ext` | 是 | F16/F16、F16/F32、F32/F32、I32/I32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
+| `spe_col2im_2d_nc` | `spekernel` | 是 | F16/F16、F16/F32、F32/F32、I32/I32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
+| `spe_col2im_2d_nc_common` | `spekernel` | 是 | F16/F16、F16/F32、F32/F32、I32/I32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
 | `spe_conv2d_transpose_mmt4d_pack_weight` | `spekernel_ext` | 是 | FP16/FP32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
-| `spe_conv2d_transpose_finalize` | `spekernel_ext` | 是 | FP16/FP32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
+| `spe_conv2d_transpose_finalize` | `spekernel` | 是 | FP16/FP32 | 否 | 否 | [ConvTranspose ABI](#convtranspose-packed-matrix) |
 | `spe_direct_conv2d_quantize_v2` | `spekernel` | 是 | 否 | 是 | 是 | [Direct 量化](#spe_direct_conv2d_v2) |
 | `spe_direct_conv2d_v2` | `spekernel` | 是 | 否 | 否 | 是 | [spe_direct_conv2d_v2](#spe_direct_conv2d_v2) |
-| `spe_unary` | `spekernel` | 是 | 是 | 否 | 否 | [spe_unary](#spe_unary) |
-| `spe_unary`（Sigmoid/Swish 精确族） | `spekernel_ext` | 是 | 是 | 否 | 否 | [spe_unary 精确族](#spe_unary-精确族-sigmoidswish-spekernel_ext) |
-| `spe_binary` | `spekernel` | 是 | 是 | 否 | 否 | [spe_binary](#spe_binary) |
-| `spe_cast` | `spekernel` | 是 | 是 | 否 | 否 | [spe_cast](#spe_cast) |
-| `spe_reduce_max_cn` | `spekernel` | 是 | 是 | 否 | 否 | [spe_reduce_max_cn](#spe_reduce_max_cn) |
-| `spe_reduce_{nc,cn}` / `spe_reduce_quantize_{nc,cn}` (`spe_reduce_op`) | `spekernel_ext` | 是 | 是 | 否 | 否 | [扩展归约](#spe_reduce_avg_nc-kernel-ext) |
-| `spe_resize2d_linear_nc` | `spekernel_ext` | 是 | 部分 | 否 | 否 | [spe_resize2d](#spe_resize2d_linear_nc--spe_resize2d_nearest_nc-kernel-ext) |
-| `spe_resize2d_nearest_nc` | `spekernel_ext` | 是 | 是 | 否 | 否 | [spe_resize2d](#spe_resize2d_linear_nc--spe_resize2d_nearest_nc-kernel-ext) |
-| kernel-ext 卷积和池化（v2 行表） | `spekernel_ext` | 是 | 是 | 否 | 否 | [v2 行表](#v2-行表窗口内核spe_conv2d_dw_nc-spe_pool2d_avgmax_nckernel-ext) |
+| `spe_softmax_nc`、`spe_softmax_cn` | `spekernel` | 是 | 是 | 否 | 否 | 二维字节步长 |
+| `spe_log_softmax_nc`、`spe_log_softmax_cn` | `spekernel_ext` | 是 | 是 | 否 | 否 | 与 Softmax 共用工作区规则 |
+| `spe_reduce_{nc,cn}`、`spe_reduce_quantize_{nc,cn}` | `spekernel` | 是 | 是 | 否 | 否 | [归约](#spe_reduce_avg_nc-kernel-ext) |
+| `spe_resize2d_linear_nc` | `spekernel` | 是 | 部分 | 否 | 否 | [spe_resize2d](#spe_resize2d_linear_nc--spe_resize2d_nearest_nc-spine-kernel) |
+| `spe_resize2d_nearest_nc` | `spekernel` | 是 | 是 | 否 | 否 | [spe_resize2d](#spe_resize2d_linear_nc--spe_resize2d_nearest_nc-spine-kernel) |
+| spine-kernel 卷积和池化（v2 行表） | `spekernel` | 是 | 是 | 否 | 否 | [v2 行表](#v2-行表窗口内核spe_conv2d_dw_nc-spe_pool2d_avgmax_ncspine-kernel) |
 | `spe_fill_n` | `spekernel` | 是 | 是 | 否 | 否 | 见下文初始化常量填充 |
-| kernel-ext 卷积和池化（旧版 v1） | `spekernel_ext` | 是 | 否 | 否 | 否 | [kernel-ext](#spe_conv2d_mmt4d_pack_weight) |
 
 <a id="pointwise-2d"></a>
 ## 逐点 2D ABI（当前编译器路径）
 
-TileCompiler 的一元、二元、Cast、融合量化一元和二元、逐张量 Q/DQ 及再量化均选择 `spekernel_ext` 的 2D 实例。
-下文旧的公共签名只为其他调用方及逐轴 Q/DQ 提供兼容性参考，当前逐点调用采用本节的装配方式。历史扩展高精度一元实例保持独立，此路径不选择它们。
+一元、二元、Cast、Clip、量化一元和二元、逐张量及逐轴 Q/DQ 和再量化使用 `spekernel` 的二维实例。逻辑和位运算仍选 `spekernel_ext`。
 
 | 函数 | 模板参数 | 读参数个数 |
 | --- | --- | --- |
@@ -266,10 +260,10 @@ lowering 对具名地址、矩形及保持不变的参数表达式编码，执�
 有符号 INT8 的 RVV 再量化在每行使用相同的 FP16 融合乘加。相同编码和逻辑输入下，多行调用须与逐行调用逐字节一致。
 新的 12 参数签名将几何信息放在编码**之前**，与旧的 12 参数 memcpy2d_quantize 签名不兼容。
 标量和 RVV 的逐点及 DQ 算术保留各自原有架构路径。
-逐张量扩展 Q 先舍入 f32 归一化值再加零点，即使零点为奇数且值恰好位于中点也遵循 ONNX 规则。f32 倒数和字节行距 ABI 不变。
+逐张量和逐轴 Q 都先按最近偶数规则舍入 f32 归一化值再加零点，即使零点为奇数且值恰好位于中点也遵循 ONNX 规则。f32 倒数和字节行距 ABI 不变。
 每个新调用只准备一次查找表和配置，LUT 大小按列数决定，以保留原有单行数值分支。
 
-只有显式的逐张量 Q/DQ 且 count=1 时使用此路径。逐轴 Q/DQ 保留公共分段 ABI、参数轴和全局参数坐标。
+逐张量 Q/DQ 可以折叠为矩形调用。逐轴 Q/DQ 将参数轴留在向量外，按全局坐标加载本段的编码，传 `rows=1, cols=vector_count`。两种调用都使用十参数 ABI。
 浮点 SE 使用两个独立选择的 2D ReLU/Swish/Sigmoid 激活（`activation0`/`activation1`，默认为 Swish/Sigmoid）。
 二者都使用已有的九参数一元 ABI，传入字节偏移和行距。Swish 要求 alpha=1、精度模式为 0，ReLU/Sigmoid 接收空配置。
 整数 SE lowering 还支持准备阶段的 f16 到 i8 量化和共用 2D 门控几何，准备和注意力的生命周期不变。
@@ -283,15 +277,11 @@ lowering 对具名地址、矩形及保持不变的参数表达式编码，执�
    实例聚合在 `libspacemit_core.so` 中，独立编译单元可直接使用，无须看到模板体。
    因此生成的源码**包含 `spe_kernel_data_types.h`、`spe_kernel_op_types.h`、`spe_kernel_decl.h`、`spert.hpp` 和 `spacemit_epc_core.h`**（后者包含 `spacemit_ep_core.h`），不再引入聚合运行时分发头 `spe_kernel_cxx.h` / `spe_kernel_ext.h` / `spe_kernel_def.h` / `spe_kernel_func_types.h`。
 2. 内核分为以下两类。
-   - **标量内核**（`thirdparty/spine-kernel`）包括 `spe_pack` / `spe_mmt4d` / `spe_unary` / `spe_binary` / 归约族 / `spe_memcpy`。
-     普通浮点一元运算（含 Sigmoid/Swish）仍提供公共兼容 API，当前逐点 lowering 使用上述扩展 2D 族。
-   - **kernel-ext**（`src/spine_kernel_ext/inc`，模板定义由共享库聚合）：`spe_im2col_2d` /
-     `spe_conv2d_dw_nc` / `spe_conv2d_mmt4d_pack_weight` / `spe_reduce_nc`。后者以
-     `spe_reduce_op` 模板参数区分规约语义，独立于第三方 `spe_reduce_{sum,avg,max}_{nc,cn}`。
-3. 两类 memref 宏中的步幅和偏移**默认均以字节为单位**，例外是 `spe_memcpy2d_quantize`，其偏移和步幅以**元素**为单位（见 [spe_memcpy2d_quantize](#spe_memcpy2d_quantize)）。
+   - **主库**（`thirdparty/spine-kernel`）提供二维算术、Softmax、归约、深度卷积、窗口池化、图像变换、插值和矩阵计算。
+   - **扩展库**（`src/spine_kernel_ext`）保留逻辑与位运算、LogSoftmax、量化 LayerNorm、Gather、MV、部分权重打包与列参数准备。
+3. memref 偏移和行距均以字节计。图像与行表接口的空间间距按元素计，详见各接口契约。
    - `MEMREF_ARGDEF_STRIDEN_CXX(type,name,N)` → `void* name, int64_t name_offset, const std::array<int64_t,N>& name_stride`（用于 `spe_pack` / `spe_mmt4d` / 归约族）。
-   - `MEMREF_ARGDEF_STRIDEN(type,name,1)` → `void* name, int64_t name_offset, int64_t name_stride_0`（用于 `spe_unary` / `spe_binary`）。
-     旧 1D 一元和二元步幅为元素字节数。当前扩展 2D 步幅为字节行距，标量广播使用单例形状及规范化的非零行距。
+   - 二维逐元素的行距为相邻行起点的字节距离，广播使用单例形状。
      整数 SE 准备与门控能力遵循 2D ABI。Release 内核可能忽略步幅或关闭断言，不能据此将浮点步幅写成 1。
 4. 代码生成只读 `tensor->name`，**绝不访问 `tensor->shape`**。
    PIR 形状上下文到代码生成阶段已悬空，解引用会触发 SIGSEGV。
@@ -329,7 +319,7 @@ using namespace mlir::speir::spekernel;
 
 - 上述头文件通过 `spacemit_ep_core.h` 引入 DLPack。
   `SpineTemp` 和 `MakeSpineUnaryConfig` 由 `spacemit_epc_core.h` 提供。
-  `mlir::speir::spekernel` 的全部编译期模板声明（含 v2 内核、`MEMREF_ARGDEF_*` 宏和 `spe_kernel_block_*` 标签）均由 `spe_kernel_decl.h` 提供；`spe_resize2d_nearest_mode`（`spe_kernel_ext.h`）及**本区域实际用到的 `spekernel_ext` 扩展内核模板声明**由 `SpeKernelEmitCDecls()` 内联到生成源码中，与代码生成器一起维护。
+  `spe_kernel_decl.h` 提供主库全部编译期模板声明及 `spe_resize2d_nearest_mode`。扩展序言只为仍在 EP 的实现提供必要声明。
   修改扩展内核 ABI（`spe_kernel_ext.h` / kEntries 注册表）时必须同步 `spe_kernel_emitc_prologue.cc` 中对应的声明，否则 JIT 链接失败。
 - `spe_kernel_op_types.h` 自行引入标量类型，定义 `IsBitSet/AnyBitSet`。
   `spe_kernel_data_types.h` 从 `spine-tensor-types` 引入类型并提供
@@ -337,7 +327,7 @@ using namespace mlir::speir::spekernel;
   使用原生 `_Float16`，x86 使用上游的软件 FP16 类型。
 - kernel-ext 的指针类型遵循各自的 ABI 声明。
   现有入口通常使用 `void*`，下述 ConvTranspose 扩展入口使用带类型的指针，列输入和累加器输出类型相互独立。
-  实现位于 `mlir::speir::spekernel_ext::{scalar,rvv}`，只有存在适配目标能力的导出实例时才可选用。
+  ConvTranspose 的权重打包保留在 `spekernel_ext`，Col2Im 和 Finalize 使用 `spekernel`。
 
 ---
 
@@ -394,12 +384,12 @@ lowering 将清零、按序累加各采样点的贡献以及一次最终处理�
 完整签名、指针原点、行距语义和已注册分块组合见[扩展 API 参考](../okf-helper/references/convtranspose.md)。
 
 <a id="spe_im2col_2d_nc"></a>
-## spe_im2col_2d_nc / spe_im2col_2d_nc_common（kernel-ext）
+## spe_im2col_2d_nc / spe_im2col_2d_nc_common（spine-kernel）
 
 ### 接口定义
 
 ```cpp
-// src/spine_kernel_ext/inc/spe_kernel_ext.h
+// thirdparty/spine-kernel/inc/spe_kernel_decl.h
 // 特化形式：kh/kw/sh/sw 模板参，dilation 固定 1（常见 conv 场景，便于未来特化向量化）
 template <typename T, size_t kh, size_t kw, size_t sh, size_t sw>
 void spe_im2col_2d_nc(void* data_im,   // NHWC [N, ih, iw, input_channels]
@@ -460,7 +450,7 @@ for lh in [0, oh):                      # oh = o_size[0], ow = o_size[1]
 - lowering（`Conv2dIm2colMmt4dOp`）**按膨胀率选择 func_name**。
   `dh==1 && dw==1` 走特化的 `spe_im2col_2d_nc`，否则走 `spe_im2col_2d_nc_common`。
   全部 11/17 个运行时参数显式装配为 `read = [data_im, data_col, {in_h, in_w}, {in_ih_stride, in_iw_stride},
-  {ohi, owi}, {oh=1, ow=output_count}, pad_t, pad_l, group_channels, input_channels, pad]`（`_common` 还会将 `kh, kw, sh, sw, dh, dw` 作为运行时参数插到 `o_size` 之后）、`write = [data_col]`，属性为 `{name_space=spekernel_ext, dtype, kh, kw, sh, sw}`。
+  {ohi, owi}, {oh=1, ow=output_count}, pad_t, pad_l, group_channels, input_channels, pad]`（`_common` 还会将 `kh, kw, sh, sw, dh, dw` 作为运行时参数插到 `o_size` 之后）、`write = [data_col]`，属性为 `{name_space=spekernel, dtype, kh, kw, sh, sw}`。
 - 代码生成只查注册表选择 `arch_space` 和模板，按 `reads` 顺序渲染。
   ```cpp
   spe_im2col_2d_nc<T, kh, kw, sh, sw>(data_im, data_col,
@@ -736,7 +726,7 @@ K 轴顺序与 `spe_im2col_2d_nc` + `spe_pack` 完全一致，依次为 **kh、�
 
 ---
 
-## v2 行表窗口内核：`spe_conv2d_dw_nc` / `spe_pool2d_avg/max_nc`（kernel-ext）
+## v2 行表窗口内核：`spe_conv2d_dw_nc` / `spe_pool2d_avg/max_nc`（spine-kernel）
 
 Pool2D 和 DWConv2D 共用计算 ABI，参数约定见下方接口定义及 [OKF 行表说明](../okf-helper/references/nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc)。
 编译器路径**只生成 v2**，v1 稠密帧 ABI 保留用于兼容，见下节。
@@ -749,7 +739,7 @@ RVV 内核也检查实际执行核心的容量。步幅以元素计，打包后�
 ### 接口定义
 
 ```cpp
-// src/spine_kernel_ext/inc/spe_kernel_ext.h（mlir::speir::spekernel_ext::{scalar,rvv}）
+// thirdparty/spine-kernel/inc/spe_kernel_decl.h（mlir::speir::spekernel::{scalar,rvv}）
 template <typename T, size_t nb, size_t kh, size_t kw,
           size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>
 void spe_conv2d_dw_nc(const T* const* input_rows,   // 行表：每逻辑窗行一个指针（null=图像 padding 行）
@@ -784,7 +774,7 @@ void spe_conv2d_dw_nc(const T* const* input_rows,   // 行表：每逻辑窗行�
   ABI 已删除 `ih`/`ih_stride` 和 `row_offsets`。
 - 膨胀率（`dh`/`dw`）为模板参数。选择器按完整有效几何索引，带膨胀的调用不会选中稠密采样点实例。
 - int8 MaxPool 复用同一 11 参数 ABI。
-  NB32/NB128 的 2x2/s2、3x3/s1、3x3/s2、5x5/s1、5x5/s2、7x7/s2（膨胀率 1）和 3x3/s1/膨胀率 2 在 RVV 上选择 `spekernel_ext::rvv`，其他请求保留标量扩展回退。
+  NB32/NB128 的 2x2/s2、3x3/s1、3x3/s2、5x5/s1、5x5/s2、7x7/s2（膨胀率 1）和 3x3/s1/膨胀率 2 在 RVV 上选择 `spekernel::rvv`，其他请求保留标量扩展回退。
   行表与调度不变，最大池化保留输入编码，输出编码转换仍由后续公共再量化调用完成。
 
 ### 直接构造行表与 FeatureSource（lowering 侧）
@@ -826,19 +816,19 @@ void spe_conv2d_dw_nc(const T* const* input_rows,   // 行表：每逻辑窗行�
 ### ir::Call
 
 - lowering（`LowerDwConv` / `LowerWindowPool`）装配 v2 参数序列，深度卷积 14 项、通用深度卷积 20 项、平均池化 12 项、量化平均池化 16 项、最大池化 11 项。
-  固定几何属性为 `{name_space=spekernel_ext, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type}`。
+  固定几何属性为 `{name_space=spekernel, dtype, nb, kh, kw, sh, sw, dh, dw, epilogue_type}`。
   平均和最大池化均使用 `NONE`。深度卷积的偏置和裁剪上下界由后处理参数块提供，最后一项为填充指针。通用深度卷积在这两项之前传入六个几何参数。
 
 ---
 
-## spe_conv2d_gdw_nc（kernel-ext，行表分组深度卷积）
+## spe_conv2d_gdw_nc（spine-kernel，行表分组深度卷积）
 
 `spe_conv2d_gdw_nc` 面向通道倍增 `mult ∈ {2, 4}` 的分组深度卷积（`group == C_in`，`C_out == C_in * mult`），复用与 `spe_conv2d_dw_nc_common` 相同的 20 参数运行时几何行表 ABI（详见 [OKF 分组深度卷积说明](../okf-helper/references/nn.md#spe_conv2d_gdw_nc--spe_conv2d_gdw_pack_weight)）。
 
 ### 接口定义
 
 ```cpp
-// src/spine_kernel_ext/inc/spe_kernel_ext.h（mlir::speir::spekernel_ext::{scalar,rvv}）
+// thirdparty/spine-kernel/inc/spe_kernel_decl.h（mlir::speir::spekernel::{scalar,rvv}）
 template <typename T, size_t nb, size_t mult, size_t epilogue_type>
 void spe_conv2d_gdw_nc(const T* const* input_rows,
                        void* weight, void* out,
@@ -857,7 +847,7 @@ void spe_conv2d_gdw_nc(const T* const* input_rows,
 
 - 权重块布局为 `[KH, KW, mult, nb]`，每采样点跨度为 `mult * nb`，块内输入通道数 `cin <= nb`（对应写入 `cin * mult` 个连续交错输出通道 `cc * mult + m`）。
 - 导出组合：FP32 `nb ∈ {16, 32}`、FP16/INT8 `nb ∈ {16, 32, 64}` × `mult ∈ {2, 4}`（FP32/FP16 使用 `ADD_BIAS_MINMAXCLIP`，INT8 使用 `ADD_BIAS_MINMAXCLIP_REQUANT`）。
-- `LowerGdwConv` 装配 20 个读参数，模板属性为 `{name_space=spekernel_ext, dtype, nb, mult, epilogue_type}`；`kernel_abi.cc` 经 `SelectGdwNc` 选择 `scalar` 或 `rvv` 命名空间。
+- `LowerGdwConv` 装配 20 个读参数，模板属性为 `{name_space=spekernel, dtype, nb, mult, epilogue_type}`；`kernel_abi.cc` 经 `SelectGdwNc` 选择 `scalar` 或 `rvv` 命名空间。
 
 ---
 
@@ -1051,7 +1041,7 @@ for ohi, owi, c:
 
 <a id="spe_resize2d_linear_nc--spe_resize2d_nearest_nc-kernel-ext"></a>
 
-## spe_resize2d_linear_nc / spe_resize2d_nearest_nc（kernel-ext）
+## spe_resize2d_linear_nc / spe_resize2d_nearest_nc（spine-kernel）
 
 TileCompiler 只注册 `pd_op.resize2d` 和 `LowerResize2d`。
 共用前端和 Default 还支持 `resize1d` / `resize3d`，二者均无 TileCompiler lowering。
@@ -1060,7 +1050,7 @@ TileCompiler 只注册 `pd_op.resize2d` 和 `LowerResize2d`。
 ### 接口定义
 
 ```cpp
-// src/spine_kernel_ext/inc/spe_kernel_ext.h
+// thirdparty/spine-kernel/inc/spe_kernel_decl.h
 template <typename T, size_t nb, mlir::speir::spekernel::spe_resize_op_coordinate_mode coordinate_mode>
 void spe_resize2d_linear_nc(void* in, void* out, int64_t cin,
                             std::array<int64_t,2> i_full,    // 全局输入范围 (H,W)：scale 分子 + 全局语义帧
@@ -1113,8 +1103,8 @@ round_prefer_floor : floordiv(2*num + den - 1, 2*den)   // ties→floor（半下
 
 ### ir::Call
 
-- `pd_op.resize2d` 通过 `LowerResize2d` 直接调用现有 kernel-ext ABI。
-  `read` 有 11 个参数（每个 `std::array` 计 1 个），属性为 `{name_space=spekernel_ext, dtype, nb, coordinate_mode[, nearest_mode]}`。
+- `pd_op.resize2d` 通过 `LowerResize2d` 直接调用现有 spine-kernel ABI。
+  `read` 有 11 个参数（每个 `std::array` 计 1 个），属性为 `{name_space=spekernel, dtype, nb, coordinate_mode[, nearest_mode]}`。
   模板中坐标模式和最近邻模式渲染为全限定枚举标识，未知值直接报错。
   ```cpp
   spe_resize2d_linear_nc<T, nb, spe_resize_op_coordinate_mode::COORDINATE_MODE_*>(
@@ -1145,12 +1135,12 @@ round_prefer_floor : floordiv(2*num + den - 1, 2*den)   // ties→floor（半下
 
 ---
 
-## spe_conv2d_dw_pack_weight（kernel-ext）
+## spe_conv2d_dw_pack_weight（spine-kernel）
 
 ### 接口定义
 
 ```cpp
-// src/spine_kernel_ext/inc/spe_kernel_ext.h
+// thirdparty/spine-kernel/inc/spe_kernel_decl.h
 template <typename T>
 void spe_conv2d_dw_pack_weight(void* weight,   // [ic, kh, kw]
                                void* packed,   // [nc, kh, kw, nb]
@@ -1175,7 +1165,7 @@ for b in [0, nc):
 
 ### ir::Call
 
-- lowering（`LowerConv2dDwPackWeight`，初始化路径）显式装配全部 6 个运行时参数，即 `read = [weight, packed, ic, kh, kw, nb]`、`write = [packed]`，属性为 `{name_space=spekernel_ext, dtype}`。
+- lowering（`LowerConv2dDwPackWeight`，初始化路径）显式装配全部 6 个运行时参数，即 `read = [weight, packed, ic, kh, kw, nb]`、`write = [packed]`，属性为 `{name_space=spekernel, dtype}`。
 - 代码生成的 `SpineTileCompilerInit` 段使用同一结构化渲染器（HostArch）。
   目标指针已由公共序言按常量内存池的规划偏移绑定。
   ```cpp
@@ -1185,12 +1175,12 @@ for b in [0, nc):
 
 ---
 
-## spe_conv2d_gdw_pack_weight（kernel-ext）
+## spe_conv2d_gdw_pack_weight（spine-kernel）
 
 ### 接口定义
 
 ```cpp
-// src/spine_kernel_ext/inc/spe_kernel_ext.h（mlir::speir::spekernel_ext::scalar）
+// thirdparty/spine-kernel/inc/spe_kernel_decl.h（mlir::speir::spekernel::scalar）
 template <typename T>
 void spe_conv2d_gdw_pack_weight(void* weight,   // [ic * mult, 1, kh, kw]（1D 时 kh = 1）
                                 void* packed,   // [nc, kh, kw, mult, nb]
@@ -1199,7 +1189,7 @@ void spe_conv2d_gdw_pack_weight(void* weight,   // [ic * mult, 1, kh, kw]（1D �
 ```
 
 - 将分组深度卷积权重 `[IC*M, 1, KH, KW]` 重排为 `[NC, KH, KW, M, NB]`（`NC = ceil(IC / NB)`，`M ∈ {2, 4}`，输入通道尾块补零）。
-- `LowerConv2dGdwPackWeight`（仅 `module_init` 路径）装配 7 个运行时参数 `[weight, packed, ic, kh, kw, nb, mult]`，属性 `{name_space=spekernel_ext, dtype}`，由 `SelectGdwPackWeight` 固定选择 `scalar` 命名空间。
+- `LowerConv2dGdwPackWeight`（仅 `module_init` 路径）装配 7 个运行时参数 `[weight, packed, ic, kh, kw, nb, mult]`，属性 `{name_space=spekernel, dtype}`，由 `SelectGdwPackWeight` 固定选择 `scalar` 命名空间。
 
 ---
 
@@ -1240,67 +1230,7 @@ for i in [0, n):
 
 ---
 
-<a id="spe_unary"></a>
-## spe_unary（公共标量 / RVV）
-
-本节供查阅旧公共 ABI。当前 TileCompiler 生成[扩展 2D 调用](#pointwise-2d)。
-
-### 接口定义
-
-```cpp
-// thirdparty/spine-kernel/src/scalar/spe_unary.cc
-template <typename in_type, typename out_type, spe_unary_op op>
-void spe_unary(MEMREF_ARGDEF_STRIDEN(in_type,  in,  1),
-               MEMREF_ARGDEF_STRIDEN(out_type, out, 1),
-               int64_t size,
-               void* config);   // spe_unary_config*，仅 clip/leaky 等参数化 op 非 null
-```
-
-### 参考实现
-
-```cpp
-for i in [0, size):
-    in_val  = in_ptr[i]
-    out_val = out_ptr[i]
-    Relu:      out_val = max(0, in_val)
-    Tanh:      out_val = tanh(in_val)
-    Sigmoid:   out_val = 1/(1+exp(-in_val))
-    Exp:       out_val = exp(in_val)
-    Clip:      out_val = clamp(in_val, cfg->parameters.Clip.minimum, cfg->parameters.Clip.maximum)
-    HardSigmoid: out_val = clamp(cfg->parameters.HardSigmoid.alpha * in_val
-                                 + cfg->parameters.HardSigmoid.beta, 0, 1)
-    HardSwish: out_val = in_val * clamp(cfg->parameters.HardSigmoid.alpha * in_val
-                                        + cfg->parameters.HardSigmoid.beta, 0, 1)
-    out_ptr[i] = out_val
-```
-
-`op` 枚举（`spe_unary_op`，`spe_kernel_op_types.h`）：
-`Relu/LeakyRelu/Tanh/Sigmoid/Clip/HardSigmoid/Swish/HardSwish/Exp/…`。
-
-### ir::Call
-
-- 旧公共 1D 调用有 8 个读参数（当前 lowering 使用上述 2D ABI），读写参数为 `read = [in, in_offset, in_bytes, out, out_offset, out_bytes, size, config]`、`write = [out, out_offset]`，属性为 `{name_space, dtype, semantic=op->name()}`。
-  普通浮点一元运算（含 Sigmoid/Swish）的 `name_space` 为 `spekernel`。
-  `config` 是嵌套的 `spe_unary_config` IR 值。
-  clip 显式携带 min/max 两个标量表达式，张量边界的 Load 包含该存储自身的元素偏移。
-  swish 固定 alpha=1，hard_sigmoid 携带 slope/offset，hard_swish 固定 alpha=1/6、beta=0.5，GELU 显式携带 precision_mode。
-  普通一元运算用 `0` 占位，渲染为 nullptr。
-- 代码生成渲染 `reads`，将参数化一元运算的配置渲染为 `mlir::speir::SpineTemp(mlir::speir::MakeSpineUnaryConfig(op, minimum, maximum, alpha, beta, precision_mode))`。
-  按值构造的临时量经转发引用物化并取指针，纯右值的生命周期覆盖包含内核调用的完整表达式。
-  `spe_unary` 的配置参数是 `void*`，需要非 const 指针。最后一个实参指定该调用点请求的实现。
-  量化（i8→i8）调用点传 1，浮点调用点传 0。
-  ```cpp
-  spe_unary<T, T, spe_unary_op::Sigmoid>(in, in_offset, sizeof(T), out, out_offset, sizeof(T), size, nullptr)
-  // clip:
-  spe_unary<T, T, spe_unary_op::Clip>(in, in_offset, sizeof(T), out, out_offset, sizeof(T), size,
-                                      mlir::speir::SpineTemp(mlir::speir::MakeSpineUnaryConfig(
-                                          spe_unary_op::Clip, min_value, max_value, 1.0f, 0.0f)))
-  // hard sigmoid:
-  spe_unary<T, T, spe_unary_op::HardSigmoid>(in, in_offset, sizeof(T), out, out_offset, sizeof(T), size,
-      mlir::speir::SpineTemp(mlir::speir::MakeSpineUnaryConfig(spe_unary_op::HardSigmoid, 0.0f, 0.0f, slope, offset)))
-  ```
-`SpineTemp` / `MakeSpineUnaryConfig` 定义在生成源码引入的 `spacemit_epc_core.h` 中，代码生成只输出全限定调用。
-
+## 逐元素配置与归约
 ### `precision_mode` 与量化调用点的查表实现
 
 `spe_unary_config.precision_mode` 是同一算子的两种实现之间的选择，含义**按算子而定**，只有定义了它
@@ -1315,210 +1245,8 @@ for i in [0, size):
 HardSigmoid/HardSwish 的 f16/f32 产物已列入标准 `spekernel` 产物表，两者都使用 `parameters.HardSigmoid.alpha/beta`。
 HardSwish lowering 总是显式传入 `1/6, 0.5`，不依赖内核对空配置的隐式默认行为。
 
-<a id="spe_unary-精确族-sigmoidswish-spekernel_ext"></a>
-### spe_unary 精确族（Sigmoid/Swish × f32/f16，`spekernel_ext`）
-
-**当前路径**保留下述旧高精度 `spe_unary` 实例，但 `SelectSpeUnary2DNs` 不会选用它们。
-`LowerElementwise` 和 `LowerSEModule` 使用 `spekernel_ext::spe_unary_2d`，保留公共标量和 RVV 算术。
-以下测量只描述历史高精度族，不代表新的 2D 数值契约。
-
-**误差来源**。
-第三方 RVV sigmoid/swish 内核（f32/f16）直接用 `vfrec7.v`（7 位倒数估计，无牛顿精化）并错误应用 Cody-Waite 低次项，输出相对误差约为 1e-3。
-EfficientNet 深度卷积的权重和（Σ|w|~325）将误差放大 50-300×，导致 effb0_f32/f16、effb1_f32 共 9 个配置精度检查失败。
-扩展内核保留第三方 exp 多项式，仅修正两处。
-范围缩减采用正确的两步 Cody-Waite（`z + k*ln2_lo`），倒数改为 `vfrec7` 加**两步牛顿精化**（每步一条 vfnmsac 和一条 vfmacc，约 1/2 ulp/步，两步达到约 1 ulp。
-一步只有 2^-14，精度不足）。下表为 qemu rv64 实测结果。
-
-| 内核 | 扩展实现最大误差 | 第三方 RVV 最大误差 | 改善 |
-|---|---|---|---|
-| sigmoid f32 | 8.6e-8（≤3 ulp） | 2.14e-3 | ~25000× |
-| swish f32 | 1.24e-6（≤4 ulp，多一次乘法舍入） | 1.33e-3 | ~1000× |
-| sigmoid/swish f16 | 对双精度参考 ≤1 ulp（全 f16 域密集扫描） | — | — |
-
-标量产物使用 double 和 `std::exp` 作为参考实现，供 x86 路径和非 RVV 回退使用，与第三方标量语义对齐。
-
-**配置契约**。
-扩展 `spe_unary` 与第三方 OP_DECL_UNARY 逐参一致，有 8 个运行时参数，含 `void* config`。
-Swish 从 `spe_unary_config::parameters.Swish.alpha` 读 α，配置为空时默认 1.0。
-Sigmoid 浮点实现忽略配置，lowering 传 nullptr 占位。
-**量化**实现的 `precision_mode` 见 [spe_unary（公共标量 / RVV）](#spe_unary) 的 `precision_mode` 小节。
-当前 lowering 的 swish 配置由代码生成器 `EmitUnaryConfigExpression` 渲染为 `mlir::speir::MakeSpineUnaryConfig(spe_unary_op::Swish, 0.0f, 0.0f, 1.0f, 0.0f)`。
-**α 恒为 1.0，硬编码在代码生成器中**。Tile lowering 暂不生成 α≠1 的 swish。
-将来若引入这类算子（模型带可学习 β），必须让配置支持传递 α，否则会静默按 α=1 计算。
-
-**f16 NaN 语义**为对齐双精度参考，特意与第三方 RVV 保留以下三处差异。逐位对比基线时需考虑这些差异。
-1. `|x|` 通过掩码合并截断，避免 `vfmin` 的 minNum 语义丢失 NaN 向量通道，保证 **sigmoid(NaN)=NaN**。
-2. 负支路超过截断点时置零，精确得到 `sigma(-Inf)=0`、`swish(-Inf)=NaN`，与双精度参考一致。
-3. f16 swish 饱和到 ±65504 时保留**饱和前**乘积的 NaN 掩码，使 **swish(NaN)=NaN**。
-   第三方 vfmin/vfmax 会把 NaN 截断为数值。f16 swish 尾部饱和到 ±65504 与第三方一致。
-   扩展**标量**实现不饱和，double→f16 存储直接得到 ±Inf，与第三方标量一致。这是同一算子在标量和 RVV 实现间已知的尾部差异。
-
-**兼容性**。旧 EPC 若显式传入 `precision_mode = 1`，浮点 `GeluErf` 仍调用 QuickGELU，复用 α 为 1.702 的 Swish 内核。重新编译后使用标准 GELU。
-
----
-
-<a id="spe_binary"></a>
-## spe_binary（scalar / rvv）
-
-本节供查阅旧公共 ABI。当前 lowering 使用[扩展逐点 2D 接口](#pointwise-2d)。
-
-### 接口定义
-
-```cpp
-// thirdparty/spine-kernel/src/scalar/spe_binary.cc
-template <typename lhs_type, typename rhs_type, typename out_type, spe_binary_op op, bool vector_scalar>
-void spe_binary(MEMREF_ARGDEF_STRIDEN(lhs_type, lhs, 1),
-                MEMREF_ARGDEF_STRIDEN(rhs_type, rhs, 1),
-                MEMREF_ARGDEF_STRIDEN(out_type, out, 1),
-                int64_t lhs_size, int64_t rhs_size, int64_t out_size);
-```
-
-### 参考实现
-
-```cpp
-for i in [0, out_size):
-    lhs_val = lhs_ptr[i]; rhs_val = rhs_ptr[i]      // vector_scalar=false 时
-    ADD: out_val = lhs+rhs; SUB: lhs-rhs; MUL: lhs*rhs; DIV: lhs/rhs
-    out_ptr[i] = out_val
-
-// vector_scalar=true 时（二元广播标量形式）：
-for i in [0, out_size):
-    lhs_val = lhs_size == 1 ? lhs_ptr[0] : lhs_ptr[i]
-    rhs_val = rhs_size == 1 ? rhs_ptr[0] : rhs_ptr[i]
-    out_ptr[i] = lhs_val op rhs_val
-```
-
-`op` 枚举：`ADD/SUB/MUL/DIV/MUL_ADD/POW/PReLU`。
-
-#### 标量广播规则（大小三元组与模板尾参）
-
-逐元素二元运算的任一操作数若为**广播标量**（完整形状的元素数为 1，即只为该操作数分配 1 个元素），必须生成向量与标量运算的内核调用。
-
-- **标量侧大小恒为 1**，不得使用向量侧宽度。
-- 模板尾参 `vector_scalar` 取 `true`，由 lowering 写入属性 `spe.vector_scalar`，代码生成器读取该属性，选择注册的 `<true>` 产物并渲染尾参。
-- 右侧标量使用 `(vector_size, 1, vector_size)`，左侧标量使用 `(1, vector_size, vector_size)`。
-  SUB/DIV 的左侧标量走内核的 fv/vf 形式。
-  ADD/MUL 的左侧标量由内核利用交换律**交换操作数后走 vf**（spe_binary.cc:299-308）。
-  两侧都是标量时（输出 1 个元素）退化为 `(1, 1, 1)`，与 vv 形式语义等价。
-  DIV 的数值差异 ≤1 ulp，因 `<true>` 的右侧标量走 `1/x` 后乘，vv 走 `vfdiv.vv` 精确除法。
-
-**越界原因**。`<false>`（vv）内核按元素逐段读取 RHS，RVV 汇编对 RHS 指针执行 `vle16.v`。
-若将 1 个元素（fp16 即 2 字节）的缓冲区交给 size=6 的 vv 调用，内核会读取 12 字节，**静默越界读取堆内存**。
-mnv3s_f16 的 SE 缩放链（`Add(x+3)`/`Div(/6)` 标量常量）曾因此将每 6 个通道中的 5 个缩放通道污染为 `clip(±inf)` 的 0/1，最终 softmax 输出虚假的主类别。
-
-**检查失败即报错**。是否广播**只按轴映射结构判定**，不根据大小三元组推断。
-`LinearPointwiseSuffix`（`src/paddle/cinn/hlir/spe/tile_access_lowering.cc`）逐轴检查向量后缀内该操作数是否有映射轴。
-只有**没有任何映射轴**时才是广播（`broadcast = vector_begin < rank && !has_mapped_axis`），大小随即取 1。
-后缀既含映射轴又含未映射轴时判为非线性，该轴留在迭代循环内，**不**并入向量段。缓冲区安全另由**逐块证明**保证。
-`NormalizePointwiseSpan` 的 `required_guard` 要求存储有效且包含**请求区间**，广播操作数的请求区间收缩为单点。
-绑定校验器须在冻结的分块网格上证明该条件（`VerifyPointwiseAccess` → `ProveBlockPredicate`，`src/paddle/cinn/hlir/spe/tile_invocation_binding.cc`），无法证明时在编译期报错。
-内核自身的 `SPE_ASSERT` 只检查三个大小彼此相等，看不到缓冲区实际大小，无法拦截此类缺陷。
-
-**符号长度下的有效性**。旧静态断言“元素数 == 1 或 ≥ vector_size”在长度变成符号量（分块窗口）后只能跳过，因而失效。
-轴映射判断和 `required_guard` 证明均基于结构，与长度是否为常量无关。
-因此 `lhs_size` / `rhs_size` / `out_size` 可为**逐块表达式**（`x86` 侧表现为共享的 `tile_scalar_*`）。
-契约不要求常量，只要求广播侧的值恰为字面量 1，非广播侧与 out_size 为同一个表达式。
-`test/spe/spe_eltwise_test.cc` 按此断言。
-
-**fp16 DIV 精度**。
-RVV 的 `<true>` DIV 遇到右侧标量时先计算 `rhs_val = 1/rhs_val`，再执行 `vfmul.vf`，多一次舍入，误差约 1 ulp。
-左侧标量使用 `vfrdiv.vf` 精确除法。
-hsigmoid 的 /6 属于前者，误差约 1 ulp（相对误差约 5e-4），远低于 f16 端到端容差，可以接受。
-标量（x86）实现使用 double 精确除法，两侧数值测试各按自身精度验证。
-
-### ir::Call
-
-- 旧公共 1D 二元调用有 12 个读参数（当前 lowering 使用 13 个读参数的 2D 接口）。
-  读写参数为 `read = [lhs, lhs_offset, lhs_bytes, rhs, rhs_offset, rhs_bytes, out, out_offset, out_bytes, lhs_size, rhs_size, out_size]`、`write = [out, out_offset]`，属性为 `{name_space=spekernel, dtype, semantic=op->name(),
-  vector_scalar}`（仅二元写入，0 = 向量×向量，1 = 任一侧广播标量）。
-- 代码生成只查注册表选择 `arch_space` 和模板，渲染 `reads`。尾参取自 `spe.vector_scalar`，缺省为 0。
-  ```cpp
-  // 向量 × 向量（三个 size 相等）
-  spe_binary<T, T, T, spe_binary_op::ADD, false>(lhs, lhs_offset, sizeof(T), rhs, rhs_offset, sizeof(T),
-                                                  out, out_offset, sizeof(T), size, size, size)
-  // 向量 × 标量（rhs 广播标量；lhs 标量时为 (1, size, size)）
-  spe_binary<T, T, T, spe_binary_op::ADD, true>(lhs, lhs_offset, sizeof(T), rhs, rhs_offset, sizeof(T),
-                                                 out, out_offset, sizeof(T), size, 1, size)
-  ```
-
----
-
-<a id="spe_cast"></a>
-## spe_cast（scalar / rvv）
-
-本节供查阅旧公共 ABI。当前 lowering 使用[扩展逐点 2D 接口](#pointwise-2d)。
-
-### 接口定义
-
-```cpp
-template <typename in_type, typename out_type>
-void spe_cast(MEMREF_ARGDEF_STRIDEN(in_type, in, 1),
-              MEMREF_ARGDEF_STRIDEN(out_type, out, 1),
-              int64_t size);
-```
-
-RVV 注册了 `uint8_t/int32_t/int64_t/float/_spe_fp16_` 之间的实际转换组合，没有显式实例的类型组合回退到标量。
-
-当前 `pd_op.cast` 使用 `spe_cast_2d<I,O>`，与一元运算共用完整矩形规范化逻辑，输入和输出各自使用独立字节行距。
-稠密缓冲区仍只需一次调用。通道间有空隙时折叠为行，非单位内部步幅转换为单列矩形。`module_init` 中的常量偏置 Cast 也走此路径。
-不再基于截断重建地址，也不采用旧 1D 步幅解释。参见[当前 ABI](#pointwise-2d)。
-
-组级融合时，Cast 使用 Identity 并行和临时缓冲区接口，可融合到生产者组（`gemm → cast` 中 Cast 是 GEMM 组内逐元素尾部，一次调用覆盖结果），也可与消费者同组（`cast → transpose` 中开头的 Cast 与 permute 同区域）。
-**mmt4d 输出直接写 f32** 可消除中间 f16 结果及末次舍入，但需要实例化 f32 输出的 mmt4d 汇编。
-第三方 RVV 实现围绕 f16 汇编代码块做显式特化，这项工作留待后续处理。
-
-<a id="spe_reduce_max_cn"></a>
-## spe_reduce_max_cn（第三方兼容实现，scalar / rvv）
-
-### 接口定义
-
-```cpp
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_max_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
-                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
-                       int64_t c, int64_t n, int64_t n_start, void *epilogue);
-```
-
-RVV 与标量目前均只保留 `EPILOGUE_TYPE_NONE` 的 float/fp16 实例。
-
-<a id="spe_reduce_avg_cn"></a>
-## spe_reduce_avg_cn（第三方兼容实现）
-
-### 接口定义
-
-```cpp
-// thirdparty/spine-kernel/src/scalar/spe_reduce_avg_cn.cc
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_avg_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type,  in,  2),
-                       MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
-                       int64_t c,         // 规约轴（spatial）
-                       int64_t n,         // 通道数
-                       int64_t n_start,   // 通道起始（当前恒 0）
-                       void* epilogue);
-```
-
-### 参考实现
-
-```cpp
-for ni in [0, n):
-    out_val = 0
-    for ci in [0, c):
-        out_val += in[ci*in_stride[0] + ni*in_stride[1]]
-    out_val /= c
-    if epilogue_type == MINMAXCLIP:
-        out_val = clamp(out_val, min_value, max_value)   // epilogue 为 null 时取类型极值
-    out[ni*out_stride[0]] = out_val
-```
-
-- `in_stride[0]` 为全通道空间步幅（字节），使相邻空间位置（相距 `full_c` 个通道）沿归约轴相加。
-  `n` 遍历通道轴，`in_stride[1] == sizeof(in_type)`、`out_stride[0] == sizeof(out_type)`。
-- `epilogue == nullptr` 时取 `numeric_limits<out_type>` 极值（安全）。
-
-第三方 `spekernel` 的同名归约保留原有方向、三个模板参数和 10 个读参数。
-NHWC GlobalAveragePool 使用下面的扩展 `_nc` 实现。
-
 <a id="spe_reduce_avg_nc-kernel-ext"></a>
-## 扩展归约（spekernel_ext，scalar / rvv）
+## 二维归约（spekernel，scalar / rvv）
 
 ### 接口和布局
 
@@ -1574,85 +1302,7 @@ Default 使用。详见[量化归约](../okf-helper/references/nn.md#quantized-a
 
 EmitC 按 `(spe.name_space, spe.func_name)` 选择注册项。扩展归约的模板由
 `spe.dtype`、`spe.out_dtype`（缺省等于前者）和 `spe.semantic`（映射为 `spe_reduce_op`）
-共同决定。扩展声明与第三方 `spe_reduce_{sum,avg,max}_{nc,cn}` 无同名冲突，统一登记在
-`kKernelDecls`。变更前生成的扩展归约调用需重新编译。
-
----
-
-<a id="spe_memcpy2d_quantize"></a>
-## spe_memcpy2d_quantize（scalar / rvv）
-
-保留的公共再量化 ABI 供旧调用方兼容使用。
-当前 `pd_op.requantize_linear` 生成扩展 `spe_requantize_2d` 调用，将显式 `DQ -> Q`（i8→f32→i8）合为一轮整数读写。
-若 f32 中间值作为图输出可被观察，则不合并。下文保留旧接口和算术依据，新接口沿用这些数值路径。
-
-### 接口定义
-
-```cpp
-// thirdparty/spine-kernel/src/scalar/spe_memcpy2d_quantize.cc
-template <typename in_type>
-void spe_memcpy2d_quantize(void* in, int64_t in_offset, int64_t in_stride_0,
-                           void* out, int64_t out_offset, int64_t out_stride_0,
-                           float in_scale, int32_t in_zero_point,
-                           float out_scale, int32_t out_zero_point,
-                           int64_t n, int64_t c);
-```
-
-- **偏移和步幅均以元素为单位**（`reinterpret_cast<in_type*>(in) + in_offset`、`input_ptr += in_stride_0`），与 `spe_memcpy2d<element_bytes>` 的字节单位不同。
-  这是本文件第 3 条全局约定的唯一例外。
-- 只实例化 `int8_t` / `uint8_t`，输入和输出同类型，模板只有一个参数。
-- `n` 行、每行 `c` 个元素；行跨步 `in_stride_0`/`out_stride_0` 是**元素**单位，`n == 1` 时只被
-  循环自增用一次，属惰性参数。`in_stride_0 >= c` 是合法输入：内核按行跨步推进，所以一个
-  `[rows, c]` 的二维区域可以一次搬完，不需要连续的 `rows*c` 元素。
-
-### 算术契约（**按实现分别陈述**）
-
-同名内核在两种实现上的 f32 表达式并不等价，差异在于减法和乘法的结合顺序。
-
-**① 标量实现**适用于无 RVV 的目标（即 x86 宿主构建），初始化和前向均走此路径。它合并零点，先截断再舍入。
-
-```cpp
-io_scale = in_scale / out_scale;                       // f32
-io_zp    = out_zero_point - in_zero_point * io_scale;  // f32
-v = static_cast<float>(x) * io_scale + io_zp;  clamp(v, -128, 127);  nearbyintf(v);
-```
-
-**② RVV 实现**适用于 K3。初始化阶段的架构为 `HostArch(arch_)`，保留 RVV，因此初始化与前向均走此路径。
-它包含两种算术实现。
-
-- `n/4 != 0` 的主体在 **fp16** 中执行 `vfmadd`（`merged_zp`/`scale_fp16`），相对误差约为 2⁻¹¹。
-- `n%4` 的尾部行（**`n ∈ {1,2,3}` 时只走此路径**）执行 `vwsub.vx(x - in_zp)`（i16 精确）→ `vfwcvt.f.x.v` → `vfmul.vf(scale)` → `vfadd.vf(out_zp)` → `vfncvt.x.f.w` → `vnclip`（移位 0，不参与舍入），即先减零点，再乘，最后加。
-
-`vfncvt.x.f.w` / `nearbyintf` 均使用**当前环境的 `frm`**。
-本仓库不修改它们，实际模式为 RNE，因此契约是依赖环境舍入模式（当前 RNE）。
-
-**算术路径由 `n` 决定，lowering 不能单方面选择**。`n >= 4` 时设备侧进入 fp16 主体。
-用 `numpy` 逐位复现（20000 组编码 × 全部 256 个 i8 取值，缩放因子 `2^U(-9,1)`、零点 `U{-128..127}`）时，f32 尾部与标量参考只差 15/5120000 个元素（max|Δ|=1），而 fp16 主体有 1.91% 元素偏差、max|Δ|=128（含 656/20000 组编码的 fp16 溢出）。
-将缩放因子收窄至 `2^U(-9,-6)` 后，fp16 主体仍有 2.11% 元素偏差。
-因此 `LowerRequantizeLinear` 只在**行步幅均匀**时将整块行折入 `n`。
-这是再量化边界在分段视图上避免逐像素调用的唯一途径，算术路径按上表随 `n` 选择。
-
-### 数值差异（替换显式 DQ/Q 时的实测）
-
-复现时旧组合为 `spe_dequantize`（整数精确减零点，再用 f32 乘 `in_scale`）加公共 `spe_quantize`（f32 路径，`scale = 1.0/out_scale`）。
-两个缩放因子各自按对数均匀分布 `2^U(-9,1)` 取值，两个零点各自服从 `U{-128..127}`。
-每组编码遍历全部 256 个 i8 取值。下表列出 20000 组编码中出现差异的组数。
-
-| 对比 | 差异组数 |
-| --- | --- |
-| 标量合并式与 RVV 尾部行 | 9 |
-| 标量合并式与旧 `DQ∘Q` 组合 | 9 |
-| RVV 尾部行与旧 `DQ∘Q` 组合 | 2 |
-
-**缩放因子很小**（≪1）时，设备侧与被替换的旧组合几乎一致，只差 `out_scale` 用除法还是乘倒数。x86 标量与两者都略有偏差。
-缩放因子量级接近 1 时排序会反转。
-现有测试夹具的编码（池化 `0.125/-11 → 0.09375/6`、二元乘法 `0.125/0 → 0.015625/0`）在三种表达式下对全部 256 个 i8 值均逐位一致。
-
-### ir::Call
-
-当前 `LowerRequantizeLinear` 在扩展命名空间生成 `spe_requantize_2d<I,O>`，使用字节偏移和行距，几何参数在编码之前。
-参见[当前 2D ABI](#pointwise-2d)。上述旧公共签名保留为算术和兼容性参考，旧函数指针不能绑定新模板。
-`FoldPointwiseRows` 保留 n/c，完整区域证明使用 `PointwiseCoveredBlock`，不再只用首行锚点。
+共同决定。主库声明随 `spe_kernel_decl.h` 一起分发。原先引用扩展符号的调用需重新编译。
 
 ---
 
@@ -1893,7 +1543,7 @@ EmitC 按现有 ABI 注册项生成调用，不重建布局或维度。
 其他区间采用 `spe_reduce_nc<T, T, op>`，尽可能使用映射后连续的输出向量，跨步视图则每次调用输出一个结果。
 选择器根据目标能力选择标量或 RVV 产物。区段的归约轴无法折叠时，Bufferization 须物化一个兼容视图。
 
-FP16 和 FP32 的 Sum/Mean 扩展实现保留 NaN 和有符号无穷，不隐式裁剪。RVV 以 FP32 累加，只转换一次到 FP16。
+FP16 和 FP32 的 Sum/Mean 归约实现保留 NaN 和有符号无穷，不隐式裁剪。RVV 以 FP32 累加，只转换一次到 FP16。
 极端的有限 FP32 值求和时，标量 double 累加器即使仍为有限值，RVV 也可能溢出。第三方内核保留按 dtype 边界裁剪的行为。
 
 运行时 `matmul_mmt4d` 保留浮点 AddBias 容器。可选偏置为逻辑 `[N]` 向量，特化前规范化为 FP32。

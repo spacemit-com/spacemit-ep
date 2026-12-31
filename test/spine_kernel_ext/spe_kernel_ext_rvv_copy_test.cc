@@ -25,6 +25,7 @@
 using mlir::speir::spekernel_ext::Panel;
 
 namespace {
+namespace sk = mlir::speir::spekernel;
 
 template <typename Fn> void LaunchAndSync(spert::Stream & stream, Fn fn) {
     ASSERT_TRUE(stream.valid());
@@ -68,14 +69,12 @@ void RunTileCopyCase(std::array<int64_t, 2> in_size,
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_tile_cpy_nc<T, 2>(
-            input_base, expected.data(), &pad, input_channels, output_channels, in_size, { row_stride, input_channels },
-            tile_start, tile_size);
+        sk::scalar::spe_tile_cpy_nc<T, 2>(input_base, expected.data(), &pad, input_channels, output_channels, in_size,
+                                          { row_stride, input_channels }, tile_start, tile_size);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<T, 2>(input_base, actual.data(), &pad, input_channels,
-                                                               output_channels, in_size, { row_stride, input_channels },
-                                                               tile_start, tile_size);
+        sk::rvv::spe_tile_cpy_nc<T, 2>(input_base, actual.data(), &pad, input_channels, output_channels, in_size,
+                                       { row_stride, input_channels }, tile_start, tile_size);
     });
     ExpectExact(expected, actual);
 }
@@ -103,14 +102,14 @@ void RunIm2colCase(std::array<int64_t, 2> in_size,
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc<T, kh, kw, sh, sw>(
-            input_base, expected.data(), in_size, { row_stride, input_channels }, o_start, o_size, pad_t, pad_l,
-            group_channels, input_channels, &pad_value);
+        sk::scalar::spe_im2col_2d_nc<T, kh, kw, sh, sw>(input_base, expected.data(), in_size,
+                                                        { row_stride, input_channels }, o_start, o_size, pad_t, pad_l,
+                                                        group_channels, input_channels, &pad_value);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<T, kh, kw, sh, sw>(
-            input_base, actual.data(), in_size, { row_stride, input_channels }, o_start, o_size, pad_t, pad_l,
-            group_channels, input_channels, &pad_value);
+        sk::rvv::spe_im2col_2d_nc<T, kh, kw, sh, sw>(input_base, actual.data(), in_size, { row_stride, input_channels },
+                                                     o_start, o_size, pad_t, pad_l, group_channels, input_channels,
+                                                     &pad_value);
     });
     ExpectExact(expected, actual);
 }
@@ -147,14 +146,14 @@ void RunCommonIm2colCase(std::array<int64_t, 2> in_size,
 
     spert::Stream stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc_common<T>(
-            input_base, expected.data(), in_size, { row_stride, input_channels }, o_start, o_size, kh, kw, sh, sw, dh,
-            dw, pad_t, pad_l, group_channels, input_channels, &pad_value);
+        sk::scalar::spe_im2col_2d_nc_common<T>(input_base, expected.data(), in_size, { row_stride, input_channels },
+                                               o_start, o_size, kh, kw, sh, sw, dh, dw, pad_t, pad_l, group_channels,
+                                               input_channels, &pad_value);
     });
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<T>(
-            input_base, actual.data(), in_size, { row_stride, input_channels }, o_start, o_size, kh, kw, sh, sw, dh, dw,
-            pad_t, pad_l, group_channels, input_channels, &pad_value);
+        sk::rvv::spe_im2col_2d_nc_common<T>(input_base, actual.data(), in_size, { row_stride, input_channels }, o_start,
+                                            o_size, kh, kw, sh, sw, dh, dw, pad_t, pad_l, group_channels,
+                                            input_channels, &pad_value);
     });
     ExpectExact(expected, actual);
 }
@@ -237,9 +236,9 @@ TEST(SpePackPadTest, DirectFeatureUsesExplicitPadForSpatialAndChannelTails) {
                                    static_cast<_spe_fp16_>(3.0f) };
     std::vector<_spe_fp16_> packed(3 * 16 * 8, static_cast<_spe_fp16_>(0.0f));
     _spe_fp16_              pad = static_cast<_spe_fp16_>(5.0f);
-    mlir::speir::spekernel_ext::scalar::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(
-        input.data(), Panel<_spe_fp16_, 16, 8>(packed.data()), { 1, 1 }, { 3, 3 }, { 0, 0 }, { 3, 1, 1 }, 1, 1, 3,
-        &pad);
+    sk::scalar::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(input.data(), Panel<_spe_fp16_, 16, 8>(packed.data()),
+                                                                 { 1, 1 }, { 3, 3 }, { 0, 0 }, { 3, 1, 1 }, 1, 1, 3,
+                                                                 &pad);
     for (int khi = 0; khi < 3; ++khi) {
         for (int mi = 0; mi < 16; ++mi) {
             for (int ki = 0; ki < 8; ++ki) {
@@ -264,9 +263,9 @@ TEST(SpePackPadTest, DirectFeatureUsesPackForInteriorAndRightTail) {
     }
 
     std::vector<_spe_fp16_> packed(2 * 16 * 8, static_cast<_spe_fp16_>(-1.0f));
-    mlir::speir::spekernel_ext::scalar::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(
-        input.data(), Panel<_spe_fp16_, 16, 8>(packed.data()), { 1, iw }, { ih_stride, iw_stride }, { 0, 2 },
-        { 1, 2, 1 }, 0, 0, ic, nullptr);
+    sk::scalar::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(input.data(), Panel<_spe_fp16_, 16, 8>(packed.data()),
+                                                                 { 1, iw }, { ih_stride, iw_stride }, { 0, 2 },
+                                                                 { 1, 2, 1 }, 0, 0, ic, nullptr);
 
     for (int64_t mci = 0; mci < 2; ++mci) {
         for (int64_t mi = 0; mi < 16; ++mi) {
@@ -326,7 +325,7 @@ void CheckDirectFeatureOnWorker(spert::Stream & stream, Pack pack, std::initiali
                     }
                 }
                 std::vector<T> actual(expected.size(), static_cast<T>(119.0f));
-                mlir::speir::spekernel_ext::scalar::spe_direct_conv2d_pack<Panel<T, mb, kb>>(
+                sk::scalar::spe_direct_conv2d_pack<Panel<T, mb, kb>>(
                     input.data(), Panel<T, mb, kb>(actual.data()), { ih, iw }, { h_pitch, w_pitch },
                     { 0, window.start_w }, { kh, mc, kc }, 1, 0, ic, pad_ptr);
                 ASSERT_EQ(actual, expected);
@@ -350,10 +349,9 @@ TEST(SpePackPadTest, RvvInt8DirectFeatureMatchesScalarOnWorker) {
     size_t        vlenb = 0;
     LaunchAndSync(stream, [&](spert::Context *) { vlenb = __riscv_vlenb(); });
     ASSERT_EQ(vlenb, 32u);
-    CheckDirectFeatureOnWorker<int8_t, 8, 8>(
-        stream, mlir::speir::spekernel_ext::rvv::spe_direct_conv2d_pack<Panel<int8_t, 8, 8>>, { 11, 32 });
-    CheckDirectFeatureOnWorker<int8_t, 16, 16>(
-        stream, mlir::speir::spekernel_ext::rvv::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>, { 17, 64 });
+    CheckDirectFeatureOnWorker<int8_t, 8, 8>(stream, sk::rvv::spe_direct_conv2d_pack<Panel<int8_t, 8, 8>>, { 11, 32 });
+    CheckDirectFeatureOnWorker<int8_t, 16, 16>(stream, sk::rvv::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>,
+                                               { 17, 64 });
 }
 
 #if defined(SPACEMIT_SPEKERNEL_TEST_IME2)
@@ -370,8 +368,8 @@ TEST(SpePackPadTest, Ime2DirectFeatureWideChannelPaddingMatchesScalarOnWorker) {
         GTEST_SKIP() << "Requires runtime IME2 and VLEN=128";
     }
     spert::Stream stream{ 1 };
-    CheckDirectFeatureOnWorker<_spe_fp16_, 16, 8>(
-        stream, mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>, { 64, 72, 128 });
+    CheckDirectFeatureOnWorker<_spe_fp16_, 16, 8>(stream, sk::ime2::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>,
+                                                  { 64, 72, 128 });
 }
 
 TEST(SpePackPadTest, Ime2Int8DirectFeatureM16K16MatchesScalarOnWorker) {
@@ -379,9 +377,8 @@ TEST(SpePackPadTest, Ime2Int8DirectFeatureM16K16MatchesScalarOnWorker) {
         GTEST_SKIP() << "Requires runtime IME2 and VLEN=128";
     }
     spert::Stream stream{ 1 };
-    CheckDirectFeatureOnWorker<int8_t, 16, 16>(
-        stream, mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>,
-        { 3, 16, 17, 64, 72, 128 });
+    CheckDirectFeatureOnWorker<int8_t, 16, 16>(stream, sk::ime2::spe_direct_conv2d_pack<Panel<int8_t, 16, 16>>,
+                                               { 3, 16, 17, 64, 72, 128 });
 }
 
 // Compact rows may be read across a row boundary only by invalid output
@@ -423,11 +420,11 @@ TEST(SpePackPadTest, Ime2CompactDirectRowsKeepValidOutputsIndependentOfGuard_Ful
                 mlir::speir::spekernel_ext::scalar::spe_direct_conv2d_pack_weight<Panel<_spe_fp16_, 32, 8>>(
                     weights.data(), Panel<_spe_fp16_, 32, 8>(packed_weights.data()), oc, ic, 3, 3, /*group=*/1, 0, 1,
                     nullptr);
-                mlir::speir::spekernel_ext::scalar::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(
+                sk::scalar::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(
                     input.data(), Panel<_spe_fp16_, 16, 8>(packed), { ih, iw }, { iw * ic, ic }, { 0, 0 },
                     { logical_rows + 1, 1, kc }, 1, 1, ic, nullptr);
-                std::vector<_spe_fp16_>                              expected(oh * width * oc), actual(expected.size());
-                mlir::speir::spekernel::spe_epilogue_params_t<float> epi{};
+                std::vector<_spe_fp16_>          expected(oh * width * oc), actual(expected.size());
+                sk::spe_epilogue_params_t<float> epi{};
                 epi.parameters.MinMaxClip.f_min_value = -65504.0f;
                 epi.parameters.MinMaxClip.f_max_value = 65504.0f;
                 const std::array<int64_t, 4> as{ 0, row_elements * 2, row_elements * 2, 16 * 8 * 2 };
@@ -439,17 +436,17 @@ TEST(SpePackPadTest, Ime2CompactDirectRowsKeepValidOutputsIndependentOfGuard_Ful
                 const auto                   run = [&](auto stride_tag, bool reference) {
                     constexpr int s = decltype(stride_tag)::value;
                     if (reference) {
-                        mlir::speir::spekernel::scalar::spe_direct_conv2d_v2<
-                                              Panel<const _spe_fp16_, 16, 8>, Panel<const _spe_fp16_, 32, 8>, Panel<_spe_fp16_, 1, 1>, 1,
-                                              3, 3, s, s, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                        sk::scalar::spe_direct_conv2d_v2<Panel<const _spe_fp16_, 16, 8>, Panel<const _spe_fp16_, 32, 8>,
+                                                                           Panel<_spe_fp16_, 1, 1>, 1, 3, 3, s, s, 1, 1,
+                                                                           EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
                             Panel<const _spe_fp16_, 16, 8>(packed), as,
                             Panel<const _spe_fp16_, 32, 8>(packed_weights.data()), bs,
                             Panel<_spe_fp16_, 1, 1>(expected.data()), os, 1, oh, width, oc, ic, 0, 0, &epi);
                     } else {
                         LaunchAndSync(stream, [&](spert::Context *) {
-                            mlir::speir::spekernel::ime2::spe_direct_conv2d_v2<
-                                                  Panel<const _spe_fp16_, 16, 8>, Panel<const _spe_fp16_, 32, 8>, Panel<_spe_fp16_, 1, 1>,
-                                                  1, 3, 3, s, s, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                            sk::ime2::spe_direct_conv2d_v2<Panel<const _spe_fp16_, 16, 8>,
+                                                                             Panel<const _spe_fp16_, 32, 8>, Panel<_spe_fp16_, 1, 1>, 1,
+                                                                             3, 3, s, s, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
                                 Panel<const _spe_fp16_, 16, 8>(packed), as,
                                 Panel<const _spe_fp16_, 32, 8>(packed_weights.data()), bs,
                                 Panel<_spe_fp16_, 1, 1>(actual.data()), os, 1, oh, width, oc, ic, 0, 0, &epi);
@@ -492,9 +489,9 @@ TEST(SpePackPadTest, Ime2DirectFeatureUsesPackSlideAndPack) {
     _spe_fp16_              pad = static_cast<_spe_fp16_>(7.0f);
     spert::Stream           stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(
-            input.data(), Panel<_spe_fp16_, 16, 8>(packed.data()), { 1, 20 }, { 60, 3 }, { 0, -2 }, { 1, 2, 1 }, 0, 0,
-            3, &pad);
+        sk::ime2::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(input.data(),
+                                                                   Panel<_spe_fp16_, 16, 8>(packed.data()), { 1, 20 },
+                                                                   { 60, 3 }, { 0, -2 }, { 1, 2, 1 }, 0, 0, 3, &pad);
     });
 
     for (int64_t mci = 0; mci < 2; ++mci) {
@@ -524,7 +521,7 @@ TEST(SpePackPadTest, Ime2DirectFeatureUsesPackForInteriorAndRightTail) {
     std::vector<_spe_fp16_> packed(2 * 16 * 8, static_cast<_spe_fp16_>(-1.0f));
     spert::Stream           stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::ime2::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(
+        sk::ime2::spe_direct_conv2d_pack<Panel<_spe_fp16_, 16, 8>>(
             input.data(), Panel<_spe_fp16_, 16, 8>(packed.data()), { 1, iw }, { iw * ic, ic }, { 0, 2 }, { 1, 2, 1 }, 0,
             0, ic, nullptr);
     });
@@ -545,8 +542,8 @@ TEST(SpePackPadTest, CommonIm2colUsesExplicitPadForBoundary) {
     std::vector<float> input{ 1.0f, 2.0f, 3.0f, 4.0f };
     std::vector<float> output(2 * 2, 0.0f);
     float              pad = 9.0f;
-    mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc_common<float>(
-        input.data(), output.data(), { 2, 2 }, { 2, 1 }, { 0, 0 }, { 1, 1 }, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, &pad);
+    sk::scalar::spe_im2col_2d_nc_common<float>(input.data(), output.data(), { 2, 2 }, { 2, 1 }, { 0, 0 }, { 1, 1 }, 2,
+                                               2, 1, 1, 1, 1, 1, 1, 1, 1, &pad);
     const std::vector<float> expected{ pad, pad, pad, 1.0f };
     ExpectExact(expected, output);
 }
@@ -576,17 +573,16 @@ TEST(SpePackPadTest, Im2colPreservesStridedChannelSections) {
             }
         }
         std::vector<T> actual(expected.size());
-        mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc<T, 3, 3, 1, 1>(
-            input.data() + 2, actual.data(), { 3, 3 }, { 12, 4 }, { 0, 0 }, { 3, 3 }, 1, 1, 2, 2, &pad);
+        sk::scalar::spe_im2col_2d_nc<T, 3, 3, 1, 1>(input.data() + 2, actual.data(), { 3, 3 }, { 12, 4 }, { 0, 0 },
+                                                    { 3, 3 }, 1, 1, 2, 2, &pad);
         ExpectExact(expected, actual);
-        mlir::speir::spekernel_ext::scalar::spe_im2col_2d_nc_common<T>(input.data() + 2, actual.data(), { 3, 3 },
-                                                                       { 12, 4 }, { 0, 0 }, { 3, 3 }, 3, 3, 1, 1, 1, 1,
-                                                                       1, 1, 2, 2, &pad);
+        sk::scalar::spe_im2col_2d_nc_common<T>(input.data() + 2, actual.data(), { 3, 3 }, { 12, 4 }, { 0, 0 }, { 3, 3 },
+                                               3, 3, 1, 1, 1, 1, 1, 1, 2, 2, &pad);
         ExpectExact(expected, actual);
         spert::Stream stream{ 1 };
         LaunchAndSync(stream, [&](spert::Context *) {
-            mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc<T, 3, 3, 1, 1>(
-                input.data() + 2, actual.data(), { 3, 3 }, { 12, 4 }, { 0, 0 }, { 3, 3 }, 1, 1, 2, 2, &pad);
+            sk::rvv::spe_im2col_2d_nc<T, 3, 3, 1, 1>(input.data() + 2, actual.data(), { 3, 3 }, { 12, 4 }, { 0, 0 },
+                                                     { 3, 3 }, 1, 1, 2, 2, &pad);
         });
         ExpectExact(expected, actual);
     };
@@ -811,9 +807,8 @@ TEST(SpeIm2col2dNcCommonRvvTest, DilatedTapsMatchNaiveReference) {
     std::vector<float> actual(expected.size(), 0.0f);
     spert::Stream      stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<float>(input.data(), actual.data(), { ih, iw },
-                                                                        { iw * ic, ic }, { 0, 0 }, o_size, kh, kw, 1, 1,
-                                                                        dh, dw, pad_t, pad_l, ic, ic, &pad);
+        sk::rvv::spe_im2col_2d_nc_common<float>(input.data(), actual.data(), { ih, iw }, { iw * ic, ic }, { 0, 0 },
+                                                o_size, kh, kw, 1, 1, dh, dw, pad_t, pad_l, ic, ic, &pad);
     });
     ExpectExact(expected, actual);
 }
@@ -825,8 +820,8 @@ TEST(SpeIm2col2dNcCommonRvvTest, NullPadFillsZeroAtBoundaries) {
     std::vector<float>       actual(4, -1.0f);
     spert::Stream            stream{ 1 };
     LaunchAndSync(stream, [&](spert::Context *) {
-        mlir::speir::spekernel_ext::rvv::spe_im2col_2d_nc_common<float>(
-            input.data(), actual.data(), { 2, 2 }, { 2, 1 }, { 0, 0 }, { 1, 1 }, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, nullptr);
+        sk::rvv::spe_im2col_2d_nc_common<float>(input.data(), actual.data(), { 2, 2 }, { 2, 1 }, { 0, 0 }, { 1, 1 }, 2,
+                                                2, 1, 1, 1, 1, 1, 1, 1, 1, nullptr);
     });
     ExpectExact(expected, actual);
 }

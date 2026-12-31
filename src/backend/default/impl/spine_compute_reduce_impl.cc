@@ -9,7 +9,7 @@
 
 namespace spacemit::operator_impl {
 namespace detail {
-namespace ext = mlir::speir::spekernel_ext;
+namespace sk = mlir::speir::spekernel;
 
 namespace {
 namespace artifacts = cinn::backends;
@@ -24,17 +24,17 @@ template <typename Kernel> Kernel BindReduce(artifacts::SpeKernelNs ns, Kernel s
 }
 
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
-#define SPINE_REDUCE_KERNEL(name, ...) &ext::scalar::name<__VA_ARGS__>, &ext::rvv::name<__VA_ARGS__>
+#define SPINE_REDUCE_KERNEL(name, ...) &sk::scalar::name<__VA_ARGS__>, &sk::rvv::name<__VA_ARGS__>
 #else
-#define SPINE_REDUCE_KERNEL(name, ...) &ext::scalar::name<__VA_ARGS__>
+#define SPINE_REDUCE_KERNEL(name, ...) &sk::scalar::name<__VA_ARGS__>
 #endif
 
 template <typename T> ReduceFunction SelectTypedReduce(uint64_t arch, DType type, ReduceOp op, ReduceLayout layout) {
     const int  dtype = static_cast<int>(type);
     const int  op_id = static_cast<int>(op);
     const bool rows  = layout == ReduceLayout::kNC;
-    const auto ns    = rows ? artifacts::SelectSpeReduceNcExtNs(arch, dtype, dtype, op_id) :
-                              artifacts::SelectSpeReduceCnExtNs(arch, dtype, dtype, op_id);
+    const auto ns    = rows ? artifacts::SelectSpeReduceNcNs(arch, dtype, dtype, op_id) :
+                              artifacts::SelectSpeReduceCnNs(arch, dtype, dtype, op_id);
     if (op == ReduceOp::ReduceSum) {
         return rows ? BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_nc, T, T, ReduceOp::ReduceSum)) :
                       BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_cn, T, T, ReduceOp::ReduceSum));
@@ -60,6 +60,25 @@ template <typename T> ReduceFunction SelectTypedReduce(uint64_t arch, DType type
     SPINE_THROW_INVALID_ARGUMENT("unsupported Default reduction op or dtype");
 }
 
+template <typename T> ReduceFunction SelectTypedExtrema(uint64_t arch, DType type, ReduceOp op) {
+    constexpr bool floating = std::is_same_v<T, float> || std::is_same_v<T, _spe_fp16_>;
+    const int      input    = static_cast<int>(type);
+    const int      output   = op == ReduceOp::ReduceMinMax ? input : static_cast<int>(DType::kInt64);
+    const auto     ns       = artifacts::SelectSpeReduceCnNs(arch, input, output, static_cast<int>(op));
+    if (op == ReduceOp::ArgMax) {
+        return BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_cn, T, int64_t, ReduceOp::ArgMax));
+    }
+    if (op == ReduceOp::ArgMin) {
+        return BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_cn, T, int64_t, ReduceOp::ArgMin));
+    }
+    if constexpr (floating) {
+        if (op == ReduceOp::ReduceMinMax) {
+            return BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_cn, T, T, ReduceOp::ReduceMinMax));
+        }
+    }
+    SPINE_THROW_INVALID_ARGUMENT("unsupported extrema operation");
+}
+
 template <typename T> QuantizedReduceFunction SelectQuantizedAvg(uint64_t arch, DType output, ReduceLayout layout) {
     const auto in    = static_cast<int>(DType::kInt8);
     const auto out   = static_cast<int>(output);
@@ -71,6 +90,19 @@ template <typename T> QuantizedReduceFunction SelectQuantizedAvg(uint64_t arch, 
                           SPINE_REDUCE_KERNEL(spe_reduce_quantize_cn, int8_t, T, ReduceOp::ReduceMean));
 }
 }  // namespace
+
+ReduceFunction SelectExtrema(uint64_t arch, DLDataType dtype, ReduceOp op) {
+    if (dtype == core::dtype::kFloat32) {
+        return SelectTypedExtrema<float>(arch, DType::kFloat32, op);
+    }
+    if (dtype == core::dtype::kFloat16) {
+        return SelectTypedExtrema<_spe_fp16_>(arch, DType::kFloat16, op);
+    }
+    if (dtype == core::dtype::kInt8) {
+        return SelectTypedExtrema<int8_t>(arch, DType::kInt8, op);
+    }
+    SPINE_THROW_INVALID_ARGUMENT("unsupported extrema dtype");
+}
 
 ReduceFunction SelectReduce(uint64_t arch, DLDataType dtype, ReduceOp op, ReduceLayout layout) {
     switch (core::DTypeKey(dtype)) {

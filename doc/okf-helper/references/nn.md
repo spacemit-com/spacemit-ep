@@ -1,6 +1,6 @@
 # 神经网络与扩展内核
 
-本页描述矩阵乘法以及卷积、池化等 `spekernel_ext` 计算内核。公共 `spekernel` memref 的偏移量和步长都以**字节**计，扩展计算内核的几何步长通常按元素计，不能混用。
+本页描述矩阵、卷积、池化等内核。主库计算使用 `spekernel`，EP 扩展使用 `spekernel_ext`。步长单位以各条目的约定为准。
 
 ### `spe_mmt4d`
 
@@ -406,7 +406,7 @@ scalar::spe_deform_im2col_pack_2d<Panel<float, 8, 8>>(x, delta, g, 0, 2, Panel<f
 ### `spe_im2col_2d_nc`
 
 - 状态（Status）：已列出的 RVV 几何/dtype 组合为 `stable`
-- 作用域（Scope）为 `spekernel_ext`。
+- 作用域（Scope）为 `spekernel`。
 - 证据：scalar 参考、RVV 特化和几何注册信息已交叉核对
 
 #### 架构（Arch）
@@ -500,7 +500,7 @@ scalar 参考语义、RVV 特化范围、填充行为和调度键已完成交叉
 ### `spe_im2col_2d_nc_common`
 
 - 状态（Status）：`stable`
-- 作用域（Scope）为 `spekernel_ext`。
+- 作用域（Scope）为 `spekernel`。
 - 已交叉核对 17 参数 ABI 注册、标量导出与选择器。
   rvv 实例与标量参考在 K3 上逐位一致（`spacemit_ep_test_spine_kernel_ext`，含膨胀、分组视图、填充和尾块），并在 QEMU 上对 419 万组几何配置做过逐位比对。
 
@@ -591,7 +591,7 @@ spe_im2col_2d_nc_common<float>(
 ### `spe_conv2d_dw_nc` / `spe_pool2d_avg_nc` / `spe_pool2d_max_nc`
 
 - 已列出的 scalar 参考实现和 RVV 特化状态（Status）为 `stable`（K3 实测行表单元测试 15/15、TileCompiler 端到端测试 31/31）。
-- 作用域（Scope）为 `spekernel_ext`。
+- 作用域（Scope）为 `spekernel`。
 - 已交叉核对行表 ABI 约定、三种暂存方式（DDR 整帧 / DDR 行缓冲 / TCM 直连）、膨胀率、平均池化计入或排除填充时的除数、RVV 内部和边界路径以及 artifact 注册。
 
 #### 模板参数（Template）
@@ -708,7 +708,7 @@ TileCompiler 的端到端测试（DDR 整帧、行缓冲和 TCM 直连三种暂�
 ### `spe_conv2d_gdw_nc` / `spe_conv2d_gdw_pack_weight`
 
 - 状态（Status）：已列出组合的 scalar 参考实现和 RVV 特化为 `stable`（K3 实测 `spacemit_ep_test_spine_kernel_ext` GDW 用例、TileCompiler AOT EPC 4/4 及 FastVLM 512 FP16 端到端验证通过）。
-- 作用域（Scope）：`spekernel_ext`。
+- 作用域（Scope）：`spekernel`。
 - 适用于 `group == C_in` 且 `C_out == C_in * mult`（`mult ∈ {2, 4}`，逻辑权重 `[C_in * mult, 1, KH, KW]`）的二维及升维一维分组 depthwise 卷积。
 
 #### 模板参数（Template）
@@ -963,9 +963,9 @@ RVV 向量化通道维度，稠密 tile 使内层循环无需边界判断。
 
 <a id="extension-reductions"></a>
 
-### 扩展归约
+### 二维归约
 
-`spekernel_ext::scalar` 和 `spekernel_ext::rvv` 共用一套接口。以下两种签名分别以普通归约和量化归约为例，操作类型通过 `mlir::speir::spekernel::spe_reduce_op` 模板参数指定。各输入、输出 memref 依次展开为基址、字节偏移和两个字节步长组成的数组引用。
+`spekernel::scalar` 和 `spekernel::rvv` 共用一套接口。以下两种签名分别以普通归约和量化归约为例，操作类型通过 `mlir::speir::spekernel::spe_reduce_op` 模板参数指定。各输入、输出 memref 依次展开为基址、字节偏移和两个字节步长组成的数组引用。
 
 ```cpp
 template <typename in_type, typename out_type, mlir::speir::spekernel::spe_reduce_op op>
@@ -1002,14 +1002,14 @@ RVV 的 F16/F32 Sum 和 Mean 在 NC 沿输出方向分片，双链累加并预�
 
 ```cpp
 float x[]{1, 2, 3, 10, 20, 30}, columns[3], rows[2];
-namespace ref = mlir::speir::spekernel_ext::scalar;
+namespace ref = mlir::speir::spekernel::scalar;
 using mlir::speir::spekernel::spe_reduce_op;
 ref::spe_reduce_nc<float, float, spe_reduce_op::ReduceSum>(x, 0, {12, 4}, columns, 0, {4, 4}, 3, 2);
 ref::spe_reduce_cn<float, float, spe_reduce_op::ReduceSum>(x, 0, {12, 4}, rows, 0, {4, 4}, 2, 3);
 // columns = {11,22,33}, rows = {6,60}.
 ```
 
-`spe_kernel_ext.h` 直接提供函数模板声明。`spe_kernel_ext_common_inner.h` 保存实现间共享的类型清单、布局规则与实例化。`src/{scalar,rvv}/spe_reduce.cc` 与 `spe_reduce_quantize.cc` 实现计算。`spe_kernel_artifacts.cc` 在选择 ISA 前检查 dtype 与 `op` 组合。测试见 `spe_kernel_ext_reduce_test.cc`、`spe_reduce_quantize_test.cc` 和 `spine_kernel_artifacts_test.cc`。
+主库在 `inc/spe_kernel_decl.h` 声明函数模板，在 `src/spe_reduce_common.h` 定义共享逻辑。`src/{scalar,rvv}/spe_reduce.cc` 与 `spe_reduce_quantize.cc` 实现计算。`spe_kernel_artifacts.cc` 在选择 ISA 前检查 dtype 与 `op` 组合。测试见 `spe_kernel_ext_reduce_test.cc`、`spe_reduce_quantize_test.cc` 和 `spine_kernel_artifacts_test.cc`。
 
 ### `spe_mv_v2`
 
@@ -1066,7 +1066,7 @@ Scalar 直接以 INT64 累加。RVV 和 IME 每段最多计算 65536 个 K 元�
 ### `spe_tile_cpy_nc`
 
 - 二维 float/fp16 组合的状态（Status）为 `stable`。
-- 作用域（Scope）为 `spekernel_ext`。
+- 作用域（Scope）为 `spekernel`。
 - 已交叉核对边界复制、填充、二维实现和目标组合。
 
 #### 架构（Arch）
@@ -1135,10 +1135,10 @@ spe_tile_cpy_nc<float, 2>(
 
 ### `spe_layernorm_nc`
 
-浮点实现采用 `spe_kernel_ext_common_inner.h` 中定义的编译期归一化策略。详见[共享实现](normalization.md)。
+浮点实现采用主库 `src/spe_norm_common.h` 中定义的编译期归一化策略。详见[共享实现](normalization.md)。
 - 状态（Status）：`stable`
-- 作用域（Scope）为 `spekernel_ext`。
-- 证据：`inc/spe_kernel_ext.h` 声明、`src/scalar/spe_norm_nc.cc` 与 `src/rvv/spe_norm_nc.cc` 实现、
+- 作用域（Scope）为 `spekernel`。
+- 证据：`inc/spe_kernel_decl.h` 声明、`src/scalar/spe_norm_nc.cc` 与 `src/rvv/spe_norm_nc.cc` 实现、
   `spe_kernel_artifacts.cc` 对 `float` / `_spe_fp16_` 两个实参在 scalar 与 rvv 两个命名空间下的注册一致
 - 语义分类：nn
 
@@ -1186,9 +1186,9 @@ RVV 使用有序向量归约，scalar 的累加顺序不同，不承诺逐位相
 #### 示例
 ```cpp
 // channels-last [1,197,768] axis=2：rows = 197，row_pitch = 768*sizeof(T)，chan_stride = sizeof(T)
-spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 768 * 4, 4, g, 0, b, 0, y, 0, 768 * 4, 4, 197, 768, 1e-6f, nullptr);
+spekernel::rvv::spe_layernorm_nc<float>(x, 0, 768 * 4, 4, g, 0, b, 0, y, 0, 768 * 4, 4, 197, 768, 1e-6f, nullptr);
 // channels-first [1,768,197] axis=1：rows = 197，row_pitch = sizeof(T)，chan_stride = 197*sizeof(T)
-spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 4, 197 * 4, g, 0, b, 0, y, 0, 4, 197 * 4, 197, 768, 1e-6f, nullptr);
+spekernel::rvv::spe_layernorm_nc<float>(x, 0, 4, 197 * 4, g, 0, b, 0, y, 0, 4, 197 * 4, 197, 768, 1e-6f, nullptr);
 ```
 
 #### 性能说明
@@ -1200,11 +1200,11 @@ spekernel_ext::rvv::spe_layernorm_nc<float>(x, 0, 4, 197 * 4, g, 0, b, 0, y, 0, 
 - `in` 与 `out` 不得部分重叠（写回会覆盖尚未读到的行数据）。
 
 #### 证据
-- 声明（`inc/spe_kernel_ext.h`）、实现（scalar / rvv）、注册（`spe_kernel_artifacts.cc`）三者已交叉核对。
+- 声明（`inc/spe_kernel_decl.h`）、实现（scalar / rvv）、注册（`spe_kernel_artifacts.cc`）三者已交叉核对。
 
 ## spe_direct_conv2d_pack
 
-**作用域**为 `spekernel_ext`，**状态**为 `stable`。选择特化实例时，必须满足下表中的目标能力和向量寄存器宽度要求。
+**作用域**为 `spekernel`，**状态**为 `stable`。选择特化实例时，必须满足下表中的目标能力和向量寄存器宽度要求。
 
 | 元素类型 | MB × KB | 可用实现 |
 | --- | --- | --- |
@@ -1231,10 +1231,10 @@ void spe_direct_conv2d_pack(const typename Dst::raw_elem_t *data_im, Dst data_co
 
 <a id="qdq-extension-kernels"></a>
 
-### QDQ 扩展内核
+### QDQ 内核
 
 - 下列显式 scalar 组合状态为 `stable`。其声明、实现和 artifact 选择器一致，主机端的接口约定测试覆盖算术运算和内存布局。此处不给出 RVV 性能结论。
-- 作用域为 `spekernel_ext`，命名空间为 `mlir::speir::spekernel_ext::scalar`。
+- 列参数准备和 MV 由 `spekernel_ext` 提供，归约、池化和逐通道卷积由 `spekernel` 提供。
 - 激活和权重采用有符号 i8，缩放系数为 f32，显式指定零点。量化时，**先**将归一化实数值舍入到最近整数，等距取偶数，再加输出零点，最后饱和到 i8。
   因此不得将奇数零点折叠进舍入表达式。调用方使用默认的就近舍入浮点环境。
 
@@ -1338,7 +1338,7 @@ spe_reduce_quantize_nc<int8_t, OutputType, mlir::speir::spekernel::spe_reduce_op
     c, n, input_scale, input_zero_point, output_scale, output_zero_point);
 ```
 
-- 两种布局和归约转换规则见[扩展归约](#extension-reductions)。窗口池化保留独立的行表 ABI。
+- 两种布局和归约转换规则见[二维归约](#extension-reductions)。窗口池化保留独立的行表 ABI。
 - 池化准备阶段计算 `scale=(input_scale/divisor)/output_scale` 和 `colsum=valid_count*input_zero_point`。
   归约输出为浮点数时省略除以输出缩放系数的步骤。
   内层循环对原始编码求和，再应用 `(sum-colsum)*scale`，按最近整数舍入且等距取偶数，加上输出零点，最后饱和。
@@ -1353,7 +1353,7 @@ spe_reduce_quantize_nc<int8_t, OutputType, mlir::speir::spekernel::spe_reduce_op
 - MaxPool 复用 `spe_pool2d_max_nc<int8_t,NB,...,NONE>`，支持上文列出的相同几何配置和 NB 取值。
   它保留整数编码、跳过填充，全填充窗口输出 -128。任何编码变换都由编译器单独安排，没有独立的 MaxPool 量化 ABI。
   scalar 和 RVV 均导出 NB32/NB128 与 2x2/s2、3x3/s1、3x3/s2、5x5/s1、5x5/s2、7x7/s2（膨胀率 1）及 3x3/s1/膨胀率 2 的组合。
-  RVV 可用时，`SelectSpePool2dMaxNcV2Ns` 仅对这十四种组合选择 RVV，其他请求保留扩展 scalar 回退路径。
+  RVV 可用时，`SelectSpePool2dMaxNcV2Ns` 仅对这十四种组合选择 RVV，其他请求保留主库 scalar 回退路径。
   RVV 路径复用内部和边界循环，使用有符号 i8 M1 比较和运行时通道 VL。步长仍以元素计，仅写入有效通道。不做浮点转换或缩放系数、零点运算。
 - `SelectSpePool2dAvgQuantizeNcV2Ns` 选择行表平均池化实现。
   `SelectSpeReduceQuantizeNcNs` 按目标、dtype 组合和 `spe_reduce_op` 选择 NC 归约。
@@ -1446,7 +1446,7 @@ N 不满时，使用跨步字节向量加载，只读取有效行列，再通过
   HP 运算遵循已有的半精度内核约定，不要求与普通 F32 REQUANT 逐位一致。scalar HP 在偏置缺失时使用半精度零。
   若用整数零，主机的半精度包装类型会提升为整数，导致普通和原地加法的 HP 后处理均丢失偏置的小数部分。主机 scalar 路径用 F32 对半精度参数做乘法和加法。
   原生 RISC-V 半精度标量和 IME2 则在整数转换前，分别将缩放后的累加值和加偏置的结果舍入到半精度。
-- 扩展 scalar 和 RVV 逐通道卷积为 NB16/32/64/128、3x3/s1,s2、5x5/s1,s2、7x7/s1、3x3/s1/d2 提供 i8 REQUANT。
+- 主库 scalar 和 RVV 逐通道卷积为 NB16/32/64/128、3x3/s1,s2、5x5/s1,s2、7x7/s1、3x3/s1/d2 提供 i8 REQUANT。
   单个通道块的打包权重为 `[KH,KW,NB]`，要求 `0 < cin <= NB`。
   无效图像采样点使用传入的逐通道 i8 特征零点填充向量，填充指针为空时贡献整数零。
   RVV 对每段通道只加载一次通道缩放系数、列和与 f32 偏置，再在多个空间输出间复用。
@@ -1471,8 +1471,8 @@ N 不满时，使用跨步字节向量加载，只读取有效行列，再通过
 
 ## spe_softmax_nc / spe_softmax_cn
 
-`spekernel_ext::scalar` 和 `spekernel_ext::rvv` 命名空间均为 `float` 和 `_spe_fp16_` 提供这两个内核。
-Default 和 TileCompiler 对两种布局都使用 `SelectSpeSoftmaxExtNs(target, dtype)`。
+`spekernel::scalar` 和 `spekernel::rvv` 命名空间均为 `float` 和 `_spe_fp16_` 提供这两个内核。
+Softmax 使用 `SelectSpeSoftmaxNcNs` 和 `SelectSpeSoftmaxCnNs`。LogSoftmax 有独立的扩展选择器。
 选择器要求 FP16 或 FP32，在目标与编译包都支持 RVV 时选择 RVV。
 
 两种扩展布局均遵循 [Reduce 约定](#extension-reductions)。N 是归约轴，C 是独立分布的个数，输出与输入同形。
@@ -1503,7 +1503,7 @@ NC 预留 `c*(n+1)`，CN 预留 `n+8`。RVV FP16 CN 用最后八个位置批量�
 例如，两行三列的 FP32 tile 可以沿任一方向归一化。输出的每一行都有一个额外的填充元素。
 
 ```cpp
-namespace ref = mlir::speir::spekernel_ext::scalar;
+namespace ref = mlir::speir::spekernel::scalar;
 float x[]{1, 2, 3, 10, 20, 30}, y[8], scratch[11];
 ref::spe_softmax_nc<float>(x, 0, {12,4}, y, 0, {16,4}, 3, 2, scratch);
 ref::spe_softmax_cn<float>(x, 0, {12,4}, y, 0, {16,4}, 2, 3, scratch);
@@ -1517,8 +1517,7 @@ ref::spe_softmax_cn<float>(x, 0, {12,4}, y, 0, {16,4}, 2, 3, scratch);
   列范围取决于每列 `(n+1)*sizeof(float)` 的开销和线程本地共享容量。空间足够时借用对齐的共享内存，同时保留至少容纳一列的外部工作区作为回退。
   CN 在各行间复用 `n+8` 个 float 元素。
 
-若使用旧版 `spekernel_ext` 的 Softmax 或 LogSoftmax ABI，须重新构建扩展并重新导出 EPC 包。
-独立的公共 `spekernel` Softmax 仍接收标量行距，保留原始布局名称。相应调用须保留在各自作用域内。
+旧版 Softmax 的布局名称和步长签名均已变化。升级 core 后须重新导出 EPC 包。
 
 ### spe_direct_conv2d_pack_weight
 
@@ -1794,8 +1793,8 @@ DDR 回退路径保留独立保护区。新增的运行时打包 A 缓存仅用�
 ## spe_poolnd_max_nc / spe_poolnd_avg_nc / spe_poolnd_avg_quantize_nc
 
 - 状态为 `experimental`。已有 scalar/RVV 声明、显式实例和 artifact 选择器。硬件验证另行报告，交叉编译成功不能视为硬件验证通过。
-- 作用域为 `spekernel_ext`，语义分类为池化中的逐通道归约。
-- 架构命名空间为 `mlir::speir::spekernel_ext::{scalar,rvv}`。RVV 要求支持 RV64 向量执行，半精度实例还要求支持 FP16 向量。无 IME 要求。
+- 作用域为 `spekernel`，语义分类为池化中的逐通道归约。
+- 架构命名空间为 `mlir::speir::spekernel::{scalar,rvv}`。RVV 要求支持 RV64 向量执行，半精度实例还要求支持 FP16 向量。无 IME 要求。
 - 唯一的模板参数为 `T`。
   最大池化导出 `float`、`_spe_fp16_`、`int8_t`，平均池化导出 `float`、`_spe_fp16_`，量化平均池化导出 `int8_t`。
   秩、窗口几何参数和 NB 均不作为模板参数。
@@ -1878,78 +1877,16 @@ RVV 以动态 VL 对通道向量化，处理尾部时不会越界读取。此处
 NWC/NHWC/NDHWC 签名、显式 scalar/RVV 实例、元素步长、全局与视图几何配置以及后端边界见[完整的 Resize 约定](resize.md)。
 Default 支持 1D/2D/3D，TileCompiler 仅对 `pd_op.resize2d` 执行 lowering。
 
-### `spe_reduce`
+### 单行归约与索引
 
-- 所列实例已经源码核对，状态为 `stable`。设备执行证据另计。
-- 作用域为 `spekernel`，语义分类为 nn。
-- 通过 `get_spe_reduce_function(arch, Tin, Tout, op)` 选择 scalar 或 RVV。
-- 本条目涉及的实例包括 ReduceMean/ReduceSum/ReduceMax/ReduceMinMax 的 F32/F16 同类型输入输出，以及 ArgMax/ArgMin 的 F32/F16/I8 输入和 I64 输出。
-  不能据此推断还有其他实例集合。
-
-```cpp
-template <typename in_type, typename out_type, spe_reduce_op op>
-void spe_reduce(void *in, int64_t in_offset, int64_t in_stride_0,
-                void *out, int64_t out_offset, int64_t out_stride_0,
-                int64_t in_size);
-```
-
-偏移量和步长均以**字节**计，但此接口仅支持连续向量，即 `in_stride_0=sizeof(Tin)`、`out_stride_0=sizeof(Tout)`。
-若逻辑轴不是最后一轴，须在调用前收集数据。计数必须为正。除 ReduceMinMax 按最小值、最大值的顺序写入两个连续值外，其他操作只写一个输出元素。
-存储须自然对齐且彼此分离。内核不持有临时缓冲区或数据存储。
-
-Arg 返回首个极值的索引。若需最后一个极值索引，可反向收集逻辑元素，并用精确的整数元数据运算 `count-1-index` 映射返回的 I64 索引。
-现有 F16 RVV Arg 路径使用有限的极值初值。为正确处理无穷值和极值并列情况，Default 选择其 scalar 实例。
-通用 F16 RVV Mean 在除法前会先生成半精度和，即使最终平均值可表示也可能溢出，因此 Default 不将该组合用于通用 Mean。
-下述扩展 Avg NC 保持宽精度累加直至最终转换。
-
-```cpp
-int64_t index;
-auto argmax = get_spe_reduce_function(arch, typeid(float), typeid(int64_t), spe_reduce_op::ArgMax);
-argmax(contiguous_input, 0, sizeof(float), &index, 0, sizeof(index), count);
-```
-
-DynamicQuantizeLinear 先对物理连续区段调用 MinMax，再用标量合并各段统计结果。
-MinMax 无法校验所有元素是否有限，NaN 的处理可能随位置和架构变化。调用方仍须保证输入为有限值。源码注册信息无法证明吞吐量。
-
-### `spe_reduce_sum_cn`
-
-- F32/F16 MINMAXCLIP 实例的状态为 `stable`，硬件另行验证。
-- 作用域为 `spekernel`，语义分类为 nn。
-- 公共架构选择器当前返回已有的 scalar 实现。
-
-```cpp
-template <typename in_type, typename out_type, size_t epilogue_type>
-void spe_reduce_sum_cn(void *in, int64_t in_offset,
-                      const std::array<int64_t, 2> &in_stride,
-                      void *out, int64_t out_offset,
-                      const std::array<int64_t, 2> &out_stride,
-                      int64_t c, int64_t n, int64_t n_start, void *epilogue);
-```
-
-相关注册组合为输入输出同为 F32 或 F16，且后处理为 `EPILOGUE_TYPE_MINMAXCLIP`。
-输入为 `[c,n]`，沿第一维归约，得到含 `n` 个输出的连续向量。
-输入行距可包含间隙，`in_stride[1]=sizeof(T)` 且 `out_stride[0]=sizeof(T)`。两个计数均为正。
-`n_start` 不会移动已定位的指针。偏移量和步长按字节计，存储自然对齐，输入输出无别名，无需临时缓冲区。scalar 求和以双精度累加，只转换一次。
-
-后处理指针为空时，使用 dtype 的有限值上下界限幅。
-若要保留无穷值，须提供 `spe_epilogue_params_t<float>`，将 MinMaxClip 上下界设为 `-infinity,+infinity`。
-公共 CN 的参数顺序 `[reduced,surviving]` 与扩展 Avg/Max NC 的物理布局 `[n,c]` 一致，尽管名称顺序相反。
-未核实精确声明前，不要互换它们的参数名。
-
-```cpp
-spe_epilogue_params_t<float> bounds{};
-bounds.parameters.MinMaxClip.f_min_value = -std::numeric_limits<float>::infinity();
-bounds.parameters.MinMaxClip.f_max_value = std::numeric_limits<float>::infinity();
-auto sum = get_spe_reduce_sum_cn_function(arch, typeid(float), typeid(float), EPILOGUE_TYPE_MINMAXCLIP);
-sum(input, 0, {row_pitch_bytes, sizeof(float)}, output, 0,
-    {sizeof(float), sizeof(float)}, reduction_rows, channels, 0, &bounds);
-```
-
-已交叉核对声明、实现和选择器。Default 原生归约调用方未引入新的内核 ABI 或实例。
+连续行上的求和、极值和索引使用 [spe_reduce_cn](../../../thirdparty/spine-kernel/doc/operators/reduce.md)。
+独立结果数为 `c`，行宽为 `n`。ArgMax 和 ArgMin 每行写一个 INT64 首次索引，选择最后一次命中时由 EP 反转输入并映射回原坐标。
+DynamicQuantizeLinear 为每个连续区段调用一次 ReduceMinMax，输出步长为 `{2*sizeof(T), sizeof(T)}`。
+线程间汇总及量化编码仍由 EP 负责。
 
 ### Dense K-Blocking and Split-K Kernels {#dense-k-blocking-and-split-k-kernels}
 
-- 所列实例状态（Status）为 `stable`；作用域（Scope）为 `spekernel_ext`。
+- 计算在 `spekernel`，运行时工厂和类型适配保留在 `spekernel_ext`。详见[分片接口](../../../thirdparty/spine-kernel/doc/operators/kchunk.md)。
 - 选择器：`SelectSpeMmt4dKChunkAccNs`、`SelectSpeDirectConv2dKChunkAccNs`、`SelectSpeDenseEpilogueFinalizeNs`、`SelectSpeIm2colPackKSlice2dNs`、`SelectSpeIm2colPackKSlice3dNs`；运行时工厂：`get_spe_mmt4d_kchunk_acc_function`、`get_spe_direct_conv2d_kchunk_acc_function`、`get_spe_dense_epilogue_finalize_function`、`get_spe_im2col_pack_kslice_2d_function`、`get_spe_im2col_pack_kslice_3d_function`（与选择器共享同一份实例清单）。
 
 #### 架构（Arch）
@@ -1962,7 +1899,7 @@ sum(input, 0, {row_pitch_bytes, sizeof(float)}, output, 0,
 #### 接口与约定（API）
 
 - 内部内核均采用 `PackedPtr` / `ConstPackedPtr` 强类型视图与**已定位基址**（无地址 `offset` 参数），所有步长以**字节**计。DirectConv2D 的 `feature_stride` 为 `{h_stride, mc_stride, kc_stride}` 三元组。
-- `spe_mmt4d_kchunk_acc` 与 `spe_direct_conv2d_kchunk_acc` 仅做 `kc` 个 K/IC 块的纯累加（`init_zero=true` 清零，`false` 续加），不施加任何后处理。
+- `spe_mmt4d_kchunk_acc` 和 `spe_direct_conv2d_kchunk_acc` 接收逻辑长度 `k`，分别为当前分片的有效元素数和每组有效输入通道数。内部执行 `ceil(k/KB)` 个完整块，尾块由调用方填充。首片传 `init_zero=true`，后续片传 `false`。单独的 `spe_flash_pv_acc` 仍接收块数 `kc`。
 - `spe_dense_epilogue_finalize` 跨 `split_count >= 1` 个间距为 `split_stride` 字节的只读部分和归约并单次执行尾处理，入参显式接收 `(out_rhs, out_rhs_stride)`（`ConstPackedPtr`）和 `(out, out_stride)`（`PackedPtr`）：
   - 与主线 `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2` 保持一致，不依赖 `InplaceADD` 标志；当 `out_rhs.data() != nullptr` 时，在对应常规后处理上从 `out_rhs`（按 `out_rhs_stride` 字节步长）读取残差并写回 `out`（按 `out_stride`），同时支持原地（`out_rhs == out && out_rhs_stride == out_stride`）与非原地独立步长残差视图；非残差调用传入 `nullptr` / `{0, 0}`。
   - 严格裁剪至 Default 生产所需掩码集合：

@@ -21,6 +21,7 @@
 #include "paddle/cinn/hlir/spe/tile_op_strategy.h"
 #include "paddle/cinn/hlir/spe/tile_tensor_view.h"
 #include "paddle/cinn/ir/ir.h"
+#include "paddle/cinn/ir/utils/ir_compare.h"
 #include "paddle/cinn/ir/utils/ir_nodes_collector.h"
 #include "paddle/cinn/lang/placeholder.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
@@ -267,6 +268,70 @@ TEST(TileOpStrategyDispatch, FloatingGeluRequestsStandardPrecision) {
         ASSERT_NE(config, nullptr);
         EXPECT_EQ(config->name, "spe_unary_config");
         EXPECT_EQ(std::get<int>(config->attrs.at("spe.precision_mode")), 0);
+    }
+}
+
+TEST(TileOpStrategyDispatch, PerAxisQdqUsesOneCoreRowPerEncoding) {
+    auto *       ctx = EnsureOperatorDialect();
+    const auto   f32 = pir::Float32Type::get(ctx);
+    const auto   i8  = pir::Int8Type::get(ctx);
+    pir::Program program(ctx);
+    for (int64_t axis : { 0, 1 }) {
+        const int64_t count = axis == 0 ? 2 : 4;
+        for (bool quantize : { true, false }) {
+            SCOPED_TRACE(::testing::Message() << axis << "/" << quantize);
+            auto *     block = program.block();
+            const auto x     = block->AddArg(MakeDenseType(ctx, quantize ? pir::Type(f32) : pir::Type(i8), { 2, 4 }));
+            const auto scale = block->AddArg(MakeDenseType(ctx, f32, { count }));
+            const auto zp    = block->AddArg(MakeDenseType(ctx, i8, { count }));
+            auto       op    = CreateRegisteredOp(ctx, quantize ? "pd_op.quantize_linear" : "pd_op.dequantize_linear",
+                                                  {
+                                             x, scale, zp
+            },
+                                                  { { "axis", pir::Int64Attribute::get(ctx, axis) } },
+                                                  { MakeDenseType(ctx, quantize ? pir::Type(i8) : pir::Type(f32), { 2, 4 }) });
+            framework::OpTileAccess access;
+            access.tensor_reads.push_back(MakeIdentityAccess(0, 2));
+            for (uint32_t slot : { 1u, 2u }) {
+                auto param          = MakeIdentityAccess(slot, 1);
+                param.input_axes[0] = { framework::AxisAccessKind::kMapped, axis, 1, 0, 1, 1 };
+                access.tensor_reads.push_back(param);
+            }
+            auto input  = quantize ? cinn::common::Float(32) : cinn::common::Int(8);
+            auto output = quantize ? cinn::common::Int(8) : cinn::common::Float(32);
+            auto inv    = spe::MakeOpTileInvocation(
+                op.op, { size_t{ 0 }, size_t{ 1 }, size_t{ 2 } },
+                { MakeStorageView("x", { 2, 4 }, input), MakeStorageView("s", { count }, cinn::common::Float(32)),
+                     MakeStorageView("z", { count }, cinn::common::Int(8)) },
+                { MakeTileOutput("y", { 2, 4 }, output) }, access);
+            spe::VerifyInvocationCoverage(&inv, {}, {});
+            const auto body = spe::LowerOp(inv, MakeLoweringContext());
+            const auto calls =
+                ir::ir_utils::CollectIRNodes(body, [](const ir::Expr * e) { return e->As<ir::Call>() != nullptr; });
+            ASSERT_EQ(calls.size(), 1u);
+            const auto * call = calls.begin()->As<ir::Call>();
+            EXPECT_EQ(call->name, quantize ? "spe_quantize_2d" : "spe_dequantize_2d");
+            EXPECT_EQ(std::get<std::string>(call->attrs.at("spe.name_space")), "spekernel");
+            ASSERT_EQ(call->read_args.size(), 10u);
+            const auto &  args = call->read_args;
+            const int64_t cols = axis == 0 ? 4 : 1;
+            EXPECT_EQ(args[6].as_int64(), 1);
+            EXPECT_EQ(args[7].as_int64(), cols);
+            EXPECT_EQ(args[2].as_int64(), cols * input.bytes());
+            EXPECT_EQ(args[5].as_int64(), cols * output.bytes());
+            const auto * s    = args[8].As<ir::Load>();
+            const auto * cast = args[9].As<ir::Cast>();
+            ASSERT_NE(s, nullptr);
+            ASSERT_NE(cast, nullptr);
+            const auto * z = cast->v().As<ir::Load>();
+            ASSERT_NE(z, nullptr);
+            EXPECT_EQ(s->name(), "s");
+            EXPECT_EQ(z->name(), "z");
+            ASSERT_EQ(s->indices.size(), 1u);
+            ASSERT_EQ(z->indices.size(), 1u);
+            EXPECT_FALSE(s->indices[0].As<ir::IntImm>());
+            EXPECT_TRUE(ir::ir_utils::IRCompare(s->indices[0], z->indices[0]));
+        }
     }
 }
 

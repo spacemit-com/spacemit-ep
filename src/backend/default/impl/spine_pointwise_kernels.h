@@ -12,12 +12,12 @@ class OperatorItem;
 namespace spacemit::operator_impl::detail {
 namespace ext              = mlir::speir::spekernel_ext;
 namespace sk               = mlir::speir::spekernel;
-using Unary2DFunction      = decltype(&ext::scalar::spe_unary_2d<float, float, sk::spe_unary_op::Relu>);
-using UnaryInt8_2DFunction = decltype(&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, sk::spe_unary_op::Relu>);
-using Binary2DFunction     = decltype(&ext::scalar::spe_binary_2d<float, float, float, sk::spe_binary_op::ADD>);
+using Unary2DFunction      = decltype(&sk::scalar::spe_unary_2d<float, float, sk::spe_unary_op::Relu>);
+using UnaryInt8_2DFunction = decltype(&sk::scalar::spe_unary_2d_quantize<int8_t, int8_t, sk::spe_unary_op::Relu>);
+using Binary2DFunction     = decltype(&sk::scalar::spe_binary_2d<float, float, float, sk::spe_binary_op::ADD>);
 using BinaryInt8_2DFunction =
-    decltype(&ext::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, sk::spe_binary_op::ADD>);
-using Cast2DFunction = decltype(&ext::scalar::spe_cast_2d<float, _spe_fp16_>);
+    decltype(&sk::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, sk::spe_binary_op::ADD>);
+using Cast2DFunction = decltype(&sk::scalar::spe_cast_2d<float, _spe_fp16_>);
 using Clip2DFunction =
     void (*)(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, int64_t, const void *, const void *);
 using LogicalUnary2DFunction  = decltype(&ext::scalar::spe_logical_unary_2d<ext::spe_logical_op::Not>);
@@ -25,8 +25,8 @@ using LogicalBinary2DFunction = decltype(&ext::scalar::spe_logical_binary_2d<ext
 using BitwiseUnary2DFunction  = decltype(&ext::scalar::spe_bitwise_unary_2d<int32_t, ext::spe_bitwise_op::Not>);
 using BitwiseBinary2DFunction = decltype(&ext::scalar::spe_bitwise_binary_2d<int32_t, ext::spe_bitwise_op::And>);
 using Nary2DFunction          = decltype(&ext::scalar::spe_nary_2d<float, sk::spe_nary_op::Sum>);
-using Quantize2DFunction      = decltype(&ext::scalar::spe_quantize_2d<float, int8_t>);
-using Dequantize2DFunction    = decltype(&ext::scalar::spe_dequantize_2d<int8_t, float>);
+using Quantize2DFunction      = decltype(&sk::scalar::spe_quantize_2d<float, int8_t>);
+using Dequantize2DFunction    = decltype(&sk::scalar::spe_dequantize_2d<int8_t, float>);
 
 sk::spe_binary_op BinaryOperation(std::string_view kind);
 sk::spe_nary_op   NaryOperation(std::string_view kind);

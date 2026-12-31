@@ -38,18 +38,18 @@ void Col2im(benchmark::State & state, int64_t c, bool streaming) {
     constexpr int64_t  H = 8, W = 8, TAPS = KH * KW, OH = (H - 1) * SH + KH, OW = (W - 1) * SW + KW;
     std::vector<T>     col(H * W * TAPS * c, static_cast<T>(0.125f));
     std::vector<float> acc(OH * OW * c, 0.0f), ref = acc;
-    ext::scalar::spe_col2im_2d_nc<T, float, KH, KW, SH, SW>(col.data(), ref.data(), { H, W }, { 0, 0 }, { H, W },
-                                                            { W * TAPS * c, TAPS * c, c }, 0, TAPS, { 0, 0 },
-                                                            { OH, OW }, { OW * c, c }, c, 0, 0);
+    mlir::speir::spekernel::scalar::spe_col2im_2d_nc<T, float, KH, KW, SH, SW>(
+        col.data(), ref.data(), { H, W }, { 0, 0 }, { H, W }, { W * TAPS * c, TAPS * c, c }, 0, TAPS, { 0, 0 },
+        { OH, OW }, { OW * c, c }, c, 0, 0);
     auto run = [&]() {
         for (int64_t t = 0; t < TAPS; t += streaming ? 1 : TAPS) {
             const int64_t count = streaming ? 1 : TAPS;
             if constexpr (RVV) {
-                ext::rvv::spe_col2im_2d_nc<T, float, KH, KW, SH, SW>(col.data() + t * c, acc.data(), { H, W }, { 0, 0 },
-                                                                     { H, W }, { W * TAPS * c, TAPS * c, c }, t, count,
-                                                                     { 0, 0 }, { OH, OW }, { OW * c, c }, c, 0, 0);
+                mlir::speir::spekernel::rvv::spe_col2im_2d_nc<T, float, KH, KW, SH, SW>(
+                    col.data() + t * c, acc.data(), { H, W }, { 0, 0 }, { H, W }, { W * TAPS * c, TAPS * c, c }, t,
+                    count, { 0, 0 }, { OH, OW }, { OW * c, c }, c, 0, 0);
             } else {
-                ext::scalar::spe_col2im_2d_nc<T, float, KH, KW, SH, SW>(
+                mlir::speir::spekernel::scalar::spe_col2im_2d_nc<T, float, KH, KW, SH, SW>(
                     col.data() + t * c, acc.data(), { H, W }, { 0, 0 }, { H, W }, { W * TAPS * c, TAPS * c, c }, t,
                     count, { 0, 0 }, { OH, OW }, { OW * c, c }, c, 0, 0);
             }
@@ -128,15 +128,15 @@ template <typename T, bool RVV> void LhsPack(benchmark::State & state, int64_t c
 template <typename T, bool RVV> void Finalize(benchmark::State & state, int64_t c) {
     std::vector<float> acc(64 * c, 0.5f), bias(c, 0.25f);
     std::vector<T>     out(64 * c), ref = out;
-    ext::scalar::spe_conv2d_transpose_finalize<T>(acc.data(), bias.data(), ref.data(), { 8, 8 }, { 8 * c, c },
-                                                  { 8 * c, c }, c, -2.0f, 2.0f);
+    mlir::speir::spekernel::scalar::spe_conv2d_transpose_finalize<T>(acc.data(), bias.data(), ref.data(), { 8, 8 },
+                                                                     { 8 * c, c }, { 8 * c, c }, c, -2.0f, 2.0f);
     auto run = [&]() {
         if constexpr (RVV) {
-            ext::rvv::spe_conv2d_transpose_finalize<T>(acc.data(), bias.data(), out.data(), { 8, 8 }, { 8 * c, c },
-                                                       { 8 * c, c }, c, -2.0f, 2.0f);
+            mlir::speir::spekernel::rvv::spe_conv2d_transpose_finalize<T>(acc.data(), bias.data(), out.data(), { 8, 8 },
+                                                                          { 8 * c, c }, { 8 * c, c }, c, -2.0f, 2.0f);
         } else {
-            ext::scalar::spe_conv2d_transpose_finalize<T>(acc.data(), bias.data(), out.data(), { 8, 8 }, { 8 * c, c },
-                                                          { 8 * c, c }, c, -2.0f, 2.0f);
+            mlir::speir::spekernel::scalar::spe_conv2d_transpose_finalize<T>(
+                acc.data(), bias.data(), out.data(), { 8, 8 }, { 8 * c, c }, { 8 * c, c }, c, -2.0f, 2.0f);
         }
     };
     run();

@@ -8,6 +8,7 @@
 
 namespace spacemit::operator_impl {
 namespace {
+namespace sk        = mlir::speir::spekernel;
 namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
 
@@ -16,18 +17,18 @@ template <typename T> constexpr int DwEpilogue() {
 }
 
 template <typename T>
-using DwKernel = decltype(&ext::scalar::spe_conv2d_dw_nc<T, 32, 3, 3, 1, 1, 1, 1, DwEpilogue<T>()>);
+using DwKernel = decltype(&sk::scalar::spe_conv2d_dw_nc<T, 32, 3, 3, 1, 1, 1, 1, DwEpilogue<T>()>);
 
-template <typename T> using DwCommonKernel = decltype(&ext::scalar::spe_conv2d_dw_nc_common<T, 32, DwEpilogue<T>()>);
+template <typename T> using DwCommonKernel = decltype(&sk::scalar::spe_conv2d_dw_nc_common<T, 32, DwEpilogue<T>()>);
 
 template <typename T, int NB> DwCommonKernel<T> DwCommonArtifact(artifacts::SpeKernelArch arch) {
 #ifdef __riscv_v
     if (arch == artifacts::SpeKernelArch::kRvv) {
-        return ext::rvv::spe_conv2d_dw_nc_common<T, NB, DwEpilogue<T>()>;
+        return sk::rvv::spe_conv2d_dw_nc_common<T, NB, DwEpilogue<T>()>;
     }
 #endif
     SPINE_EXPECT(arch == artifacts::SpeKernelArch::kScalar, "depthwise common artifact unavailable");
-    return ext::scalar::spe_conv2d_dw_nc_common<T, NB, DwEpilogue<T>()>;
+    return sk::scalar::spe_conv2d_dw_nc_common<T, NB, DwEpilogue<T>()>;
 }
 
 template <typename T> DwCommonKernel<T> SelectDwCommon(artifacts::SpeKernelArch arch, int64_t nb) {
@@ -48,11 +49,11 @@ template <typename T> DwCommonKernel<T> SelectDwCommon(artifacts::SpeKernelArch 
 template <typename T, int NB, int K, int S, int Dil> DwKernel<T> DwArtifact(artifacts::SpeKernelArch arch) {
 #ifdef __riscv_v
     if (arch == artifacts::SpeKernelArch::kRvv) {
-        return ext::rvv::spe_conv2d_dw_nc<T, NB, K, K, S, S, Dil, Dil, DwEpilogue<T>()>;
+        return sk::rvv::spe_conv2d_dw_nc<T, NB, K, K, S, S, Dil, Dil, DwEpilogue<T>()>;
     }
 #endif
     SPINE_EXPECT(arch == artifacts::SpeKernelArch::kScalar, "depthwise artifact unavailable");
-    return ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, S, S, Dil, Dil, DwEpilogue<T>()>;
+    return sk::scalar::spe_conv2d_dw_nc<T, NB, K, K, S, S, Dil, Dil, DwEpilogue<T>()>;
 }
 
 template <typename T, int NB> DwKernel<T> SelectDw(artifacts::SpeKernelArch arch, const ConvKernelConfig & config) {

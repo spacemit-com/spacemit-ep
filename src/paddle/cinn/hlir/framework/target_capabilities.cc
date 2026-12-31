@@ -158,7 +158,7 @@ int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reducti
     PADDLE_ENFORCE_EQ(reduction_extent > 0 && columns > 0, true,
                       ::common::errors::InvalidArgument("softmax requires positive static extents"));
     const int64_t float_capacity = caps.PerCoreTcmBytes() / sizeof(float);
-    const int64_t column_elements = mlir::speir::spekernel_ext::SoftmaxWorkspaceElements(true, 1, reduction_extent);
+    const int64_t column_elements = mlir::speir::spekernel::SoftmaxWorkspaceElements(true, 1, reduction_extent);
     PADDLE_ENFORCE_LE(column_elements, float_capacity,
                       ::common::errors::ResourceExhausted("one softmax column exceeds TCM capacity"));
     return std::min(columns, float_capacity / column_elements);
@@ -461,7 +461,7 @@ InnerTile DecideSEWeightTile(const TargetCapabilities & caps, ::pir::Type featur
     if (quantized) {
         SelectSpeReduceQuantizeNcNs(target, feature, compute, mean);
     } else {
-        SelectSpeReduceNcExtNs(target, feature, compute, mean);
+        SelectSpeReduceNcNs(target, feature, compute, mean);
     }
     const ::pir::Type compute_dtype =
         quantized ? ::pir::Type(::pir::Float16Type::get(feature_dtype.ir_context())) : feature_dtype;

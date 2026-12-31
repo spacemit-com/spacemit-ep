@@ -49,7 +49,7 @@ Default 从不启用 SpineGraphTransformer。规范 PIR 使用 `axis` 和布尔�
 `eltwise.cc` 中的 `LowerMean` 先证明整个归约区间物理连续，再将其展平为一次内核归约。
 `AcceptsSectionStorage` 在确定 Split/Concat 区段别名前应用相同条件。
 带行距且未通过检查的归约区间由已有的 Bufferization 流程物化副本。
-连续的尾部归约在 `[c,n]` 上选用 `spekernel_ext::spe_reduce_cn<T,T,op>`（`ReduceMean`/`ReduceSum`）。
+连续的尾部归约在 `[c,n]` 上选用 `spekernel::spe_reduce_cn<T,T,op>`（`ReduceMean`/`ReduceSum`）。
 其他归约在 `[n,c]` 上选用 `spe_reduce_nc<T,T,op>`，映射后的输出末轴物理连续时批量处理，跨步视图则逐元素循环。
 两种布局都先传输出数量 `c`，再传归约长度 `n`。输入输出的字节偏移和行距取自绑定的存储视图。
 多轴归约只累加一次，中间不做 FP16 舍入，无须分配暂存空间。
@@ -151,11 +151,11 @@ Copy、Cast 和 Requantize 保留输入轴和各自独立的 lowering。
 
 | pd_op | 判断方式 | 内核调用序列 |
 |---|---|---|
-| `pd_op.tanh` / `sigmoid` / `relu` / `exp` / `swish` / `hard_sigmoid` / `hard_swish` / `gelu` / `abs` / `erf` / `sqrt` / `log` / `neg` / `softplus` / `sin` / `cos` | `FindPointwise` | `spekernel_ext::spe_unary_2d` |
+| `pd_op.tanh` / `sigmoid` / `relu` / `exp` / `swish` / `hard_sigmoid` / `hard_swish` / `gelu` / `abs` / `erf` / `sqrt` / `log` / `neg` / `softplus` / `sin` / `cos` | `FindPointwise` | `spekernel::spe_unary_2d` |
 | `pd_op.clip` | `FindPointwise`、dtype 和编码 | 非编码形式（全部 11 种数值类型，含 FP16 / FP32）统一走 `spe_clip_2d`，编码形式走 `spe_unary_2d_quantize` |
 | `pd_op.logical_*` / `pd_op.bitwise_*` | `FindPointwise`、数据输入数 | 各自的 `spe_{logical,bitwise}_{unary,binary}_2d` |
-| `pd_op.cast` | `op->name()` | `spekernel_ext::spe_cast_2d` |
-| `pd_op.add` / `subtract` / `multiply` / `divide` / `pow` / `prelu` | `FindPointwise` | `spekernel_ext::spe_binary_2d` |
+| `pd_op.cast` | `op->name()` | `spekernel::spe_cast_2d` |
+| `pd_op.add` / `subtract` / `multiply` / `divide` / `pow` / `prelu` | `FindPointwise` | `spekernel::spe_binary_2d` |
 | `pd_op.conv2d_transpose_mmt4d` | `dyn_cast<Conv2dTransposeMmt4dOp>` | `spe_pack_v2` → `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2` → `spe_col2im_2d_nc[_common]` → `spe_conv2d_transpose_finalize` |
 | `pd_op.conv2d_transpose_mmt4d_pack_weight` | `dyn_cast<Conv2dTransposeMmt4dPackWeightOp>` | `spe_conv2d_transpose_mmt4d_pack_weight`（模块初始化） |
 | `pd_op.conv2d_im2col_mmt4d` | `dyn_cast<Conv2dIm2colMmt4dOp>` | `spe_im2col_2d_nc` → `spe_pack_v2` → `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2` |
@@ -170,11 +170,11 @@ Copy、Cast 和 Requantize 保留输入轴和各自独立的 lowering。
 | `pd_op.conv2d_direct_pack_weight` | `dyn_cast<Conv2dDirectPackWeightOp>` | `spe_direct_conv2d_pack_weight` |
 | `pd_op.pool2d_avg`（窗口） | `dyn_cast<Pool2DAvgOp>` | 直接构造输入行表 → `spe_pool2d_avg_nc` |
 | `pd_op.pool2d_max`（窗口） | `dyn_cast<Pool2DMaxOp>` | 直接构造输入行表 → `spe_pool2d_max_nc` |
-| `pd_op.poolnd_global_avg` | `dyn_cast<PoolNdGlobalAvgOp>` | `spekernel_ext::spe_reduce_nc<..., ReduceMean>`（浮点 NHWC） |
-| `pd_op.poolnd_global_max` | `dyn_cast<PoolNdGlobalMaxOp>` | `spekernel_ext::spe_reduce_nc<..., ReduceMax>`（NHWC） |
+| `pd_op.poolnd_global_avg` | `dyn_cast<PoolNdGlobalAvgOp>` | `spekernel::spe_reduce_nc<..., ReduceMean>`（浮点 NHWC） |
+| `pd_op.poolnd_global_max` | `dyn_cast<PoolNdGlobalMaxOp>` | `spekernel::spe_reduce_nc<..., ReduceMax>`（NHWC） |
 | `pd_op.se_module` | `dyn_cast<SEModuleOp>` | 扩展 GAP → `spe_mv_v2` → Activation0 → `spe_mv_v2` → Activation1 → 分块调用 `spe_binary_2d(MUL)` |
 | `pd_op.matmul_mmt4d_pack_weight` | `dyn_cast<MatmulMmt4dPackWeightOp>` | `spe_pack_v2` |
-| `pd_op.layer_norm` | `op->name()` | `spekernel_ext::spe_layernorm_nc` / `spe_layernorm_quantize_nc`（按各工作线程负责的完整归约行调用，见 [layer_norm 一节](#pd_oplayer_norm)） |
+| `pd_op.layer_norm` | `op->name()` | `spekernel::spe_layernorm_nc` / `spe_layernorm_quantize_nc`（按各工作线程负责的完整归约行调用，见 [layer_norm 一节](#pd_oplayer_norm)） |
 | `pd_op.gather` | `op->name()` | 原生逻辑标量或多维索引，边界输入的 SPMD 映射和 spe_gather 跨步输出复制 |
 | `pd_op.matmul_mmt4d_constant` | `dyn_cast<MatmulMmt4dConstantOp>` | `spe_pack_v2`(A) → `spe_mmt4d_v2` / `spe_mmt4d_quantize_v2`（右操作数由 `module_init` 预打包） |
 | `pd_op.matmul_mmt4d_constant_with_binary` | `dyn_cast<MatmulMmt4dConstantWithBinaryOp>` | `spe_pack_v2`(A) → `spe_mmt4d_add_v2` / `spe_mmt4d_add_quantize_v2`（带独立只读残差） |
@@ -682,7 +682,7 @@ output Wp   [nc, kh, kw, m, nb]                      packed 布局（nc = ceil(i
 
 ### 执行策略
 
-- `PrepackHoist` 将其提升到 `pd_op.module_init`，`LowerConv2dGdwPackWeight` 装配 7 个运行时参数 `[W, Wp, ic, kh, kw, nb, mult]` 调用 `spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<T>`（1D 权重以 `kh = 1` 处理）。
+- `PrepackHoist` 将其提升到 `pd_op.module_init`，`LowerConv2dGdwPackWeight` 装配 7 个运行时参数 `[W, Wp, ic, kh, kw, nb, mult]` 调用 `spekernel::scalar::spe_conv2d_gdw_pack_weight<T>`（1D 权重以 `kh = 1` 处理）。
 
 ---
 
@@ -866,7 +866,7 @@ block = {nb}（DecideInnerTileNC 产出，仅通道分块，无 mb）
 
 全局池化归约整个空间平面（`spatial = H*W`），逐通道输出。
 全局池化与 SE 共用 `MakePoolReduction`，分别按输入、输出类型计算字节步幅。
-NHWC 走 `spekernel_ext::spe_reduce_nc<in, out, op>`（`ReduceMean`/`ReduceMax`），NCHW 走 `_cn` 尾轴版本。
+NHWC 走 `spekernel::spe_reduce_nc<in, out, op>`（`ReduceMean`/`ReduceMax`），NCHW 走 `_cn` 尾轴版本。
 量化平均池化按同一布局选择 `spe_reduce_quantize_{nc,cn}<int8_t, out, ReduceMean>`，在 `c, n` 之后传入四个编码标量。
 H/W 是归约轴，SPMD 读取完整长度，从不分块。通道轴按 `nb` 分块，也可由 SPMD 切分。
 
@@ -884,7 +884,7 @@ for n in [0, n_ext):
     ch_global = channel_origin + ch_start
     in_offset  = X.storage.ByteOffset({n_global, 0, 0, ch_global})
     out_offset = Y.storage.ByteOffset({n_global, 0, 0, ch_global})
-    spekernel_ext::spe_reduce_nc<in, out, spe_reduce_op::ReduceMean>(
+    spekernel::spe_reduce_nc<in, out, spe_reduce_op::ReduceMean>(
         X, in_offset, {X.stride_w*elem, elem}, Y, out_offset, {elem, elem},
         c=c_count, n=spatial) -> Y
     # max 使用相同 runtime 参数，模板参数改为 spe_reduce_op::ReduceMax
@@ -892,8 +892,8 @@ for n in [0, n_ext):
 
 - NHWC 的 `in_stride[0]` 表示相邻空间位置的字节距离，`in_stride[1]` 为单个通道的元素宽度。
   NCHW 的 `in_stride[0]` 是输入通道间距，`in_stride[1]` 为单个空间元素的宽度。
-- 平均和最大池化的扩展内核均无后处理。
-  lowering 显式写入 `spe.name_space=spekernel_ext` 和 `spe.semantic`（`pd_op.mean` / `pd_op.max`），EmitC 据此生成 `spe_reduce_op` 模板实参。
+- 平均和最大池化的归约内核均无后处理。
+  lowering 显式写入 `spe.name_space=spekernel` 和 `spe.semantic`（`pd_op.mean` / `pd_op.max`），EmitC 据此生成 `spe_reduce_op` 模板实参。
 - 归约轴（H/W）在 `spine_op_lowering_impl` 的隔离视图中按 `out==1 && in>1` 标记为 `kReduce`，完整读取，SPMD 不切分。
   `spatial = H*W` 取归约轴输入长度的乘积。
 
@@ -934,7 +934,7 @@ lowering 校验 dtype、group=1、两个逻辑块数和完整内部布局，再�
 浮点 SE 以输出 dtype 保存 `[B,C]` 注意力。
 GAP 使用 `[C]` 工作空间，FC1/Activation0 使用 `[c0]`，FC2/Activation1 直接写入持久注意力行。
 全连接层权重和偏置从已有的 DDR 操作数流式读取。
-GAP 使用 `spekernel_ext::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>`，传入 `c=C`、`n=H*W` 和输入字节步幅 `{X.stride_w*elem, elem}`。
+GAP 使用 `spekernel::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>`，传入 `c=C`、`n=H*W` 和输入字节步幅 `{X.stride_w*elem, elem}`。
 
 Multiply 根据输出迭代区间推导逻辑点，按门控访问映射特征，分别使用各视图的 `ByteOffset`。
 注意力字节偏移为 `((global_batch - worker_batch_begin)*C + global_channel)*elem`，通道长度取输出窗口的实际长度。
@@ -974,10 +974,10 @@ fp16 `spe_mv_v2<Panel<const T, 1, 1>, Panel<const T, nb, kb, perm_inner>, T, epi
 前向执行直接使用已准备的操作数，无须偏置暂存区或运行时类型转换。MV 以 f32 累加、fp16 存储，两个选定激活也存储 fp16。
 匹配到的 SE 内部 QDQ 有意不回放。
 
-GAP 通过 `spekernel_ext::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>` 按行归约。
-四个编码参数依次为特征缩放因子、特征零点、`1.f` 和 `0`。两个一元激活均使用 `spekernel_ext::spe_unary_2d`。
+GAP 通过 `spekernel::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>` 按行归约。
+四个编码参数依次为特征缩放因子、特征零点、`1.f` 和 `0`。两个一元激活均使用 `spekernel::spe_unary_2d`。
 准备阶段的门控量化使用 `spe_quantize_2d<_spe_fp16_,int8_t>` 和 f32 缩放因子，随后用 `spe_binary_2d_quantize` 执行 Multiply。
-这些扩展内核保留对应公共标量和 RVV 的算术规则。共用 2D 规范化合并仿射空间行，不将依赖批次的注意力纳入混合广播折叠。
+这些调用遵循主库标量和 RVV 的算术规则。共用 2D 规范化合并仿射空间行，不将依赖批次的注意力纳入混合广播折叠。
 每个工作线程准备时使用 `2*(C+c0)` 字节的工作空间和 `B*C` 字节的持久门控存储。
 准备后 fp16 工作空间可复用，i8 门控在内层循环期间保持存活。分块坐标映射和尾部裁剪不变。
 
@@ -1034,7 +1034,7 @@ Clip 配置显式携带最小值、最大值的标量 IR 表达式。
 运行时张量边界在自身视图的元素偏移处用 `Load` 读取，PIR Full 字面量边界使用带类型的标量属性，缺省边界使用无穷值。
 代码生成直接使用这些值，不附加隐式 `[0]`。
 
-- `LowerElementwise` 为量化一元算子传入 `precision_mode = 1`，浮点一元算子传入 `0`，详见 [SPE 内核说明](spe_kernel.md#spe_unary)。
+- `LowerElementwise` 为量化一元算子传入 `precision_mode = 1`，浮点一元算子传入 `0`，详见 [SPE 内核说明](spe_kernel.md#pointwise-2d)。
 - 量化 `sigmoid` 使用 `spe_unary_2d_quantize`，由内核根据向量长度与列数选择查表或算术实现。浮点 `sigmoid` 仍传空配置。
 - `hard_sigmoid`：将 PIR `slope/offset` 写入 `parameters.HardSigmoid.alpha/beta`。
 - `hard_swish` 显式写入固定的 `parameters.HardSigmoid={1/6, 0.5}`。
@@ -1048,7 +1048,7 @@ Clip 配置显式携带最小值、最大值的标量 IR 表达式。
 
 ## pd_op.cast（一元 dtype 转换）
 
-Cast 使用 `MakePointwise2DLoopNest` 和 `spekernel_ext::spe_cast_2d<in_type,out_type>`，传入独立的字节行距、行数和列数（8 个读参数）。
+Cast 使用 `MakePointwise2DLoopNest` 和 `spekernel::spe_cast_2d<in_type,out_type>`，传入独立的字节行距、行数和列数（8 个读参数）。
 常量 `module_init` 准备也采用相同的 lowering，不引入打包或暂存。
 
 ### 显式 Quantize/Dequantize 边界
@@ -1061,12 +1061,12 @@ Cast 使用 `MakePointwise2DLoopNest` 和 `spekernel_ext::spe_cast_2d<in_type,ou
 DQ 输入 i8 或常量 i32，输出 f32。需要 f16 结果时保留已有的 DQ-f32 后接 Cast 的准备流程。
 逐张量分类要求显式量化类型且 count=1。
 
-静态逐轴编码继续使用旧的公共 Q/DQ 边界 ABI，量化轴保留在连续向量区段之外。每次迭代按该轴的全局坐标加载缩放因子和零点。
+静态逐轴编码调用同一组十参数二维 Q/DQ 接口，每次只处理一行，编码轴保留在连续区段之外。每次迭代按该轴的全局坐标加载缩放因子和零点。
 若量化轴是最内轴，每次调用只处理一个元素。QDQ SPMD 接口读取完整参数向量，仅依据数据推导输出形状，避免将通道编码误作无关的末轴广播。
 `axis` 和注册构造器的 `quant_axis` 遵循同一规则，包括负轴。
 
 `pd_op.requantize_linear` 是实际 DQ → Q 对的融合形式，有五个操作数（整数张量、输入缩放因子、输入零点、输出缩放因子和输出零点），无属性。
-每个可折叠行块生成一次 `spekernel_ext::spe_requantize_2d<int8_t,int8_t>` 调用，12 个读参数为 `in, in_byte_offset, in_byte_pitch, out, out_byte_offset,
+每个可折叠行块生成一次 `spekernel::spe_requantize_2d<int8_t,int8_t>` 调用，12 个读参数为 `in, in_byte_offset, in_byte_pitch, out, out_byte_offset,
 out_byte_pitch, rows, cols, in_scale, in_zp, out_scale, out_zp`。
 `FoldPointwiseRows` 依据布局合并行，保留输入和输出各自的字节行距。RVV 有符号 INT8 再量化使用与 Default 单行调用一致的 FP16 融合乘加。
 `PointwiseCoveredBlock` 恢复整个折叠区域用于校验，`CopyRegion` 也遵循相同的全区域规则。
@@ -1092,13 +1092,13 @@ semantic → spe_binary_op 枚举：add→ADD, subtract→SUB, multiply→MUL, d
 轴角色分析、SPMD 映射和暂存预算沿用已有二元广播规则。PRelu 保留两个浮点操作数及显式 Q/DQ 边界，编译器不融合其量化编码。
 库另通过 `spe_binary_2d_quantize` 提供标量和 RVV 的 int8 PReLU。
 
-`precision="int8"` 时，二元 lowering 保留两个输入编码及输出编码，生成包含全部六个标量参数的 `spekernel_ext::spe_binary_2d_quantize` 调用。
+`precision="int8"` 时，二元 lowering 保留两个输入编码及输出编码，生成包含全部六个标量参数的 `spekernel::spe_binary_2d_quantize` 调用。
 Swish/HardSwish 同样生成 `spe_unary_2d_quantize`，传入四个边界参数及现有一元配置。
 Swish 使用 alpha=1，HardSwish 使用 alpha=1/6 和 beta=0.5。
 所有**量化**一元调用点还请求库中的查表形式（`precision_mode = 1`）。
 库对每个 int8 编码值按算子自身的逐元素多项式求值一次，构造 256 项表后聚集查表，使 i8 → i8 调用点用约七分之一的内层循环指令得到逐位一致的输出。
 浮点 GELU 显式传入 `precision_mode = 0`。缺省或 `approximate="none"` 选择 `GeluErf`，`approximate="tanh"` 选择 `GeluTanh`。
-各算子字段语义见 [SPE 内核说明](spe_kernel.md#spe_unary)。编码参数不参与向量折叠。
+各算子字段语义见 [SPE 内核说明](spe_kernel.md#pointwise-2d)。编码参数不参与向量折叠。
 数据广播、halo 读取、物理字节偏移及标量侧单元素处理复用浮点遍历。浮点分支使用 `spe_binary_2d`/`spe_unary_2d`。
 各架构保留原有算术和舍入路径，此次迁移不以独立的再量化公式替代量化二元算术。
 
@@ -1503,7 +1503,7 @@ NC 需要 `column_capacity * (n+1)` 个 float，CN 需要 `n+8` 个 float，其�
 每个工作线程在串行调用间复用工作空间。
 
 LogSoftmax 暂存中心化的 FP32 logits，计算其指数和后写入 `x-max-log(sum)`。
-两个算子都降为 `spekernel_ext` 的调用，使用两个独立的字节步幅数组及末尾的 `(c,n,workspace)` 参数。
+Softmax 调用 `spekernel`，LogSoftmax 调用 `spekernel_ext`。两者都使用两个独立的字节步幅数组及末尾的 `(c,n,workspace)` 参数。
 输入分段存储仍要求从归约轴开始的整个后缀连续。引用旧扩展签名的包须重新导出。
 
 ## 根据布局执行 int8 Add
@@ -1566,7 +1566,7 @@ LayerNorm 同样保留激活坐标，其完整行约束只在 FullOutputAxes、�
 
 旧版 ONNX LogSoftmax 后缀语义在选择策略前规范化为显式 reshape。
 因此无论 ONNX 版本如何，lowering 契约都只有一条归约轴。
-Softmax 降为 `spekernel_ext::spe_softmax_nc/cn`，LogSoftmax 降为 `spekernel_ext::spe_log_softmax_nc/cn`，直接计算 `x - max(x) - log(sum(exp(x - max(x))))`。
+Softmax 降为 `spekernel::spe_softmax_nc/cn`，LogSoftmax 降为 `spekernel_ext::spe_log_softmax_nc/cn`，直接计算 `x - max(x) - log(sum(exp(x - max(x))))`。
 后者不物化已舍入的 FP16 概率，因此有限的大 logit 差值不会因概率下溢而变为负无穷。两者使用上述相同的工作空间和受 TCM 限制的列策略。
 
 `LowerSoftmax` 在为两个算子生成调用前先证明归约轴归属完整，只遍历工作线程的有效输出矩形。

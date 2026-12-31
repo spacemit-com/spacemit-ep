@@ -47,9 +47,11 @@ void spe_layernorm_quantize_nc(void *  in,
     auto *        half_beta  = values + 2 * c;
     // Affine parameters retain their external FP32 ABI, but the internal LN
     // operates on FP16 data and affine. Convert only once across all rows.
-    scalar::spe_cast_2d<float, _spe_fp16_>(gamma, gamma_offset, c * sizeof(float), half_gamma, 0, row_bytes, 1, c);
+    spekernel::scalar::spe_cast_2d<float, _spe_fp16_>(gamma, gamma_offset, c * sizeof(float), half_gamma, 0, row_bytes,
+                                                      1, c);
     if (beta != nullptr) {
-        scalar::spe_cast_2d<float, _spe_fp16_>(beta, beta_offset, c * sizeof(float), half_beta, 0, row_bytes, 1, c);
+        spekernel::scalar::spe_cast_2d<float, _spe_fp16_>(beta, beta_offset, c * sizeof(float), half_beta, 0, row_bytes,
+                                                          1, c);
     }
     const auto * input         = static_cast<const int8_t *>(in) + in_offset;
     auto *       output        = static_cast<int8_t *>(out) + out_offset;
@@ -61,9 +63,9 @@ void spe_layernorm_quantize_nc(void *  in,
             values[ci] = static_cast<_spe_fp16_>(
                 static_cast<float>(static_cast<int32_t>(input_row[ci * in_chan_stride]) - in_zero_point) * in_scale);
         }
-        scalar::spe_layernorm_nc<_spe_fp16_>(values, 0, row_bytes, sizeof(_spe_fp16_), half_gamma, 0,
-                                             beta == nullptr ? nullptr : half_beta, 0, values, 0, row_bytes,
-                                             sizeof(_spe_fp16_), 1, c, epsilon, nullptr);
+        spekernel::scalar::spe_layernorm_nc<_spe_fp16_>(values, 0, row_bytes, sizeof(_spe_fp16_), half_gamma, 0,
+                                                        beta == nullptr ? nullptr : half_beta, 0, values, 0, row_bytes,
+                                                        sizeof(_spe_fp16_), 1, c, epsilon, nullptr);
         for (int64_t ci = 0; ci < c; ++ci) {
             output_row[ci * out_chan_stride] =
                 QuantizeInt8(static_cast<float>(values[ci]) * inverse_scale, out_zero_point);

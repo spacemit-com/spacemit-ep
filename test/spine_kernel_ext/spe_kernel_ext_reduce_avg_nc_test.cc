@@ -8,7 +8,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "spe_kernel_ext.h"
+#include "spe_kernel_cxx.h"
 
 namespace {
 
@@ -43,9 +43,9 @@ template <typename T> void RunContractCase() {
         }
     };
     using mlir::speir::spekernel::spe_reduce_op;
-    check(mlir::speir::spekernel_ext::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>);
+    check(mlir::speir::spekernel::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>);
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-    check(mlir::speir::spekernel_ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>);
+    check(mlir::speir::spekernel::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>);
 #endif
 }
 

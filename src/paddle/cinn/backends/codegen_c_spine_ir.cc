@@ -753,7 +753,7 @@ void CodeGenCSpine::Visit(const ir::_LoweredFunc_ * op) {
             ref_it, slot_refs_.end(),
             ::common::errors::InvalidArgument("buffer argument %s has no slot reference for slot %d", name, slot));
         // Input addresses remain non-const: spine-kernel scalar kernels
-        // (spe_unary/spe_binary/spe_mmt4d/...) take `void*` memref pointers,
+        // (spe_unary_2d/spe_binary_2d/spe_mmt4d_v2/...) take `void*` memref pointers,
         // while the kernel-ext templates take `const T*` — a non-const source
         // converts to both, a const one does not.
         const ForwardTensorBinding binding{ arg.buffer_arg()->dtype, "((" + type + "*)(" + ref_it->second + "))" };

@@ -1841,7 +1841,7 @@ class MatmulMmt4dPackWeightOp
 // Swish activation (pd_op.swish) is a GENERIC pd_op already emitted from
 // ops.yaml (see pd_op.h `PD_DEFINE_GENERIC_OP(SwishOp, "swish")`). The frontend
 // Swish fusion pass materializes it from the Sigmoid(x) + Mul(x, sigmoid(x))
-// pattern; it lowers to spe_unary with spe_unary_op::Swish (alpha == 1).
+// pattern; it lowers to spe_unary_2d with spe_unary_op::Swish (alpha == 1).
 
 // Squeeze-and-excitation module fused into a single algorithm op:
 //   s  = GlobalAveragePool(x)          // [n,h,w,c] -> [n,1,1,c]

@@ -2989,7 +2989,7 @@ TEST(BinaryBroadcastSchedule, PreservesBroadcastBoundariesMixedWidthsAndValidati
                 input[index]       = static_cast<_spe_fp16_>(expected[index]);
             }
         }
-        detail::CallUnary2D(&detail::ext::scalar::spe_cast_2d<_spe_fp16_, float>,
+        detail::CallUnary2D(&detail::sk::scalar::spe_cast_2d<_spe_fp16_, float>,
                             detail::InputView::FromElements(input.data(), 1, 10, sizeof(_spe_fp16_)),
                             detail::OutputView::FromElements(output.data(), 1, 10, sizeof(float)), 3, 7);
         EXPECT_EQ(output, expected);

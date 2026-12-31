@@ -35,7 +35,7 @@ template <typename T> void Same(T expected, T actual) {
 
 // Different pitches and nonzero offsets make touching a neighbouring channel
 // observable. Full vectors are compared, including all row gaps and sentinels.
-template <typename I, typename O, spe_unary_op op, bool RVV = false> void UnaryLegacyRows() {
+template <typename I, typename O, spe_unary_op op, bool RVV = false> void UnaryPitchedRows() {
     constexpr bool    rvv  = RVV;
     constexpr int64_t rows = 3, cols = 517, ip = cols + 7, opitch = cols + 11;
     std::vector<I>    input(rows * ip + 9, static_cast<I>(3));
@@ -49,21 +49,22 @@ template <typename I, typename O, spe_unary_op op, bool RVV = false> void UnaryL
     config.parameters.Selu.alpha = 0.5f;
     config.parameters.Selu.gamma = 1.25f;
     config.precision_mode        = 1;
-    auto legacy                  = &scalar::spe_unary<I, O, op>;
-    auto candidate               = &ext::scalar::spe_unary_2d<I, O, op>;
+
+    auto candidate = &scalar::spe_unary_2d<I, O, op>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        if constexpr (op != spe_unary_op::RSqrt) {
-            legacy = &mlir::speir::spekernel::rvv::spe_unary<I, O, op>;
-        }
-        candidate = &ext::rvv::spe_unary_2d<I, O, op>;
+        candidate = &rvv::spe_unary_2d<I, O, op>;
     }
 #endif
     candidate(input.data(), 3 * sizeof(I), ip * sizeof(I), actual.data(), 5 * sizeof(O), opitch * sizeof(O), rows, cols,
               &config);
     for (int64_t r = 0; r < rows; ++r) {
-        legacy(input.data(), (3 + r * ip) * sizeof(I), sizeof(I), expected.data(), (5 + r * opitch) * sizeof(O),
-               sizeof(O), cols, &config);
+        auto single = candidate;
+        if constexpr (op == spe_unary_op::RSqrt) {
+            single = &scalar::spe_unary_2d<I, O, op>;
+        }
+        single(input.data(), (3 + r * ip) * sizeof(I), ip * sizeof(I), expected.data(), (5 + r * opitch) * sizeof(O),
+               opitch * sizeof(O), 1, cols, &config);
     }
     for (size_t i = 0; i < actual.size(); ++i) {
         if constexpr (RVV && op == spe_unary_op::RSqrt && std::is_same_v<O, float>) {
@@ -91,10 +92,10 @@ template <typename T, bool RVV> void RsqrtDomainBoundaries() {
                             T(.25f),      T(4) };
     std::array<T, 8> output;
     output.fill(T(0));
-    auto kernel = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::RSqrt>;
+    auto kernel = &scalar::spe_unary_2d<T, T, spe_unary_op::RSqrt>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        kernel = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::RSqrt>;
+        kernel = &rvv::spe_unary_2d<T, T, spe_unary_op::RSqrt>;
     }
 #endif
     kernel(input.data(), 0, sizeof(input), output.data(), 0, sizeof(output), 1, input.size(), nullptr);
@@ -108,10 +109,10 @@ template <typename T, bool RVV> void RsqrtDomainBoundaries() {
 }
 
 template <typename T, bool RVV> void GeluErfDefaultConfig() {
-    auto kernel = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::GeluErf>;
+    auto kernel = &scalar::spe_unary_2d<T, T, spe_unary_op::GeluErf>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        kernel = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::GeluErf>;
+        kernel = &rvv::spe_unary_2d<T, T, spe_unary_op::GeluErf>;
     }
 #endif
     std::array<T, 4> input{ T(-2), T(-1), T(1), T(2) }, output;
@@ -171,8 +172,8 @@ template <typename T> void CheckErfInPlace() {
                              std::nextafter(4.f, 5.f) };
     std::copy(std::begin(probes), std::end(probes), data.begin() + 1);
     const auto input = data;
-    ext::rvv::spe_unary_2d<T, T, spe_unary_op::Erf>(data.data(), sizeof(T), pitch * sizeof(T), data.data(), sizeof(T),
-                                                    pitch * sizeof(T), rows, cols, nullptr);
+    rvv::spe_unary_2d<T, T, spe_unary_op::Erf>(data.data(), sizeof(T), pitch * sizeof(T), data.data(), sizeof(T),
+                                               pitch * sizeof(T), rows, cols, nullptr);
     for (size_t i = 0; i < data.size(); ++i) {
         if (i == 0 || (i - 1) % pitch >= cols) {
             Same(input[i], data[i]);
@@ -245,9 +246,9 @@ TEST(Pointwise2DRvv, PowHalfPreservesAliasedOperandsForExceptionalLanes) {
             expected[i + 1]   = T(std::pow(float(lhs[i + 1]), float(rhs[i + 1])));
         }
         auto & out = alias ? rhs : lhs;
-        ext::rvv::spe_binary_2d<T, T, T, spe_binary_op::POW>(lhs.data(), sizeof(T), count * sizeof(T), rhs.data(),
-                                                             sizeof(T), count * sizeof(T), out.data(), sizeof(T),
-                                                             count * sizeof(T), 1, count, 1, count);
+        rvv::spe_binary_2d<T, T, T, spe_binary_op::POW>(lhs.data(), sizeof(T), count * sizeof(T), rhs.data(), sizeof(T),
+                                                        count * sizeof(T), out.data(), sizeof(T), count * sizeof(T), 1,
+                                                        count, 1, count);
         for (size_t i = 0; i < out.size(); ++i) {
             Same(expected[i], out[i]);
             if (expected[i] == 0) {
@@ -263,8 +264,8 @@ TEST(Pointwise2DRvv, PowHalfScalarSquareInPlace) {
     T                    values[] = { T(-0.f), T(0.f), T(-1.125f), T(0x1p-12f), T(65504.f), T(-INFINITY), T(NAN) };
     constexpr int64_t    n        = std::size(values);
     const std::vector<T> input(values, values + n);
-    ext::rvv::spe_binary_2d<T, T, T, spe_binary_op::POW>(values, 0, sizeof(values), &exponent, 0, sizeof(T), values, 0,
-                                                         sizeof(values), 1, n, 1, 1);
+    rvv::spe_binary_2d<T, T, T, spe_binary_op::POW>(values, 0, sizeof(values), &exponent, 0, sizeof(T), values, 0,
+                                                    sizeof(values), 1, n, 1, 1);
     for (int64_t i = 0; i < n; ++i) {
         Same(T(std::pow(float(input[i]), 2.f)), values[i]);
     }
@@ -286,8 +287,8 @@ template <typename T> void GeluErfInPlace() {
     const auto       input = data;
     spe_unary_config config{};
     config.precision_mode = 0;
-    ext::rvv::spe_unary_2d<T, T, spe_unary_op::GeluErf>(data.data(), sizeof(T), pitch * sizeof(T), data.data(),
-                                                        sizeof(T), pitch * sizeof(T), rows, cols, &config);
+    rvv::spe_unary_2d<T, T, spe_unary_op::GeluErf>(data.data(), sizeof(T), pitch * sizeof(T), data.data(), sizeof(T),
+                                                   pitch * sizeof(T), rows, cols, &config);
 
     for (size_t i = 0; i < data.size(); ++i) {
         if (i == 0 || (i - 1) % pitch >= cols) {
@@ -329,24 +330,19 @@ template <typename T> void SoftplusFiniteExtremes() {
                              T(std::numeric_limits<float>::infinity()),
                              T(-std::numeric_limits<float>::infinity()),
                              T(std::numeric_limits<float>::quiet_NaN()) };
-    std::array<T, 12> legacy, actual;
-    legacy.fill(T(0));
+    std::array<T, 12> actual;
     actual.fill(T(0));
     spe_unary_config config{};
-    scalar::spe_unary<T, T, spe_unary_op::Softplus>(input.data(), 0, sizeof(T), legacy.data(), 0, sizeof(T),
-                                                    input.size(), &config);
-    ext::scalar::spe_unary_2d<T, T, spe_unary_op::Softplus>(input.data(), 0, input.size() * sizeof(T), actual.data(), 0,
-                                                            input.size() * sizeof(T), 1, input.size(), &config);
+    scalar::spe_unary_2d<T, T, spe_unary_op::Softplus>(input.data(), 0, input.size() * sizeof(T), actual.data(), 0,
+                                                       input.size() * sizeof(T), 1, input.size(), &config);
     for (size_t i = 0; i < 9; ++i) {
         // long double exp has range beyond the finite regression inputs.
         const T expected = static_cast<T>(
             static_cast<double>(std::log1p(std::exp(static_cast<long double>(static_cast<double>(input[i]))))));
         EXPECT_TRUE(std::isfinite(static_cast<double>(actual[i])));
-        EXPECT_TRUE(std::isfinite(static_cast<double>(legacy[i])));
         Same(expected, actual[i]);
-        Same(expected, legacy[i]);
     }
-    for (const auto & output : { legacy, actual }) {
+    for (const auto & output : { actual }) {
         EXPECT_EQ(static_cast<double>(output[9]), std::numeric_limits<double>::infinity());
         EXPECT_EQ(static_cast<double>(output[10]), 0.0);
         EXPECT_FALSE(std::signbit(static_cast<double>(output[10])));
@@ -362,7 +358,7 @@ TEST(Pointwise2DScalar, SoftplusFiniteExtremesF16) {
     SoftplusFiniteExtremes<_spe_fp16_>();
 }
 
-template <typename I, typename O, spe_unary_op op, bool RVV = false> void QuantizedUnaryLegacyRows() {
+template <typename I, typename O, spe_unary_op op, bool RVV = false> void QuantizedUnaryPitchedRows() {
     constexpr bool rvv = RVV;
     for (int64_t cols : { 17, 517 }) {
         constexpr int64_t rows = 3;
@@ -378,12 +374,10 @@ template <typename I, typename O, spe_unary_op op, bool RVV = false> void Quanti
         config.parameters.HardSigmoid.alpha = 0.25f;
         config.parameters.HardSigmoid.beta  = 0.5f;
         config.precision_mode               = 1;
-        auto legacy                         = &scalar::spe_unary_quantize<I, O, op>;
-        auto candidate                      = &ext::scalar::spe_unary_2d_quantize<I, O, op>;
+        auto candidate                      = &scalar::spe_unary_2d_quantize<I, O, op>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
-            legacy    = &mlir::speir::spekernel::rvv::spe_unary_quantize<I, O, op>;
-            candidate = &ext::rvv::spe_unary_2d_quantize<I, O, op>;
+            candidate = &rvv::spe_unary_2d_quantize<I, O, op>;
         }
 #endif
         candidate(input.data(), 3 * sizeof(I), ip * sizeof(I), actual.data(), 5 * sizeof(O), opitch * sizeof(O), rows,
@@ -397,8 +391,8 @@ template <typename I, typename O, spe_unary_op op, bool RVV = false> void Quanti
                     expected[5 + r * opitch + c] = static_cast<O>(std::nearbyintf(bounded * 8.f) + 5);
                 }
             } else {
-                legacy(input.data(), (3 + r * ip) * sizeof(I), sizeof(I), expected.data(), (5 + r * opitch) * sizeof(O),
-                       sizeof(O), cols, &config, 0.03125f, 3, 0.125f, 5);
+                candidate(input.data(), (3 + r * ip) * sizeof(I), sizeof(I), expected.data(),
+                          (5 + r * opitch) * sizeof(O), sizeof(O), 1, cols, &config, 0.03125f, 3, 0.125f, 5);
             }
         }
         for (size_t i = 0; i < actual.size(); ++i) {
@@ -413,12 +407,12 @@ TEST(Pointwise2DScalar, QuantizedClipRoundsBeforeOddZeroPoint) {
     spe_unary_config      config{};
     config.parameters.Clip.minimum = -.5f;
     config.parameters.Clip.maximum = 1.5f;
-    ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Clip>(input.data(), 0, 7, actual.data(), 0, 7, 1,
-                                                                           7, &config, .5f, -2, 1.0f, 3);
+    scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Clip>(input.data(), 0, 7, actual.data(), 0, 7, 1, 7,
+                                                                      &config, .5f, -2, 1.0f, 3);
     EXPECT_EQ(actual, (std::array<int8_t, 7>{ 3, 3, 3, 3, 4, 5, 5 }));
 }
 
-template <typename I, typename O, bool RVV = false> void CastLegacyRows() {
+template <typename I, typename O, bool RVV = false> void CastPitchedRows() {
     constexpr bool    rvv = RVV;
     std::array<I, 51> input;
     std::array<O, 67> actual, expected;
@@ -427,18 +421,17 @@ template <typename I, typename O, bool RVV = false> void CastLegacyRows() {
     for (size_t i = 0; i < input.size(); ++i) {
         input[i] = static_cast<I>(i % 13 + 0.5);
     }
-    auto legacy    = &scalar::spe_cast<I, O>;
-    auto candidate = &ext::scalar::spe_cast_2d<I, O>;
+    auto candidate = &scalar::spe_cast_2d<I, O>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        legacy    = &mlir::speir::spekernel::rvv::spe_cast<I, O>;
-        candidate = &ext::rvv::spe_cast_2d<I, O>;
+        candidate = &rvv::spe_cast_2d<I, O>;
     }
 #endif
     candidate(input.data(), 3 * sizeof(I), 15 * sizeof(I), actual.data(), 5 * sizeof(O), 19 * sizeof(O), 3, 11);
     for (int r = 0; r < 3; ++r) {
-        legacy(input.data(), (3 + r * 15) * sizeof(I), sizeof(I), expected.data(), (5 + r * 19) * sizeof(O), sizeof(O),
-               11);
+        for (int c = 0; c < 11; ++c) {
+            expected[5 + r * 19 + c] = static_cast<O>(input[3 + r * 15 + c]);
+        }
     }
     for (size_t i = 0; i < actual.size(); ++i) {
         Same(expected[i], actual[i]);
@@ -455,10 +448,10 @@ template <typename I, typename O, bool RVV = false> void QuantizeOnnxRows() {
         const float value = i % 19 == 0 ? (i % 2 ? -1000.f : 1000.f) : (static_cast<int>(i % 13) - 5) * 0.125f;
         input[i]          = static_cast<I>(value);
     }
-    auto candidate = &ext::scalar::spe_quantize_2d<I, O>;
+    auto candidate = &scalar::spe_quantize_2d<I, O>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        candidate = &ext::rvv::spe_quantize_2d<I, O>;
+        candidate = &rvv::spe_quantize_2d<I, O>;
     }
 #endif
     for (const float scale : { 0.25f, 0.24997f }) {
@@ -483,7 +476,7 @@ template <typename I, typename O, bool RVV = false> void QuantizeOnnxRows() {
     }
 }
 
-template <typename I, typename O, bool RVV = false> void DequantizeLegacyRows() {
+template <typename I, typename O, bool RVV = false> void DequantizePitchedRows() {
     constexpr bool    rvv = RVV;
     std::array<I, 51> input;
     std::array<O, 67> actual, expected;
@@ -495,19 +488,17 @@ template <typename I, typename O, bool RVV = false> void DequantizeLegacyRows() 
     float                  scale = 0.037f;
     I                      zp    = 5;
     std::array<int64_t, 2> is = { 15 * sizeof(I), sizeof(I) }, os = { 19 * sizeof(O), sizeof(O) };
-    std::array<int64_t, 1> ss = { sizeof(float) }, zs = { sizeof(I) };
-    auto                   candidate = &ext::scalar::spe_dequantize_2d<I, O>;
-    auto                   legacy    = &scalar::spe_dequantize<I, O>;
+    auto                   candidate = &scalar::spe_dequantize_2d<I, O>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        candidate = &ext::rvv::spe_dequantize_2d<I, O>;
-        legacy    = &mlir::speir::spekernel::rvv::spe_dequantize<I, O>;
+        candidate = &rvv::spe_dequantize_2d<I, O>;
     }
 #endif
     candidate(input.data(), 3 * sizeof(I), is[0], actual.data(), 5 * sizeof(O), os[0], 3, 11, scale, zp);
     for (int r = 0; r < 3; ++r) {
-        legacy(input.data(), (3 + r * 15) * sizeof(I), is, &scale, 0, ss, &zp, 0, zs, expected.data(),
-               (5 + r * 19) * sizeof(O), os, 1, 11);
+        for (int c = 0; c < 11; ++c) {
+            expected[5 + r * 19 + c] = static_cast<O>((static_cast<int32_t>(input[3 + r * 15 + c]) - zp) * scale);
+        }
     }
     for (size_t i = 0; i < actual.size(); ++i) {
         Same(expected[i], actual[i]);
@@ -525,10 +516,10 @@ template <typename I, typename O, bool RVV = false> void RequantizePitchedRows()
                 input[3 + r * ip + c] = static_cast<I>(c % 255);
             }
         }
-        auto candidate = &ext::scalar::spe_requantize_2d<I, O>;
+        auto candidate = &scalar::spe_requantize_2d<I, O>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
-            candidate = &ext::rvv::spe_requantize_2d<I, O>;
+            candidate = &rvv::spe_requantize_2d<I, O>;
         }
 #endif
         candidate(input.data(), 3, ip, actual.data(), 5, op, rows, cols, 0.125f, 3, 0.25f, 5);
@@ -550,7 +541,7 @@ template <typename I, typename O, bool RVV = false> void RequantizePitchedRows()
 
 // Both broadcast axes and both operand directions must preserve SUB/DIV/POW
 // ordering. The legacy call sees precisely the same legal row, not a flatten.
-template <typename I, typename O, spe_binary_op op, bool RVV = false> void BinaryLegacyRows() {
+template <typename I, typename O, spe_binary_op op, bool RVV = false> void BinaryPitchedRows() {
     constexpr bool rvv  = RVV;
     const int64_t  cols = 517, rows = 3, ip = cols + 7, rp = cols + 9, opitch = cols + 11;
     for (auto shape : std::array<std::array<int64_t, 4>, 6>{
@@ -571,10 +562,10 @@ template <typename I, typename O, spe_binary_op op, bool RVV = false> void Binar
         for (size_t i = 0; i < rhs.size(); ++i) {
             rhs[i] = static_cast<I>(i % 3 + 1.5f);
         }
-        auto candidate = &ext::scalar::spe_binary_2d<I, I, O, op>;
+        auto candidate = &scalar::spe_binary_2d<I, I, O, op>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
-            candidate = &ext::rvv::spe_binary_2d<I, I, O, op>;
+            candidate = &rvv::spe_binary_2d<I, I, O, op>;
         }
 #endif
         candidate(lhs.data(), 3 * sizeof(I), ip * sizeof(I), rhs.data(), 5 * sizeof(I), rp * sizeof(I), actual.data(),
@@ -591,25 +582,8 @@ template <typename I, typename O, spe_binary_op op, bool RVV = false> void Binar
                 }
                 continue;
             }
-            if (shape[1] == shape[3]) {
-                auto legacy = &scalar::spe_binary<I, I, O, op, false>;
-#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-                if constexpr (RVV) {
-                    legacy = &mlir::speir::spekernel::rvv::spe_binary<I, I, O, op, false>;
-                }
-#endif
-                legacy(lhs.data(), lo, sizeof(I), rhs.data(), ro, sizeof(I), expected.data(), oo, sizeof(O), shape[1],
-                       shape[3], width);
-            } else {
-                auto legacy = &scalar::spe_binary<I, I, O, op, true>;
-#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-                if constexpr (RVV) {
-                    legacy = &mlir::speir::spekernel::rvv::spe_binary<I, I, O, op, true>;
-                }
-#endif
-                legacy(lhs.data(), lo, sizeof(I), rhs.data(), ro, sizeof(I), expected.data(), oo, sizeof(O), shape[1],
-                       shape[3], width);
-            }
+            candidate(lhs.data(), lo, ip * sizeof(I), rhs.data(), ro, rp * sizeof(I), expected.data(), oo,
+                      opitch * sizeof(O), 1, shape[1], 1, shape[3]);
         }
         for (size_t i = 0; i < actual.size(); ++i) {
             Same(expected[i], actual[i]);
@@ -631,10 +605,10 @@ void QuantizedBinaryRows(int64_t cols = 517, int64_t rows = 3) {
         for (size_t i = 0; i < rhs.size(); ++i) {
             rhs[i] = static_cast<T>(i % 7);
         }
-        auto candidate = &ext::scalar::spe_binary_2d_quantize<T, T, T, op>;
+        auto candidate = &scalar::spe_binary_2d_quantize<T, T, T, op>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
-            candidate = &ext::rvv::spe_binary_2d_quantize<T, T, T, op>;
+            candidate = &rvv::spe_binary_2d_quantize<T, T, T, op>;
         }
 #endif
         candidate(lhs.data(), 3, ip, rhs.data(), 5, rp, actual.data(), 7, opitch, shape[0], shape[1], shape[2],
@@ -662,33 +636,9 @@ void QuantizedBinaryRows(int64_t cols = 517, int64_t rows = 3) {
                     }
                     continue;
                 }
-                // Repair the old wrapper's missing slope offset in the oracle.
-                // Passing the already-shifted base keeps the original RVV math.
             }
-            if (shape[1] == shape[3]) {
-                auto legacy = &scalar::spe_binary_quantize<T, T, T, op, false>;
-#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-                if constexpr (RVV) {
-                    legacy = &mlir::speir::spekernel::rvv::spe_binary_quantize<T, T, T, op, false>;
-                }
-#endif
-                legacy(lhs.data(), lo, 1, rhs.data(), ro, 1, expected.data(), oo, 1, shape[1], shape[3], cols, 0.125f,
-                       17, 0.25f, 3, 0.0625f, 5);
-            } else {
-                auto legacy = &scalar::spe_binary_quantize<T, T, T, op, true>;
-#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
-                if constexpr (RVV) {
-                    legacy = &mlir::speir::spekernel::rvv::spe_binary_quantize<T, T, T, op, true>;
-                }
-#endif
-                if constexpr (RVV && op == spe_binary_op::PReLU) {
-                    legacy(lhs.data(), lo, 1, rhs.data() + ro, 0, 1, expected.data(), oo, 1, shape[1], shape[3], cols,
-                           0.125f, 17, 0.25f, 3, 0.0625f, 5);
-                } else {
-                    legacy(lhs.data(), lo, 1, rhs.data(), ro, 1, expected.data(), oo, 1, shape[1], shape[3], cols,
-                           0.125f, 17, 0.25f, 3, 0.0625f, 5);
-                }
-            }
+            candidate(lhs.data(), lo, ip, rhs.data(), ro, rp, expected.data(), oo, opitch, 1, shape[1], 1, shape[3],
+                      0.125f, 17, 0.25f, 3, 0.0625f, 5);
         }
         for (size_t i = 0; i < actual.size(); ++i) {
             Same(expected[i], actual[i]);
@@ -701,34 +651,34 @@ TEST(Pointwise2DArtifacts, PReluSemanticSelectsTheOrderedBinaryOperation) {
 }
 
 TEST(Pointwise2DGeometry, EmptyViewsDoNotTouchNullStorage) {
-    ext::scalar::spe_unary_2d<float, float, spe_unary_op::Relu>(nullptr, 0, 4, nullptr, 0, 4, 0, 11, nullptr);
-    ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>(nullptr, 0, 1, nullptr, 0, 1, 3, 0,
-                                                                              nullptr, 1, 0, 1, 0);
-    ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::SUB>(nullptr, 0, 4, nullptr, 0, 4, nullptr, 0, 4, 0,
-                                                                        11, 1, 11);
-    ext::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL>(
-        nullptr, 0, 1, nullptr, 0, 1, nullptr, 0, 1, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0);
-    ext::scalar::spe_cast_2d<float, _spe_fp16_>(nullptr, 0, 4, nullptr, 0, 2, 0, 11);
-    ext::scalar::spe_quantize_2d<float, int8_t>(nullptr, 0, 4, nullptr, 0, 1, 0, 11, 1, 0);
-    ext::scalar::spe_dequantize_2d<int8_t, float>(nullptr, 0, 1, nullptr, 0, 4, 3, 0, 1, 0);
-    ext::scalar::spe_requantize_2d<int8_t, int8_t>(nullptr, 0, 1, nullptr, 0, 1, 0, 11, 1, 0, 1, 0);
+    scalar::spe_unary_2d<float, float, spe_unary_op::Relu>(nullptr, 0, 4, nullptr, 0, 4, 0, 11, nullptr);
+    scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>(nullptr, 0, 1, nullptr, 0, 1, 3, 0, nullptr, 1,
+                                                                         0, 1, 0);
+    scalar::spe_binary_2d<float, float, float, spe_binary_op::SUB>(nullptr, 0, 4, nullptr, 0, 4, nullptr, 0, 4, 0, 11,
+                                                                   1, 11);
+    scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL>(nullptr, 0, 1, nullptr, 0, 1, nullptr, 0,
+                                                                               1, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0);
+    scalar::spe_cast_2d<float, _spe_fp16_>(nullptr, 0, 4, nullptr, 0, 2, 0, 11);
+    scalar::spe_quantize_2d<float, int8_t>(nullptr, 0, 4, nullptr, 0, 1, 0, 11, 1, 0);
+    scalar::spe_dequantize_2d<int8_t, float>(nullptr, 0, 1, nullptr, 0, 4, 3, 0, 1, 0);
+    scalar::spe_requantize_2d<int8_t, int8_t>(nullptr, 0, 1, nullptr, 0, 1, 0, 11, 1, 0, 1, 0);
 }
 
 TEST(Pointwise2DGeometry, AssignmentDoesNotConsumeOldOutputAndExactAliasWorks) {
     std::array<float, 12> lhs{ 1, 2, 3, 90, 90, 90, 4, 5, 6, 90, 90, 90 },
         rhs{ 7, 8, 9, 90, 90, 90, 10, 11, 12, 90, 90, 90 }, out;
     out.fill(std::numeric_limits<float>::quiet_NaN());
-    ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::ADD>(lhs.data(), 0, 24, rhs.data(), 0, 24,
-                                                                        out.data(), 0, 24, 2, 3, 2, 3);
+    scalar::spe_binary_2d<float, float, float, spe_binary_op::ADD>(lhs.data(), 0, 24, rhs.data(), 0, 24, out.data(), 0,
+                                                                   24, 2, 3, 2, 3);
     EXPECT_EQ(out[0], 8);
     EXPECT_EQ(out[8], 18);
     EXPECT_TRUE(std::isnan(out[3]));
-    ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::MUL_ADD>(lhs.data(), 0, 24, rhs.data(), 0, 24,
-                                                                            out.data(), 0, 24, 2, 3, 2, 3);
+    scalar::spe_binary_2d<float, float, float, spe_binary_op::MUL_ADD>(lhs.data(), 0, 24, rhs.data(), 0, 24, out.data(),
+                                                                       0, 24, 2, 3, 2, 3);
     EXPECT_EQ(out[0], 15);
     EXPECT_EQ(out[8], 90);
-    ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::SUB>(lhs.data(), 0, 24, rhs.data(), 0, 24,
-                                                                        lhs.data(), 0, 24, 2, 3, 2, 3);
+    scalar::spe_binary_2d<float, float, float, spe_binary_op::SUB>(lhs.data(), 0, 24, rhs.data(), 0, 24, lhs.data(), 0,
+                                                                   24, 2, 3, 2, 3);
     EXPECT_EQ(lhs[0], -6);
     EXPECT_EQ(lhs[8], -6);
     EXPECT_EQ(lhs[3], 90);
@@ -890,7 +840,7 @@ template <typename I, typename O, bool RVV, spe_unary_op... Ops> void RunUnaryOp
     (([&] {
          SCOPED_TRACE(::testing::Message()
                       << "unary<" << TypeName<I>() << ", " << TypeName<O>() << ", " << UnaryOpName(Ops) << ">");
-         UnaryLegacyRows<I, O, Ops, RVV>();
+         UnaryPitchedRows<I, O, Ops, RVV>();
      }()),
      ...);
 }
@@ -899,7 +849,7 @@ template <typename I, typename O, bool RVV, spe_unary_op... Ops> void RunQuantiz
     (([&] {
          SCOPED_TRACE(::testing::Message() << "unary_quantize<" << TypeName<I>() << ", " << TypeName<O>() << ", "
                                            << UnaryOpName(Ops) << ">");
-         QuantizedUnaryLegacyRows<I, O, Ops, RVV>();
+         QuantizedUnaryPitchedRows<I, O, Ops, RVV>();
      }()),
      ...);
 }
@@ -908,7 +858,7 @@ template <typename I, typename O, bool RVV, spe_binary_op... Ops> void RunBinary
     (([&] {
          SCOPED_TRACE(::testing::Message()
                       << "binary<" << TypeName<I>() << ", " << TypeName<O>() << ", " << BinaryOpName(Ops) << ">");
-         BinaryLegacyRows<I, O, Ops, RVV>();
+         BinaryPitchedRows<I, O, Ops, RVV>();
      }()),
      ...);
 }
@@ -923,7 +873,7 @@ template <typename T, bool RVV, spe_binary_op... Ops> void RunQuantizedBinaryOps
 
 template <typename I, typename O, bool RVV> void RunCastPair() {
     SCOPED_TRACE(::testing::Message() << "cast<" << TypeName<I>() << ", " << TypeName<O>() << ">");
-    CastLegacyRows<I, O, RVV>();
+    CastPitchedRows<I, O, RVV>();
 }
 
 template <typename I, typename O, bool RVV> void RunQuantizePair() {
@@ -933,7 +883,7 @@ template <typename I, typename O, bool RVV> void RunQuantizePair() {
 
 template <typename I, typename O, bool RVV> void RunDequantizePair() {
     SCOPED_TRACE(::testing::Message() << "dequantize<" << TypeName<I>() << ", " << TypeName<O>() << ">");
-    DequantizeLegacyRows<I, O, RVV>();
+    DequantizePitchedRows<I, O, RVV>();
 }
 
 template <typename I, typename O, bool RVV> void RunRequantizePair() {
@@ -1131,8 +1081,8 @@ void CheckDequantizeS8RowBatch(int64_t rows, int64_t cols, int64_t output_gap) {
             }
         }
         const auto original = input;
-        ext::rvv::spe_dequantize_2d<int8_t, float>(input.data(), 7, cols, actual.data(), 3 * sizeof(float),
-                                                   output_pitch * sizeof(float), rows, cols, scale, zero_point);
+        rvv::spe_dequantize_2d<int8_t, float>(input.data(), 7, cols, actual.data(), 3 * sizeof(float),
+                                              output_pitch * sizeof(float), rows, cols, scale, zero_point);
         EXPECT_EQ(input, original);
         EXPECT_EQ(actual, expected);
     }
@@ -1172,8 +1122,8 @@ TEST(Pointwise2DRvv, MixedMultiplyCoversVectorVectorAndBothScalarDirections) {
              { { 2, 3, 2, 3 }, { 2, 3, 2, 1 }, { 2, 1, 2, 3 } }
     }) {
         out.fill(static_cast<_spe_fp16_>(27));
-        ext::rvv::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::MUL>(
-            a.data(), 4, 24, b.data(), 8, 28, out.data(), 2, 16, shape[0], shape[1], shape[2], shape[3]);
+        rvv::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::MUL>(a.data(), 4, 24, b.data(), 8, 28, out.data(),
+                                                                         2, 16, shape[0], shape[1], shape[2], shape[3]);
         for (int r = 0; r < 2; ++r) {
             for (int c = 0; c < 3; ++c) {
                 Same(static_cast<_spe_fp16_>(a[1 + r * 6 + (shape[1] == 1 ? 0 : c)] *
@@ -1189,7 +1139,7 @@ TEST(Pointwise2DRvv, MixedMultiplyCoversVectorVectorAndBothScalarDirections) {
 template <auto Fn> void ExportedArtifact(SpeKernelNs selected, SpeKernelArch expected) {
     static volatile auto retained = Fn;
     EXPECT_NE(retained, nullptr);
-    EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernelExt);
+    EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernel);
     EXPECT_EQ(selected.arch, expected);
 }
 
@@ -1237,18 +1187,18 @@ template <typename F, auto Fn> void CheckFloatBooleanCastRows() {
 
 TEST(Pointwise2DBooleanCast, ScalarPreservesNonzeroSemanticsAndRowGaps) {
     const auto output_dtype = SpeKernelDTypeId("bool");
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int32_t, bool>>(
+    ExportedArtifact<&scalar::spe_cast_2d<int32_t, bool>>(
         SelectSpeCast2DNs(0, int(SpeKernelDType::kInt32), output_dtype), SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int64_t, bool>>(
+    ExportedArtifact<&scalar::spe_cast_2d<int64_t, bool>>(
         SelectSpeCast2DNs(0, int(SpeKernelDType::kInt64), output_dtype), SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<float, bool>>(
+    ExportedArtifact<&scalar::spe_cast_2d<float, bool>>(
         SelectSpeCast2DNs(0, int(SpeKernelDType::kFloat32), output_dtype), SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<_spe_fp16_, bool>>(
+    ExportedArtifact<&scalar::spe_cast_2d<_spe_fp16_, bool>>(
         SelectSpeCast2DNs(0, int(SpeKernelDType::kFloat16), output_dtype), SpeKernelArch::kScalar);
-    CheckBooleanCastRows<int32_t, &ext::scalar::spe_cast_2d<int32_t, bool>>();
-    CheckBooleanCastRows<int64_t, &ext::scalar::spe_cast_2d<int64_t, bool>>();
-    CheckFloatBooleanCastRows<float, &ext::scalar::spe_cast_2d<float, bool>>();
-    CheckFloatBooleanCastRows<_spe_fp16_, &ext::scalar::spe_cast_2d<_spe_fp16_, bool>>();
+    CheckBooleanCastRows<int32_t, &scalar::spe_cast_2d<int32_t, bool>>();
+    CheckBooleanCastRows<int64_t, &scalar::spe_cast_2d<int64_t, bool>>();
+    CheckFloatBooleanCastRows<float, &scalar::spe_cast_2d<float, bool>>();
+    CheckFloatBooleanCastRows<_spe_fp16_, &scalar::spe_cast_2d<_spe_fp16_, bool>>();
 }
 
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
@@ -1256,108 +1206,107 @@ TEST(Pointwise2DBooleanCast, RvvPreservesNonzeroSemanticsAndVectorTails) {
     SpineArchInfoDef arch{};
     arch.fields.core_ext_info.fields.rvv = 1;
     const auto output_dtype              = SpeKernelDTypeId("bool");
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int32_t, bool>>(
+    ExportedArtifact<&rvv::spe_cast_2d<int32_t, bool>>(
         SelectSpeCast2DNs(arch.value, int(SpeKernelDType::kInt32), output_dtype), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int64_t, bool>>(
+    ExportedArtifact<&rvv::spe_cast_2d<int64_t, bool>>(
         SelectSpeCast2DNs(arch.value, int(SpeKernelDType::kInt64), output_dtype), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<float, bool>>(
+    ExportedArtifact<&rvv::spe_cast_2d<float, bool>>(
         SelectSpeCast2DNs(arch.value, int(SpeKernelDType::kFloat32), output_dtype), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<_spe_fp16_, bool>>(
+    ExportedArtifact<&rvv::spe_cast_2d<_spe_fp16_, bool>>(
         SelectSpeCast2DNs(arch.value, int(SpeKernelDType::kFloat16), output_dtype), SpeKernelArch::kRvv);
-    CheckBooleanCastRows<int32_t, &ext::rvv::spe_cast_2d<int32_t, bool>>();
-    CheckBooleanCastRows<int64_t, &ext::rvv::spe_cast_2d<int64_t, bool>>();
-    CheckFloatBooleanCastRows<float, &ext::rvv::spe_cast_2d<float, bool>>();
-    CheckFloatBooleanCastRows<_spe_fp16_, &ext::rvv::spe_cast_2d<_spe_fp16_, bool>>();
+    CheckBooleanCastRows<int32_t, &rvv::spe_cast_2d<int32_t, bool>>();
+    CheckBooleanCastRows<int64_t, &rvv::spe_cast_2d<int64_t, bool>>();
+    CheckFloatBooleanCastRows<float, &rvv::spe_cast_2d<float, bool>>();
+    CheckFloatBooleanCastRows<_spe_fp16_, &rvv::spe_cast_2d<_spe_fp16_, bool>>();
 }
 #endif
 
 template <typename I, typename O, spe_unary_op... Ops> void ExportScalarUnary(uint64_t arch) {
-    (ExportedArtifact<&ext::scalar::spe_unary_2d<I, O, Ops>>(
-         SelectSpeUnary2DNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kScalar),
+    (ExportedArtifact<&scalar::spe_unary_2d<I, O, Ops>>(SelectSpeUnary2DNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)),
+                                                        SpeKernelArch::kScalar),
      ...);
 }
 
 template <typename I, typename O, spe_unary_op... Ops> void ExportScalarQuantizedUnary(uint64_t arch) {
-    (ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<I, O, Ops>>(
+    (ExportedArtifact<&scalar::spe_unary_2d_quantize<I, O, Ops>>(
          SelectSpeUnary2DQuantizeNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kScalar),
      ...);
 }
 
 template <typename I, typename O, spe_binary_op... Ops> void ExportScalarBinary(uint64_t arch) {
-    (ExportedArtifact<&ext::scalar::spe_binary_2d<I, I, O, Ops>>(
+    (ExportedArtifact<&scalar::spe_binary_2d<I, I, O, Ops>>(
          SelectSpeBinary2DNs(arch, DTypeId<I>(), DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kScalar),
      ...);
 }
 
 template <typename T, spe_binary_op... Ops> void ExportScalarQuantizedBinary(uint64_t arch) {
-    (ExportedArtifact<&ext::scalar::spe_binary_2d_quantize<T, T, T, Ops>>(
+    (ExportedArtifact<&scalar::spe_binary_2d_quantize<T, T, T, Ops>>(
          SelectSpeBinary2DQuantizeNs(arch, DTypeId<T>(), DTypeId<T>(), DTypeId<T>(), int(Ops)), SpeKernelArch::kScalar),
      ...);
 }
 
 template <typename I, typename O> void ExportScalarCast(uint64_t arch) {
-    ExportedArtifact<&ext::scalar::spe_cast_2d<I, O>>(SelectSpeCast2DNs(arch, DTypeId<I>(), DTypeId<O>()),
-                                                      SpeKernelArch::kScalar);
+    ExportedArtifact<&scalar::spe_cast_2d<I, O>>(SelectSpeCast2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                 SpeKernelArch::kScalar);
 }
 
 template <typename I, typename O> void ExportScalarQuantize(uint64_t arch) {
-    ExportedArtifact<&ext::scalar::spe_quantize_2d<I, O>>(SelectSpeQuantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
-                                                          SpeKernelArch::kScalar);
+    ExportedArtifact<&scalar::spe_quantize_2d<I, O>>(SelectSpeQuantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                     SpeKernelArch::kScalar);
 }
 
 template <typename I, typename O> void ExportScalarDequantize(uint64_t arch) {
-    ExportedArtifact<&ext::scalar::spe_dequantize_2d<I, O>>(SelectSpeDequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
-                                                            SpeKernelArch::kScalar);
+    ExportedArtifact<&scalar::spe_dequantize_2d<I, O>>(SelectSpeDequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                       SpeKernelArch::kScalar);
 }
 
 template <typename I, typename O> void ExportScalarRequantize(uint64_t arch) {
-    ExportedArtifact<&ext::scalar::spe_requantize_2d<I, O>>(SelectSpeRequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
-                                                            SpeKernelArch::kScalar);
+    ExportedArtifact<&scalar::spe_requantize_2d<I, O>>(SelectSpeRequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                       SpeKernelArch::kScalar);
 }
 
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 template <typename I, typename O, spe_unary_op... Ops> void ExportRvvUnary(uint64_t arch) {
-    (ExportedArtifact<&ext::rvv::spe_unary_2d<I, O, Ops>>(
-         SelectSpeUnary2DNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kRvv),
+    (ExportedArtifact<&rvv::spe_unary_2d<I, O, Ops>>(SelectSpeUnary2DNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)),
+                                                     SpeKernelArch::kRvv),
      ...);
 }
 
 template <typename I, typename O, spe_unary_op... Ops> void ExportRvvQuantizedUnary(uint64_t arch) {
-    (ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<I, O, Ops>>(
+    (ExportedArtifact<&rvv::spe_unary_2d_quantize<I, O, Ops>>(
          SelectSpeUnary2DQuantizeNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kRvv),
      ...);
 }
 
 template <typename I, typename O, spe_binary_op... Ops> void ExportRvvBinary(uint64_t arch) {
-    (ExportedArtifact<&ext::rvv::spe_binary_2d<I, I, O, Ops>>(
+    (ExportedArtifact<&rvv::spe_binary_2d<I, I, O, Ops>>(
          SelectSpeBinary2DNs(arch, DTypeId<I>(), DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kRvv),
      ...);
 }
 
 template <typename T, spe_binary_op... Ops> void ExportRvvQuantizedBinary(uint64_t arch) {
-    (ExportedArtifact<&ext::rvv::spe_binary_2d_quantize<T, T, T, Ops>>(
+    (ExportedArtifact<&rvv::spe_binary_2d_quantize<T, T, T, Ops>>(
          SelectSpeBinary2DQuantizeNs(arch, DTypeId<T>(), DTypeId<T>(), DTypeId<T>(), int(Ops)), SpeKernelArch::kRvv),
      ...);
 }
 
 template <typename I, typename O> void ExportRvvCast(uint64_t arch) {
-    ExportedArtifact<&ext::rvv::spe_cast_2d<I, O>>(SelectSpeCast2DNs(arch, DTypeId<I>(), DTypeId<O>()),
-                                                   SpeKernelArch::kRvv);
+    ExportedArtifact<&rvv::spe_cast_2d<I, O>>(SelectSpeCast2DNs(arch, DTypeId<I>(), DTypeId<O>()), SpeKernelArch::kRvv);
 }
 
 template <typename I, typename O> void ExportRvvQuantize(uint64_t arch) {
-    ExportedArtifact<&ext::rvv::spe_quantize_2d<I, O>>(SelectSpeQuantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
-                                                       SpeKernelArch::kRvv);
+    ExportedArtifact<&rvv::spe_quantize_2d<I, O>>(SelectSpeQuantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                  SpeKernelArch::kRvv);
 }
 
 template <typename I, typename O> void ExportRvvDequantize(uint64_t arch) {
-    ExportedArtifact<&ext::rvv::spe_dequantize_2d<I, O>>(SelectSpeDequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
-                                                         SpeKernelArch::kRvv);
+    ExportedArtifact<&rvv::spe_dequantize_2d<I, O>>(SelectSpeDequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                    SpeKernelArch::kRvv);
 }
 
 template <typename I, typename O> void ExportRvvRequantize(uint64_t arch) {
-    ExportedArtifact<&ext::rvv::spe_requantize_2d<I, O>>(SelectSpeRequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
-                                                         SpeKernelArch::kRvv);
+    ExportedArtifact<&rvv::spe_requantize_2d<I, O>>(SelectSpeRequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                    SpeKernelArch::kRvv);
 }
 #endif
 
@@ -1396,7 +1345,7 @@ TEST(Pointwise2DArtifacts, EveryRegisteredInstanceLinksToItsDeclaredScope) {
     {
         std::array<int8_t, 4>  in{ -128, -1, 0, 127 };
         std::array<int32_t, 4> out{};
-        ext::scalar::spe_cast_2d<int8_t, int32_t>(in.data(), 0, 4, out.data(), 0, 16, 1, 4);
+        scalar::spe_cast_2d<int8_t, int32_t>(in.data(), 0, 4, out.data(), 0, 16, 1, 4);
         EXPECT_EQ(out, (std::array<int32_t, 4>{ -128, -1, 0, 127 }));
     }
     ExportScalarCast<uint8_t, float>(scalar_arch);
@@ -1523,10 +1472,10 @@ template <bool RVV> void QuantizeI32SaturatesAfterZeroPoint() {
     std::array<float, 6> input{ 0.5f, -0.5f, 3e9f, -3e9f, 1e30f, -1e30f };
     for (const int32_t zp : { 1000000001, -1000000001 }) {
         std::array<int32_t, 6> output;
-        auto                   candidate = &ext::scalar::spe_quantize_2d<float, int32_t>;
+        auto                   candidate = &scalar::spe_quantize_2d<float, int32_t>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
-            candidate = &ext::rvv::spe_quantize_2d<float, int32_t>;
+            candidate = &rvv::spe_quantize_2d<float, int32_t>;
         }
 #endif
         candidate(input.data(), 0, sizeof(input), output.data(), 0, sizeof(output), 1, input.size(), 1.f, zp);
@@ -1559,10 +1508,10 @@ template <bool RVV> void RequantizeExactInPlace() {
             }
         }
         expected       = actual;
-        auto candidate = &ext::scalar::spe_requantize_2d<int8_t, int8_t>;
+        auto candidate = &scalar::spe_requantize_2d<int8_t, int8_t>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
-            candidate = &ext::rvv::spe_requantize_2d<int8_t, int8_t>;
+            candidate = &rvv::spe_requantize_2d<int8_t, int8_t>;
         }
 #endif
         candidate(actual.data(), 3, pitch, actual.data(), 3, pitch, rows, cols, encoding[0], 3, encoding[1], 5);
@@ -1602,9 +1551,9 @@ TEST(Pointwise2DRvv, SignedRequantizeIsIndependentOfRowGrouping) {
             }
         }
         auto requantize = [&](int64_t row, int64_t count, std::vector<int8_t> & output) {
-            ext::rvv::spe_requantize_2d<int8_t, int8_t>(input.data(), 3 + row * in_pitch, in_pitch, output.data(),
-                                                        5 + row * out_pitch, out_pitch, count, cols, in_scale, -123,
-                                                        out_scale, -112);
+            rvv::spe_requantize_2d<int8_t, int8_t>(input.data(), 3 + row * in_pitch, in_pitch, output.data(),
+                                                   5 + row * out_pitch, out_pitch, count, cols, in_scale, -123,
+                                                   out_scale, -112);
         };
         requantize(0, rows, grouped);
         for (int64_t r = 0; r < rows; ++r) {
@@ -1626,8 +1575,8 @@ TEST(Pointwise2DRvv, SignedRequantizePreservesZeroAndSaturation) {
     std::array<int8_t, 3> input{ 125, 126, 127 }, output{};
     for (float scale : { 256.f, 300.125f, 65536.f, std::numeric_limits<float>::max() }) {
         for (int zero : { -128, 1, 127 }) {
-            ext::rvv::spe_requantize_2d<int8_t, int8_t>(input.data(), 0, 3, output.data(), 0, 3, 1, 3, scale, 126, 1.f,
-                                                        zero);
+            rvv::spe_requantize_2d<int8_t, int8_t>(input.data(), 0, 3, output.data(), 0, 3, 1, 3, scale, 126, 1.f,
+                                                   zero);
             EXPECT_EQ(output, (std::array<int8_t, 3>{ -128, static_cast<int8_t>(zero), 127 }));
         }
     }
@@ -1644,10 +1593,10 @@ template <bool RVV> void UnarySaturatedConversionKeepsZeroPoint() {
         spe_unary_config    config{};
         config.op             = spe_unary_op::Sigmoid;
         config.precision_mode = 1;
-        auto candidate        = &ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>;
+        auto candidate        = &scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
-            candidate = &ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>;
+            candidate = &rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>;
         }
 #endif
         candidate(input.data(), 0, pitch, output.data(), 0, pitch, rows, cols, &config, 1e-20f, 0, 1e-20f, 17);
@@ -1678,13 +1627,13 @@ TEST(Pointwise2DScalar, SignedSigmoidRoundsBeforeOddZeroPoint) {
         input[i]   = static_cast<int8_t>(i - 128);
         decoded[i] = (input[i] - 3) * .125f;
     }
-    ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sigmoid>(decoded.data(), 0, sizeof(decoded), sigmoid.data(),
-                                                                   0, sizeof(sigmoid), 1, 256, nullptr);
+    scalar::spe_unary_2d<float, float, spe_unary_op::Sigmoid>(decoded.data(), 0, sizeof(decoded), sigmoid.data(), 0,
+                                                              sizeof(sigmoid), 1, 256, nullptr);
     for (int zero : { -3, 1 }) {
-        ext::scalar::spe_quantize_2d<float, int8_t>(sigmoid.data(), 0, sizeof(sigmoid), expected.data(), 0, 256, 1, 256,
-                                                    1.f, zero);
-        ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>(
-            input.data(), 0, 256, fused.data(), 0, 256, 1, 256, nullptr, .125f, 3, 1.f, zero);
+        scalar::spe_quantize_2d<float, int8_t>(sigmoid.data(), 0, sizeof(sigmoid), expected.data(), 0, 256, 1, 256, 1.f,
+                                               zero);
+        scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>(input.data(), 0, 256, fused.data(), 0, 256,
+                                                                             1, 256, nullptr, .125f, 3, 1.f, zero);
         EXPECT_EQ(fused[131], zero);  // Sigmoid(0) = 0.5 rounds to even zero.
         EXPECT_EQ(fused, expected);
     }
@@ -1715,15 +1664,15 @@ TEST(Pointwise2DRvv, SignedSigmoidPreservesExplicitQdqRounding) {
                         for (int64_t col = 0; col < cols; ++col) {
                             decoded[col] = (float(input[3 + row * pitch + col]) - in_zero) * in_scale;
                         }
-                        ext::rvv::spe_unary_2d<float, float, spe_unary_op::Sigmoid>(
-                            decoded.data(), 0, cols * sizeof(float), sigmoid.data(), 0, cols * sizeof(float), 1, cols,
-                            &config);
+                        rvv::spe_unary_2d<float, float, spe_unary_op::Sigmoid>(decoded.data(), 0, cols * sizeof(float),
+                                                                               sigmoid.data(), 0, cols * sizeof(float),
+                                                                               1, cols, &config);
                         for (int64_t col = 0; col < cols; ++col) {
                             const float code = std::nearbyintf(sigmoid[col] * (1.f / out_scale)) + out_zero;
                             expected[3 + row * pitch + col] = static_cast<int8_t>(std::clamp(code, -128.f, 127.f));
                         }
                     }
-                    ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>(
+                    rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>(
                         input.data(), 3, pitch, actual.data(), 3, pitch, rows, cols, &config, in_scale, in_zero,
                         out_scale, out_zero);
                     ASSERT_EQ(actual, expected) << mode << ":" << cols << ":" << in_scale << ":" << in_zero;
@@ -1789,12 +1738,12 @@ void CheckPitchedAdd(int64_t              rows,
     auto *     actual   = alias == 1 || alias == 3 ? &lhs : alias == 2 ? &rhs : &out;
     auto       expected = *actual;
     for (int64_t r = 0; r < rows; ++r) {
-        mlir::speir::spekernel::rvv::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD, false>(
+        rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD>(
             lhs.data(), lo + r * lp, 1, alias == 3 ? lhs.data() : rhs.data(), ro + r * rp, 1, expected.data(),
-            oo + r * op, 1, cols, cols, cols, scales[0], -17, scales[1], 9, scales[2], 3);
+            oo + r * op, op, 1, cols, 1, cols, scales[0], -17, scales[1], 9, scales[2], 3);
     }
     const auto rounding = ScopedVxrm::Read();
-    ext::rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD>(
+    rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD>(
         lhs.data(), lo, lp, alias == 3 ? lhs.data() : rhs.data(), ro, rp, actual->data(), oo, op, rows, cols, rows,
         cols, scales[0], -17, scales[1], 9, scales[2], 3);
     EXPECT_EQ(ScopedVxrm::Read(), rounding);
@@ -1870,11 +1819,11 @@ TEST(Pointwise2DRvv, SwishRectangleTablePreservesAllCodesAndPitchGaps_Full) {
                 const auto original   = input;
                 auto       expected   = actual;
                 config.precision_mode = 0;
-                ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>(
-                    input.data(), 3, ip, expected.data(), 7, op, rows, cols, &config, in_scale, in_zp, out_scale,
-                    out_zp);
+                rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>(input.data(), 3, ip, expected.data(), 7,
+                                                                                op, rows, cols, &config, in_scale,
+                                                                                in_zp, out_scale, out_zp);
                 config.precision_mode = 1;
-                ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>(
+                rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>(
                     input.data(), 3, ip, actual.data(), 7, op, rows, cols, &config, in_scale, in_zp, out_scale, out_zp);
                 ASSERT_EQ(actual, expected);
                 ASSERT_EQ(input, original);
@@ -1884,7 +1833,7 @@ TEST(Pointwise2DRvv, SwishRectangleTablePreservesAllCodesAndPitchGaps_Full) {
                         inplace_expected[3 + r * ip + c] = expected[7 + r * op + c];
                     }
                 }
-                ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>(
+                rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>(
                     input.data(), 3, ip, input.data(), 3, ip, rows, cols, &config, in_scale, in_zp, out_scale, out_zp);
                 ASSERT_EQ(input, inplace_expected);
             }
@@ -1899,17 +1848,17 @@ template <typename I, typename O, typename Division, bool RVV> void QuantizeDivi
     constexpr int64_t rows = 3, cols = 517, ip = cols + 7, op = cols + 13;
     auto              candidate = [] {
         if constexpr (std::is_void_v<Division>) {
-            return &ext::scalar::spe_quantize_2d<I, O>;
+            return &scalar::spe_quantize_2d<I, O>;
         } else {
-            return &ext::scalar::spe_quantize_2d<I, O, Division>;
+            return &scalar::spe_quantize_2d<I, O, Division>;
         }
     }();
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         if constexpr (std::is_void_v<Division>) {
-            candidate = &ext::rvv::spe_quantize_2d<I, O>;
+            candidate = &rvv::spe_quantize_2d<I, O>;
         } else {
-            candidate = &ext::rvv::spe_quantize_2d<I, O, Division>;
+            candidate = &rvv::spe_quantize_2d<I, O, Division>;
         }
     }
 #endif
@@ -2029,10 +1978,10 @@ template <typename I, typename O, bool RVV> void CheckCastPair() {
             expected[3 + r * op + c] = ref;
         }
     }
-    auto fn = &ext::scalar::spe_cast_2d<I, O>;
+    auto fn = &scalar::spe_cast_2d<I, O>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_cast_2d<I, O>;
+        fn = &rvv::spe_cast_2d<I, O>;
     }
 #endif
     fn(input.data(), 2 * sizeof(IStore), ip * sizeof(IStore), actual.data(), 3 * sizeof(OStore), op * sizeof(OStore),
@@ -2092,10 +2041,10 @@ template <typename T, bool RVV> void CheckExtendedAbs() {
             input[2 + r * ip + c] = v;
         }
     }
-    auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::Abs>;
+    auto fn = &scalar::spe_unary_2d<T, T, spe_unary_op::Abs>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::Abs>;
+        fn = &rvv::spe_unary_2d<T, T, spe_unary_op::Abs>;
     }
 #endif
     fn(input.data(), 2 * sizeof(T), ip * sizeof(T), actual.data(), 3 * sizeof(T), op * sizeof(T), rows, cols, nullptr);
@@ -2131,10 +2080,10 @@ template <typename T, bool RVV> void CheckClip2D(T lo, T hi) {
             input[2 + r * ip + c] = v;
         }
     }
-    auto fn = &ext::scalar::spe_clip_2d<T>;
+    auto fn = &scalar::spe_clip_2d<T>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_clip_2d<T>;
+        fn = &rvv::spe_clip_2d<T>;
     }
 #endif
     fn(input.data(), 2 * sizeof(T), ip * sizeof(T), actual.data(), 3 * sizeof(T), op * sizeof(T), rows, cols, lo, hi);
@@ -2327,10 +2276,10 @@ template <typename T, spe_binary_op op, bool RVV> void CheckGLU2D() {
         return static_cast<T>(act * gf);
     };
 
-    auto fn = &ext::scalar::spe_binary_2d<T, T, T, op>;
+    auto fn = &scalar::spe_binary_2d<T, T, T, op>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
-        fn = &ext::rvv::spe_binary_2d<T, T, T, op>;
+        fn = &rvv::spe_binary_2d<T, T, T, op>;
     }
 #endif
 
@@ -2484,8 +2433,8 @@ template <typename T, spe_binary_op op, bool RVV> void CheckGLU2D() {
             rx[static_cast<size_t>(i)] = static_cast<T>(specials[static_cast<size_t>(i)].second);
         }
         const int64_t stride = n * static_cast<int64_t>(sizeof(T));
-        ext::scalar::spe_binary_2d<T, T, T, op>(lx.data(), 0, stride, rx.data(), 0, stride, exp_scalar.data(), 0,
-                                                stride, 1, n, 1, n);
+        scalar::spe_binary_2d<T, T, T, op>(lx.data(), 0, stride, rx.data(), 0, stride, exp_scalar.data(), 0, stride, 1,
+                                           n, 1, n);
         fn(lx.data(), 0, stride, rx.data(), 0, stride, act.data(), 0, stride, 1, n, 1, n);
         for (int64_t i = 0; i < n; ++i) {
             const float ev = static_cast<float>(exp_scalar[static_cast<size_t>(i)]);
@@ -2549,18 +2498,14 @@ TEST(Pointwise2DScalar, GeGLUKernelsAndArtifactSelection) {
             const int d = static_cast<int>(dt);
             EXPECT_TRUE(SupportsSpeBinary2D(d, d, d, op_id));
             const auto scalar_ns = SelectSpeBinary2DNs(0, d, d, d, op_id);
-            EXPECT_EQ(scalar_ns.scope, SpeKernelScope::kSpeKernelExt);
+            EXPECT_EQ(scalar_ns.scope, SpeKernelScope::kSpeKernel);
             EXPECT_EQ(scalar_ns.arch, SpeKernelArch::kScalar);
             const auto cap0_ns = SelectSpeBinary2DNs(SpeKernelTarget(rvv_arch.value, 0), d, d, d, op_id);
-            EXPECT_EQ(cap0_ns.scope, SpeKernelScope::kSpeKernelExt);
+            EXPECT_EQ(cap0_ns.scope, SpeKernelScope::kSpeKernel);
             EXPECT_EQ(cap0_ns.arch, SpeKernelArch::kScalar);
             const auto rvv_ns = SelectSpeBinary2DNs(SpeKernelTarget(rvv_arch.value, kSpeKernelRvv), d, d, d, op_id);
-            EXPECT_EQ(rvv_ns.scope, SpeKernelScope::kSpeKernelExt);
+            EXPECT_EQ(rvv_ns.scope, SpeKernelScope::kSpeKernel);
             EXPECT_EQ(rvv_ns.arch, SpeKernelArch::kRvv);
-            // Legacy 1D binary selector must reject GeGLU explicitly.
-            EXPECT_THROW(SelectSpeBinaryNs(0, d, d, d, op_id, false), std::invalid_argument);
-            EXPECT_THROW(SelectSpeBinaryNs(SpeKernelTarget(rvv_arch.value, kSpeKernelRvv), d, d, d, op_id, false),
-                         std::invalid_argument);
         }
         // Unsupported dtypes & mixed dtypes must be rejected.
         for (const auto bad_dt : { SpeKernelDType::kFloat64, SpeKernelDType::kInt32, SpeKernelDType::kInt64,
@@ -2583,19 +2528,19 @@ TEST(Pointwise2DScalar, GeGLUKernelsAndArtifactSelection) {
                                          static_cast<int>(SpeKernelDType::kFloat32), op_id),
                      std::invalid_argument);
     }
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::GegluErf>>(
+    ExportedArtifact<&scalar::spe_binary_2d<float, float, float, spe_binary_op::GegluErf>>(
         SelectSpeBinary2DNs(0, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
                             int(SpeKernelDType::kFloat32), int(spe_binary_op::GegluErf)),
         SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::GegluTanh>>(
+    ExportedArtifact<&scalar::spe_binary_2d<float, float, float, spe_binary_op::GegluTanh>>(
         SelectSpeBinary2DNs(0, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
                             int(SpeKernelDType::kFloat32), int(spe_binary_op::GegluTanh)),
         SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluErf>>(
+    ExportedArtifact<&scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluErf>>(
         SelectSpeBinary2DNs(0, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
                             int(SpeKernelDType::kFloat16), int(spe_binary_op::GegluErf)),
         SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluTanh>>(
+    ExportedArtifact<&scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluTanh>>(
         SelectSpeBinary2DNs(0, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
                             int(SpeKernelDType::kFloat16), int(spe_binary_op::GegluTanh)),
         SpeKernelArch::kScalar);
@@ -2614,17 +2559,14 @@ TEST(Pointwise2DScalar, SwiGLUKernelsAndArtifactSelection) {
         const int d = static_cast<int>(dt);
         EXPECT_TRUE(SupportsSpeBinary2D(d, d, d, op_id));
         const auto scalar_ns = SelectSpeBinary2DNs(0, d, d, d, op_id);
-        EXPECT_EQ(scalar_ns.scope, SpeKernelScope::kSpeKernelExt);
+        EXPECT_EQ(scalar_ns.scope, SpeKernelScope::kSpeKernel);
         EXPECT_EQ(scalar_ns.arch, SpeKernelArch::kScalar);
         const auto cap0_ns = SelectSpeBinary2DNs(SpeKernelTarget(rvv_arch.value, 0), d, d, d, op_id);
-        EXPECT_EQ(cap0_ns.scope, SpeKernelScope::kSpeKernelExt);
+        EXPECT_EQ(cap0_ns.scope, SpeKernelScope::kSpeKernel);
         EXPECT_EQ(cap0_ns.arch, SpeKernelArch::kScalar);
         const auto rvv_ns = SelectSpeBinary2DNs(SpeKernelTarget(rvv_arch.value, kSpeKernelRvv), d, d, d, op_id);
-        EXPECT_EQ(rvv_ns.scope, SpeKernelScope::kSpeKernelExt);
+        EXPECT_EQ(rvv_ns.scope, SpeKernelScope::kSpeKernel);
         EXPECT_EQ(rvv_ns.arch, SpeKernelArch::kRvv);
-        EXPECT_THROW(SelectSpeBinaryNs(0, d, d, d, op_id, false), std::invalid_argument);
-        EXPECT_THROW(SelectSpeBinaryNs(SpeKernelTarget(rvv_arch.value, kSpeKernelRvv), d, d, d, op_id, false),
-                     std::invalid_argument);
     }
     for (const auto bad_dt : { SpeKernelDType::kFloat64, SpeKernelDType::kInt32, SpeKernelDType::kInt64,
                                SpeKernelDType::kInt8, SpeKernelDType::kUInt8 }) {
@@ -2641,11 +2583,11 @@ TEST(Pointwise2DScalar, SwiGLUKernelsAndArtifactSelection) {
         SelectSpeBinary2DNs(0, static_cast<int>(SpeKernelDType::kFloat32), static_cast<int>(SpeKernelDType::kFloat16),
                             static_cast<int>(SpeKernelDType::kFloat32), op_id),
         std::invalid_argument);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::Swiglu>>(
+    ExportedArtifact<&scalar::spe_binary_2d<float, float, float, spe_binary_op::Swiglu>>(
         SelectSpeBinary2DNs(0, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
                             int(SpeKernelDType::kFloat32), int(spe_binary_op::Swiglu)),
         SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::Swiglu>>(
+    ExportedArtifact<&scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::Swiglu>>(
         SelectSpeBinary2DNs(0, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
                             int(SpeKernelDType::kFloat16), int(spe_binary_op::Swiglu)),
         SpeKernelArch::kScalar);
@@ -2661,19 +2603,19 @@ TEST(Pointwise2DRvv, ExtendedCastAbsClipLogicalAndBitwiseKernels) {
 TEST(Pointwise2DRvv, GeGLUKernels) {
     SpineArchInfoDef rvv_arch{};
     rvv_arch.fields.core_ext_info.fields.rvv = 1;
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::GegluErf>>(
+    ExportedArtifact<&rvv::spe_binary_2d<float, float, float, spe_binary_op::GegluErf>>(
         SelectSpeBinary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
                             int(SpeKernelDType::kFloat32), int(spe_binary_op::GegluErf)),
         SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::GegluTanh>>(
+    ExportedArtifact<&rvv::spe_binary_2d<float, float, float, spe_binary_op::GegluTanh>>(
         SelectSpeBinary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
                             int(SpeKernelDType::kFloat32), int(spe_binary_op::GegluTanh)),
         SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluErf>>(
+    ExportedArtifact<&rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluErf>>(
         SelectSpeBinary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
                             int(SpeKernelDType::kFloat16), int(spe_binary_op::GegluErf)),
         SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluTanh>>(
+    ExportedArtifact<&rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluTanh>>(
         SelectSpeBinary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
                             int(SpeKernelDType::kFloat16), int(spe_binary_op::GegluTanh)),
         SpeKernelArch::kRvv);
@@ -2686,11 +2628,11 @@ TEST(Pointwise2DRvv, GeGLUKernels) {
 TEST(Pointwise2DRvv, SwiGLUKernels) {
     SpineArchInfoDef rvv_arch{};
     rvv_arch.fields.core_ext_info.fields.rvv = 1;
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::Swiglu>>(
+    ExportedArtifact<&rvv::spe_binary_2d<float, float, float, spe_binary_op::Swiglu>>(
         SelectSpeBinary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
                             int(SpeKernelDType::kFloat32), int(spe_binary_op::Swiglu)),
         SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::Swiglu>>(
+    ExportedArtifact<&rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::Swiglu>>(
         SelectSpeBinary2DNs(rvv_arch.value, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
                             int(SpeKernelDType::kFloat16), int(spe_binary_op::Swiglu)),
         SpeKernelArch::kRvv);

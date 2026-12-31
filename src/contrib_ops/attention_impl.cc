@@ -116,12 +116,11 @@ template <typename T, int MB, int NB, bool Transposed> Kernels LookupAttentionKe
         result.value_nk_view = true;
     }
     result.copy    = sk::get_spe_memcpy2d_function(arch, sizeof(T));
-    result.softmax = sk::get_spe_softmax_nc_function(arch, typeid(T));
-    result.scale   = sk::get_spe_binary_function(arch, typeid(T), typeid(T), typeid(T), sk::spe_binary_op::MUL, true);
+    result.softmax = pointwise::SelectSoftmax<T>(arch);
+    result.scale   = pointwise::SelectBinary<T, sk::spe_binary_op::MUL>(arch);
     // The score and mask buffers contain native _Float16 or float elements.
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, _Float16>) {
-        result.add_mask =
-            sk::get_spe_binary_function(arch, typeid(T), typeid(T), typeid(T), sk::spe_binary_op::ADD, false);
+        result.add_mask = pointwise::SelectBinary<T, sk::spe_binary_op::ADD>(arch);
     }
     if constexpr (std::is_same_v<T, _spe_fp16_> && MB == 16 && NB == 32 && !Transposed) {
         namespace ske      = mlir::speir::spekernel_ext;
@@ -459,7 +458,7 @@ void AddScoreMasksTile(const Context &  c,
             const int64_t offset = head_offset + (q_begin + row) * strides[2];
             if (contiguous) {
                 c.kernels->add_mask(dst, 0, element, static_cast<char *>(mask.data) + offset, 0, element, dst, 0,
-                                    element, cols, cols, cols);
+                                    element, 1, cols, 1, cols);
             } else {
                 for (int64_t col = 0; col < cols; ++col) {
                     dst[col] = static_cast<T>(float(dst[col]) + Load<T>(mask, offset + col * strides[3]));
@@ -533,7 +532,7 @@ void AddScoreMasks(const Context &  c,
             const auto offset = head_offset + (q + row) * strides[2];
             if (contiguous) {
                 c.kernels->add_mask(dst, 0, element, static_cast<char *>(mask.data) + offset, 0, element, dst, 0,
-                                    element, count, count, count);
+                                    element, 1, count, 1, count);
             } else {
                 for (int64_t col = 0; col < c.sequence; ++col) {
                     dst[col] = static_cast<T>(float(dst[col]) + Load<T>(mask, offset + col * strides[3]));
@@ -545,7 +544,7 @@ void AddScoreMasks(const Context &  c,
 
 template <typename T> void Scale(const Kernels & k, T * data, T factor, int64_t count) {
     if (factor != T(1)) {
-        k.scale(data, 0, sizeof(T), &factor, 0, sizeof(T), data, 0, sizeof(T), count, 1, count);
+        k.scale(data, 0, sizeof(T), &factor, 0, sizeof(T), data, 0, sizeof(T), 1, count, 1, 1);
     }
 }
 
@@ -605,7 +604,7 @@ void NormalizeAndPack(const Context &  c,
     const int64_t sc = CeilDiv(c.sequence, k.kb), ab = k.mb * k.kb * element;
     Scale(k, scores, static_cast<T>(c.attributes.qk_scale), rows * c.sequence);
     AddScoreMasks(c, inputs, scores, b, h, q, rows);
-    k.softmax(scores, 0, stride, scores, 0, stride, rows, c.sequence, scratch);
+    k.softmax(scores, 0, { stride, element }, scores, 0, { stride, element }, rows, c.sequence, scratch);
     k.pack_a(scores, 0, { stride, element }, packed, 0, { sc * ab, ab }, { rows, c.sequence },
              { CeilDiv(rows, k.mb), sc, k.mb, k.kb }, pad);
 }
@@ -861,7 +860,7 @@ void RunFlashSlices(const Context &   c,
                         }
                     }
                     k.pv_acc(p_packed_sub, { kc_cur * ab, ab }, v_tile, { kc_cur * bb, bb }, o_sub,
-                             { dn * k.acc_tile_bytes, k.acc_tile_bytes }, sub_rows, Dv, kc_cur, first_block);
+                             { dn * k.acc_tile_bytes, k.acc_tile_bytes }, sub_rows, Dv, valid_k, first_block);
                 }
             }
         }

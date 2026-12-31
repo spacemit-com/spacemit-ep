@@ -148,17 +148,17 @@ std::vector<EntryCase> AllRegisteredCases() {
 
     return {
         // spekernel_ext entries (ordered to mirror kEntries)
-        { "spekernel_ext", "spe_conv2d_transpose_finalize_quantize", true,  {},              "",                                       {},              ""                                               },
-        { "spekernel_ext",
+        { "spekernel",     "spe_conv2d_transpose_finalize_quantize", true,  {},              "",                                       {},              ""                                               },
+        { "spekernel",
          "spe_col2im_2d_nc",                                         false,
          {},
          "float, float, 1, 1, 1, 1",                                                                                                   {},
          "_spe_fp16_, int64_t, 5, 7, 2, 3"                                                                                                                                                               },
-        { "spekernel_ext", "spe_col2im_2d_nc_common",                false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
+        { "spekernel",     "spe_col2im_2d_nc_common",                false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
         { "spekernel_ext", "spe_conv2d_transpose_mmt4d_pack_weight", false, {},              kPackWDef,                                {},              kPackWExp                                        },
-        { "spekernel_ext", "spe_conv2d_transpose_finalize",          false, {},              "float",                                  {},              "_spe_fp16_"                                     },
-        { "spekernel_ext", "spe_cast_2d",                            false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
-        { "spekernel_ext", "spe_clip_2d",                            false, {},              "float",                                  {},              "_spe_fp16_"                                     },
+        { "spekernel",     "spe_conv2d_transpose_finalize",          false, {},              "float",                                  {},              "_spe_fp16_"                                     },
+        { "spekernel",     "spe_cast_2d",                            false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
+        { "spekernel",     "spe_clip_2d",                            false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel_ext", "spe_logical_unary_2d",                   false, sem_logical_def,
          "mlir::speir::spekernel_ext::spe_logical_op::Not",                                                                            sem_logical_exp,
          "mlir::speir::spekernel_ext::spe_logical_op::Xor"                                                                                                                                               },
@@ -171,38 +171,36 @@ std::vector<EntryCase> AllRegisteredCases() {
         { "spekernel_ext", "spe_bitwise_binary_2d",                  false, sem_bitwise_def,
          "float, mlir::speir::spekernel_ext::spe_bitwise_op::Not",                                                                     sem_bitwise_exp,
          "_spe_fp16_, mlir::speir::spekernel_ext::spe_bitwise_op::ShiftRight"                                                                                                                            },
-        { "spekernel_ext",
+        { "spekernel",
          "spe_unary_2d",                                             false,
          {},
          "float, float, spe_unary_op::UNARY_NONE",                                                                                     sem_unary_exp,
          "_spe_fp16_, int64_t, spe_unary_op::GeluTanh"                                                                                                                                                   },
-        { "spekernel_ext",
+        { "spekernel",
          "spe_binary_2d",                                            false,
          {},
          "float, float, float, spe_binary_op::BINARY_NONE",                                                                            sem_binary_exp,
          "int8_t, uint8_t, int64_t, spe_binary_op::GegluTanh"                                                                                                                                            },
-        { "spekernel_ext",
+        { "spekernel",
          "spe_unary_2d_quantize",                                    false,
          {},
          "float, float, spe_unary_op::UNARY_NONE",                                                                                     sem_unary_exp,
          "_spe_fp16_, int64_t, spe_unary_op::GeluTanh"                                                                                                                                                   },
-        { "spekernel_ext",
+        { "spekernel",
          "spe_binary_2d_quantize",                                   false,
          {},
          "float, float, float, spe_binary_op::BINARY_NONE",                                                                            sem_binary_exp,
          "int8_t, uint8_t, int64_t, spe_binary_op::GegluTanh"                                                                                                                                            },
-        { "spekernel_ext", "spe_quantize_2d",                        false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
-        { "spekernel_ext", "spe_dequantize_2d",                      false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
-        { "spekernel_ext", "spe_requantize_2d",                      false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
+        { "spekernel",     "spe_quantize_2d",                        false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
+        { "spekernel",     "spe_dequantize_2d",                      false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
+        { "spekernel",     "spe_requantize_2d",                      false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
         { "spekernel_ext", "spe_layernorm_quantize_nc",              false, {},              "float",                                  {},              "_spe_fp16_"                                     },
-        { "spekernel_ext", "spe_layernorm_nc",                       false, {},              "float",                                  {},              "_spe_fp16_"                                     },
+        { "spekernel",     "spe_layernorm_nc",                       false, {},              "float",                                  {},              "_spe_fp16_"                                     },
 
         // spekernel core entries
         { "spekernel",     "spe_memcpy",                             false, {},              "",                                       {},              ""                                               },
         { "spekernel",     "spe_memcpy2d",                           false, {},              "4",                                      {},              "2"                                              },
-        { "spekernel",     "spe_memcpy2d_quantize",                  false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel",     "spe_fill_n",                             false, {},              "4",                                      {},              "2"                                              },
-        { "spekernel",     "spe_cast",                               false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
         { "spekernel",     "spe_permute",                            false, {},              "4",                                      {},              "2"                                              },
         { "spekernel",
          "spe_pack_v2",                                              false,
@@ -218,128 +216,62 @@ std::vector<EntryCase> AllRegisteredCases() {
           "mlir::speir::PackedPtr<std::array<std::byte, 4>, mlir::speir::Tile2D<16, 16>>, 1, 1, 1, 1, 1, 1",                           {},
          "mlir::speir::ConstPackedPtr<std::array<std::byte, 2>, mlir::speir::Tile2D<1, 1>>, "
           "mlir::speir::PackedPtr<std::array<std::byte, 2>, mlir::speir::Tile2D<32, 17>>, 5, 7, 2, 3, 4, 6"                                                                                              },
-        { "spekernel",
-         "spe_binary",                                               false,
-         {},
-         "float, float, float, spe_binary_op::BINARY_NONE, false",                                                                     sem_binary_exp,
-         "_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::GegluTanh, true"                                                                                                                            },
-        { "spekernel",
-         "spe_unary",                                                false,
-         {},
-         "float, float, spe_unary_op::UNARY_NONE",                                                                                     sem_unary_exp,
-         "_spe_fp16_, _spe_fp16_, spe_unary_op::GeluTanh"                                                                                                                                                },
-        { "spekernel",
-         "spe_reduce_avg_cn",                                        false,
-         {},
-         "float, float, EPILOGUE_TYPE_MINMAXCLIP",                                                                                     {},
-         "_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP"                                                                                                                                              },
-        { "spekernel",
-         "spe_reduce_sum_cn",                                        false,
-         {},
-         "float, float, EPILOGUE_TYPE_MINMAXCLIP",                                                                                     {},
-         "_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP"                                                                                                                                              },
-        { "spekernel",
-         "spe_reduce_max_cn",                                        false,
-         {},
-         "float, float, EPILOGUE_TYPE_NONE",                                                                                           {},
-         "_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE"                                                                                                                                                    },
-        { "spekernel",
-         "spe_reduce_avg_nc",                                        false,
-         {},
-         "float, float, EPILOGUE_TYPE_MINMAXCLIP",                                                                                     {},
-         "_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP"                                                                                                                                              },
-        { "spekernel",
-         "spe_reduce_sum_nc",                                        false,
-         {},
-         "float, float, EPILOGUE_TYPE_MINMAXCLIP",                                                                                     {},
-         "_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP"                                                                                                                                              },
-        { "spekernel",
-         "spe_reduce_max_nc",                                        false,
-         {},
-         "float, float, EPILOGUE_TYPE_NONE",                                                                                           {},
-         "_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE"                                                                                                                                                    },
         { "spekernel_ext", "spe_log_softmax_nc",                     false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel_ext", "spe_log_softmax_cn",                     false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel",     "spe_softmax_nc",                         false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel",     "spe_softmax_cn",                         false, {},              "float",                                  {},              "_spe_fp16_"                                     },
-        { "spekernel_ext", "spe_softmax_nc",                         false, {},              "float",                                  {},              "_spe_fp16_"                                     },
-        { "spekernel_ext", "spe_softmax_cn",                         false, {},              "float",                                  {},              "_spe_fp16_"                                     },
         { "spekernel",     "spe_mmt4d_v2",                           false, {},              kMmtDef,                                  {},              kMmtExp                                          },
         { "spekernel",     "spe_mmt4d_add_v2",                       false, {},              kMmtDef,                                  {},              kMmtExp                                          },
         { "spekernel",     "spe_direct_conv2d_v2",                   false, {},              kDirDef,                                  {},              kDirExp                                          },
         { "spekernel",     "spe_mmt4d_quantize_v2",                  false, {},              kMmtDef,                                  {},              kMmtExp                                          },
         { "spekernel",     "spe_mmt4d_add_quantize_v2",              false, {},              kMmtDef,                                  {},              kMmtExp                                          },
         { "spekernel",     "spe_direct_conv2d_quantize_v2",          false, {},              kDirDef,                                  {},              kDirExp                                          },
-        { "spekernel",     "spe_quantize",                           false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
-        { "spekernel",
-         "spe_quantize_with_scale_type",                             false,
-         {},
-         "float, float, float",                                                                                                        {},
-         "_spe_fp16_, float, int64_t"                                                                                                                                                                    },
-        { "spekernel",     "spe_dequantize",                         false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
-        { "spekernel",
-         "spe_binary_quantize",                                      false,
-         {},
-         "float, float, float, spe_binary_op::BINARY_NONE, false",                                                                     sem_binary_exp,
-         "int8_t, uint8_t, int64_t, spe_binary_op::GegluTanh, true"                                                                                                                                      },
-        { "spekernel",
-         "spe_unary_quantize",                                       false,
-         {},
-         "float, float, spe_unary_op::UNARY_NONE",                                                                                     sem_unary_exp,
-         "_spe_fp16_, int64_t, spe_unary_op::GeluTanh"                                                                                                                                                   },
-
-        // Remaining spekernel_ext entries
         { "spekernel_ext", "spe_colsum_colscale_hp",                 false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
         { "spekernel_ext", "spe_col_scale",                          false, {},              "float, float",                           {},              "_spe_fp16_, int64_t"                            },
         { "spekernel_ext", "spe_colsum",                             false, {},              "float, int32_t",                         {},              "_spe_fp16_, int64_t"                            },
-        { "spekernel_ext", "spe_pool2d_avg_quantize_nc",             false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
-        { "spekernel_ext",
+        { "spekernel",     "spe_pool2d_avg_quantize_nc",             false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
+        { "spekernel",
          "spe_direct_conv2d_pack",                                   false,
          {},
          "mlir::speir::PackedPtr<float, mlir::speir::Tile2D<16, 8>>",                                                                  {},
          "mlir::speir::PackedPtr<_spe_fp16_, mlir::speir::Tile2D<32, 19>>"                                                                                                                               },
-        { "spekernel_ext", "spe_im2col_2d_nc",                       false, {},              "float, 1, 1, 1, 1",                      {},              "_spe_fp16_, 5, 7, 2, 3"                         },
-        { "spekernel_ext", "spe_im2col_2d_nc_common",                false, {},              "float",                                  {},              "_spe_fp16_"                                     },
-        { "spekernel_ext", "spe_conv2d_dw_nc",                       false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
-        { "spekernel_ext",
+        { "spekernel",     "spe_im2col_2d_nc",                       false, {},              "float, 1, 1, 1, 1",                      {},              "_spe_fp16_, 5, 7, 2, 3"                         },
+        { "spekernel",     "spe_im2col_2d_nc_common",                false, {},              "float",                                  {},              "_spe_fp16_"                                     },
+        { "spekernel",     "spe_conv2d_dw_nc",                       false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
+        { "spekernel",
          "spe_conv2d_dw_nc_common",                                  false,
          epi_none,                                                                           "float, 1, EPILOGUE_TYPE_NONE",
          {},
          "_spe_fp16_, 17, EPILOGUE_TYPE_MINMAXCLIP_REQUANT"                                                                                                                                              },
-        { "spekernel_ext",
+        { "spekernel",
          "spe_conv2d_gdw_nc",                                        false,
          epi_none,                                                                           "float, 16, 2, EPILOGUE_TYPE_NONE",
          {},
          "_spe_fp16_, 17, 8, EPILOGUE_TYPE_MINMAXCLIP_REQUANT"                                                                                                                                           },
-        { "spekernel_ext", "spe_pool2d_avg_nc",                      false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
-        { "spekernel_ext", "spe_pool2d_max_nc",                      false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
+        { "spekernel",     "spe_pool2d_avg_nc",                      false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
+        { "spekernel",     "spe_pool2d_max_nc",                      false, epi_none,        kWinDef,                                  {},              kWinExp                                          },
         { "spekernel_ext", "spe_mv_v2",                              false, epi_none,        kMvDef,                                   {},              kMvExp                                           },
-        { "spekernel_ext", "spe_reduce_nc",                          false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",
+        { "spekernel",     "spe_reduce_nc",                          false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum", sem_reduce_exp,
+         "_spe_fp16_, int64_t, spe_reduce_op::ReduceMean"                                                                                                                                                },
+        { "spekernel",     "spe_reduce_cn",                          false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum", sem_reduce_exp,
+         "_spe_fp16_, int64_t, spe_reduce_op::ReduceMean"                                                                                                                                                },
+        { "spekernel",     "spe_reduce_quantize_nc",                 false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",
          sem_reduce_exp,                                                                                                                                "_spe_fp16_, int64_t, spe_reduce_op::ReduceMean" },
-        { "spekernel_ext", "spe_reduce_cn",                          false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",
+        { "spekernel",     "spe_reduce_quantize_cn",                 false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",
          sem_reduce_exp,                                                                                                                                "_spe_fp16_, int64_t, spe_reduce_op::ReduceMean" },
-        { "spekernel_ext", "spe_reduce_quantize_nc",                 false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",
-         sem_reduce_exp,                                                                                                                                "_spe_fp16_, int64_t, spe_reduce_op::ReduceMean" },
-        { "spekernel_ext", "spe_reduce_quantize_cn",                 false, sem_reduce_def,  "float, float, spe_reduce_op::ReduceSum",
-         sem_reduce_exp,                                                                                                                                "_spe_fp16_, int64_t, spe_reduce_op::ReduceMean" },
-        { "spekernel_ext",
-         "spe_unary",                                                false,
-         {},
-         "float, float, spe_unary_op::UNARY_NONE",                                                                                     sem_unary_exp,
-         "_spe_fp16_, _spe_fp16_, spe_unary_op::GeluTanh"                                                                                                                                                },
         { "spekernel_ext", "spe_gather",                             false, {},              "0, ",                                    {},              "2, int32_t"                                     },
-        { "spekernel_ext",
+        { "spekernel",
          "spe_resize2d_linear_nc",                                   false,
          {},
          "float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC",                               {},
          "_spe_fp16_, 17, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL"                                                                                             },
-        { "spekernel_ext",
+        { "spekernel",
          "spe_resize2d_nearest_nc",                                  false,
          {},
          "float, 32, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC, "
-          "mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR",                                                 {},
+          "mlir::speir::spekernel::spe_resize2d_nearest_mode::NEAREST_MODE_FLOOR",                                                     {},
          "_spe_fp16_, 17, mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL, "
-          "mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR"                                                                                                       },
+          "mlir::speir::spekernel::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR"                                                                                                           },
         { "spekernel_ext", "spe_conv2d_mmt4d_pack_weight",           false, {},              kPackWDef,                                {},              kPackWExp                                        },
         { "spekernel_ext", "spe_conv2d_expand_mmt4d_pack_weight",    false, {},              kPackWDef,                                {},              kPackWExp                                        },
         { "spekernel_ext",
@@ -347,8 +279,8 @@ std::vector<EntryCase> AllRegisteredCases() {
          {},
          "mlir::speir::PackedPtr<float, mlir::speir::Tile2D<1, 1>>",                                                                   {},
          "mlir::speir::PackedPtr<_spe_fp16_, mlir::speir::Tile2D<17, 19>>"                                                                                                                               },
-        { "spekernel_ext", "spe_conv2d_dw_pack_weight",              false, {},              "float",                                  {},              "_spe_fp16_"                                     },
-        { "spekernel_ext", "spe_conv2d_gdw_pack_weight",             false, {},              "float",                                  {},              "_spe_fp16_"                                     },
+        { "spekernel",     "spe_conv2d_dw_pack_weight",              false, {},              "float",                                  {},              "_spe_fp16_"                                     },
+        { "spekernel",     "spe_conv2d_gdw_pack_weight",             false, {},              "float",                                  {},              "_spe_fp16_"                                     },
     };
 }
 
@@ -375,7 +307,7 @@ std::string EmitSingleCallForwardSource(const std::string &               name_s
 
 TEST(KernelAbiTemplateTest, AllRegisteredEntriesMatchTemplatesAndCrossNamespaceLookup) {
     const auto cases = AllRegisteredCases();
-    ASSERT_EQ(cases.size(), 79u);
+    ASSERT_EQ(cases.size(), 61u);
     std::set<std::pair<std::string, std::string>> seen;
 
     for (const auto & item : cases) {
@@ -417,19 +349,13 @@ TEST(KernelAbiTemplateTest, AllRegisteredEntriesMatchTemplatesAndCrossNamespaceL
             << "explicit MakeTemplate: " << item.name_space << "::" << item.func_name;
     }
 
-    // Same-name cross-namespace entries remain distinct rows with matching templates.
-    for (const char * name : { "spe_unary", "spe_softmax_nc", "spe_softmax_cn" }) {
-        const KernelAbi * core = GetKernelAbi("spekernel", name);
-        const KernelAbi * ext  = GetKernelAbi("spekernel_ext", name);
-        ASSERT_NE(core, nullptr) << name;
-        ASSERT_NE(ext, nullptr) << name;
-        EXPECT_NE(core, ext) << name;
-        EXPECT_EQ(core->name_space, "spekernel");
-        EXPECT_EQ(ext->name_space, "spekernel_ext");
-        if (std::string(name) != "spe_unary") {
-            EXPECT_NE(core->selector, ext->selector) << name;
-        }
-        EXPECT_NE(GetKernelAbi(name), nullptr) << name;
+    for (const char * name : { "spe_unary_2d", "spe_softmax_nc", "spe_softmax_cn", "spe_reduce_nc", "spe_reduce_cn" }) {
+        EXPECT_NE(GetKernelAbi("spekernel", name), nullptr) << name;
+        EXPECT_EQ(GetKernelAbi("spekernel_ext", name), nullptr) << name;
+    }
+    for (const char * name :
+         { "spe_unary", "spe_cast", "spe_binary", "spe_quantize_with_scale_type", "spe_reduce_sum_nc" }) {
+        EXPECT_EQ(GetKernelAbi(name), nullptr) << name;
     }
     EXPECT_EQ(GetKernelAbi("spekernel", "no_such_kernel"), nullptr);
     EXPECT_EQ(GetKernelAbi("no_such_kernel"), nullptr);
@@ -439,32 +365,6 @@ TEST(KernelAbiTemplateTest, AllRegisteredEntriesMatchTemplatesAndCrossNamespaceL
 }
 
 TEST(KernelAbiTemplateTest, SubtleDefaultsEmptyOverridesAndEpilogueAsymmetry) {
-    // spe_cast defaults out_dtype to "float", NOT dtype; explicit "" stays "".
-    {
-        const KernelAbi * abi = GetKernelAbi("spekernel", "spe_cast");
-        ASSERT_NE(abi, nullptr);
-        const ir::Expr absent = MakeRawCall(
-            "spe_cast", {
-                            { "spe.name_space", std::string("spekernel") },
-                            { "spe.dtype",      std::string("int8_t")    }
-        });
-        const ir::Expr empty = MakeRawCall("spe_cast", {
-                                                           { "spe.name_space", std::string("spekernel") },
-                                                           { "spe.dtype",      std::string("int8_t")    },
-                                                           { "spe.out_dtype",  std::string("")          }
-        });
-        const ir::Expr expl  = MakeRawCall("spe_cast", {
-                                                          { "spe.name_space", std::string("spekernel") },
-                                                          { "spe.dtype",      std::string("int8_t")    },
-                                                          { "spe.out_dtype",  std::string("double")    }
-        });
-        EXPECT_EQ(abi->template_maker(absent.As<ir::Call>()), "int8_t, float");
-        EXPECT_EQ(MakeTemplate(absent.As<ir::Call>()), "int8_t, float");
-        EXPECT_EQ(abi->template_maker(empty.As<ir::Call>()), "int8_t, ");
-        EXPECT_EQ(MakeTemplate(empty.As<ir::Call>()), "int8_t, ");
-        EXPECT_EQ(abi->template_maker(expl.As<ir::Call>()), "int8_t, double");
-    }
-
     // spe_colsum defaults out_dtype to "int32_t", NOT dtype; explicit "" stays "".
     {
         const KernelAbi * abi = GetKernelAbi("spekernel_ext", "spe_colsum");
@@ -493,25 +393,16 @@ TEST(KernelAbiTemplateTest, SubtleDefaultsEmptyOverridesAndEpilogueAsymmetry) {
     // Contrast: spe_cast_2d inherits out_dtype from dtype when absent.
     {
         const ir::Expr absent = MakeRawCall("spe_cast_2d", {
-                                                               { "spe.name_space", std::string("spekernel_ext") },
-                                                               { "spe.dtype",      std::string("int8_t")        }
+                                                               { "spe.name_space", std::string("spekernel") },
+                                                               { "spe.dtype",      std::string("int8_t")    }
         });
         EXPECT_EQ(MakeTemplate(absent.As<ir::Call>()), "int8_t, int8_t");
     }
 
-    // spe_unary ignores out_dtype, whereas spe_unary_2d / spe_unary_2d_quantize / spe_unary_quantize honor it.
     {
-        const ir::Expr u = MakeRawCall("spe_unary", {
-                                                        { "spe.name_space", std::string("spekernel")  },
-                                                        { "spe.dtype",      std::string("float")      },
-                                                        { "spe.out_dtype",  std::string("int8_t")     },
-                                                        { "spe.semantic",   std::string("pd_op.relu") }
-        });
-        EXPECT_EQ(MakeTemplate(u.As<ir::Call>()), "float, float, spe_unary_op::Relu");
         for (const auto & [ns, fn] : std::vector<std::pair<std::string, std::string>>{
-                 { "spekernel_ext", "spe_unary_2d"          },
-                 { "spekernel_ext", "spe_unary_2d_quantize" },
-                 { "spekernel",     "spe_unary_quantize"    }
+                 { "spekernel", "spe_unary_2d"          },
+                 { "spekernel", "spe_unary_2d_quantize" },
         }) {
             const ir::Expr q = MakeRawCall(fn, {
                                                    { "spe.name_space", ns                        },
@@ -523,53 +414,24 @@ TEST(KernelAbiTemplateTest, SubtleDefaultsEmptyOverridesAndEpilogueAsymmetry) {
         }
     }
 
-    // spe_binary ignores lhs_dtype/rhs_dtype/out_dtype, whereas spe_binary_quantize honors them.
     {
-        const ir::Expr b = MakeRawCall("spe_binary", {
-                                                         { "spe.name_space",    std::string("spekernel") },
-                                                         { "spe.dtype",         std::string("float")     },
-                                                         { "spe.lhs_dtype",     std::string("int8_t")    },
-                                                         { "spe.rhs_dtype",     std::string("uint8_t")   },
-                                                         { "spe.out_dtype",     std::string("int32_t")   },
-                                                         { "spe.semantic",      std::string("pd_op.add") },
-                                                         { "spe.vector_scalar", 1                        }
+        const ir::Expr bq = MakeRawCall("spe_binary_2d_quantize", {
+                                                                      { "spe.name_space", std::string("spekernel") },
+                                                                      { "spe.dtype",      std::string("float")     },
+                                                                      { "spe.lhs_dtype",  std::string("int8_t")    },
+                                                                      { "spe.rhs_dtype",  std::string("uint8_t")   },
+                                                                      { "spe.out_dtype",  std::string("int32_t")   },
+                                                                      { "spe.semantic",   std::string("pd_op.add") },
         });
-        EXPECT_EQ(MakeTemplate(b.As<ir::Call>()), "float, float, float, spe_binary_op::ADD, true");
-        const ir::Expr bq = MakeRawCall("spe_binary_quantize", {
-                                                                   { "spe.name_space",    std::string("spekernel") },
-                                                                   { "spe.dtype",         std::string("float")     },
-                                                                   { "spe.lhs_dtype",     std::string("int8_t")    },
-                                                                   { "spe.rhs_dtype",     std::string("uint8_t")   },
-                                                                   { "spe.out_dtype",     std::string("int32_t")   },
-                                                                   { "spe.semantic",      std::string("pd_op.add") },
-                                                                   { "spe.vector_scalar", 1                        }
-        });
-        EXPECT_EQ(MakeTemplate(bq.As<ir::Call>()), "int8_t, uint8_t, int32_t, spe_binary_op::ADD, true");
+        EXPECT_EQ(MakeTemplate(bq.As<ir::Call>()), "int8_t, uint8_t, int32_t, spe_binary_op::ADD");
     }
 
-    // Core reduce ops ignore out_dtype, whereas ext reduce ops honor it.
-    for (const char * fn : { "spe_reduce_avg_cn", "spe_reduce_sum_cn", "spe_reduce_avg_nc", "spe_reduce_sum_nc" }) {
-        const ir::Expr r = MakeRawCall(fn, {
-                                               { "spe.name_space", std::string("spekernel")  },
-                                               { "spe.dtype",      std::string("_spe_fp16_") },
-                                               { "spe.out_dtype",  std::string("int32_t")    }
-        });
-        EXPECT_EQ(MakeTemplate(r.As<ir::Call>()), "_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_MINMAXCLIP") << fn;
-    }
-    for (const char * fn : { "spe_reduce_max_cn", "spe_reduce_max_nc" }) {
-        const ir::Expr r = MakeRawCall(fn, {
-                                               { "spe.name_space", std::string("spekernel")  },
-                                               { "spe.dtype",      std::string("_spe_fp16_") },
-                                               { "spe.out_dtype",  std::string("int32_t")    }
-        });
-        EXPECT_EQ(MakeTemplate(r.As<ir::Call>()), "_spe_fp16_, _spe_fp16_, EPILOGUE_TYPE_NONE") << fn;
-    }
     for (const char * fn : { "spe_reduce_nc", "spe_reduce_cn", "spe_reduce_quantize_nc", "spe_reduce_quantize_cn" }) {
         const ir::Expr r = MakeRawCall(fn, {
-                                               { "spe.name_space", std::string("spekernel_ext") },
-                                               { "spe.dtype",      std::string("int8_t")        },
-                                               { "spe.out_dtype",  std::string("int32_t")       },
-                                               { "spe.semantic",   std::string("pd_op.min")     }
+                                               { "spe.name_space", std::string("spekernel") },
+                                               { "spe.dtype",      std::string("int8_t")    },
+                                               { "spe.out_dtype",  std::string("int32_t")   },
+                                               { "spe.semantic",   std::string("pd_op.min") }
         });
         EXPECT_EQ(MakeTemplate(r.As<ir::Call>()), "int8_t, int32_t, spe_reduce_op::ReduceMin") << fn;
     }
@@ -578,8 +440,9 @@ TEST(KernelAbiTemplateTest, SubtleDefaultsEmptyOverridesAndEpilogueAsymmetry) {
     // while succeeding with EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP on mmt4d/direct_conv2d.
     for (const char * fn : { "spe_pool2d_avg_quantize_nc", "spe_pool2d_avg_nc", "spe_pool2d_max_nc", "spe_conv2d_dw_nc",
                              "spe_conv2d_dw_nc_common", "spe_conv2d_gdw_nc", "spe_mv_v2" }) {
-        const ir::Expr call = MakeRawCall(fn, {
-                                                  { "spe.name_space", std::string("spekernel_ext") }
+        const ir::Expr call =
+            MakeRawCall(fn, {
+                                { "spe.name_space", std::string(fn) == "spe_mv_v2" ? "spekernel_ext" : "spekernel" }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(call.As<ir::Call>()); }, "unsupported SPE epilogue type 0");
     }
@@ -605,11 +468,9 @@ TEST(KernelAbiTemplateTest, SubtleDefaultsEmptyOverridesAndEpilogueAsymmetry) {
         { static_cast<int>(EPILOGUE_TYPE_MINMAXCLIP_DEQUANT),             "EPILOGUE_TYPE_MINMAXCLIP_DEQUANT"          },
     };
     for (const auto & [code, token] : epilogues) {
-        const ir::Expr call =
-            MakeRawCall("spe_conv2d_dw_nc_common",
-                        {
-                            { "spe.name_space",    std::string("spekernel_ext") },
-                            { "spe.epilogue_type", code                         }
+        const ir::Expr call = MakeRawCall("spe_conv2d_dw_nc_common", {
+                                                                         { "spe.name_space",    std::string("spekernel") },
+                                                                         { "spe.epilogue_type", code                     }
         });
         EXPECT_EQ(MakeTemplate(call.As<ir::Call>()), "float, 1, " + token);
     }
@@ -617,16 +478,15 @@ TEST(KernelAbiTemplateTest, SubtleDefaultsEmptyOverridesAndEpilogueAsymmetry) {
         const ir::Expr bad_coord =
             MakeRawCall("spe_resize2d_linear_nc",
                         {
-                            { "spe.name_space",      std::string("spekernel_ext") },
-                            { "spe.coordinate_mode", 9                            }
+                            { "spe.name_space",      std::string("spekernel") },
+                            { "spe.coordinate_mode", 9                        }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(bad_coord.As<ir::Call>()); },
                                "unsupported SPE coordinate mode");
-        const ir::Expr bad_nearest =
-            MakeRawCall("spe_resize2d_nearest_nc",
-                        {
-                            { "spe.name_space",   std::string("spekernel_ext") },
-                            { "spe.nearest_mode", 9                            }
+        const ir::Expr bad_nearest = MakeRawCall(
+            "spe_resize2d_nearest_nc", {
+                                           { "spe.name_space",   std::string("spekernel") },
+                                           { "spe.nearest_mode", 9                        }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(bad_nearest.As<ir::Call>()); },
                                "unsupported SPE nearest mode");
@@ -638,8 +498,8 @@ TEST(KernelAbiTemplateTest, ReadTemplateContextValidationAndErrorOrdering) {
     for (const char * key : { "spe.dtype", "spe.lhs_dtype", "spe.rhs_dtype", "spe.out_dtype" }) {
         const ir::Expr call =
             MakeRawCall("spe_clip_2d", {
-                                           { "spe.name_space", std::string("spekernel_ext") },
-                                           { key,              123                          }
+                                           { "spe.name_space", std::string("spekernel") },
+                                           { key,              123                      }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(call.As<ir::Call>()); },
                                std::string("SPE attr ") + key + " must be string");
@@ -652,7 +512,7 @@ TEST(KernelAbiTemplateTest, ReadTemplateContextValidationAndErrorOrdering) {
         { "spekernel_ext", "spe_gather",            {}                                                       },
         { "spekernel",     "spe_fill_n",            {}                                                       },
         { "spekernel",     "spe_memcpy",            {}                                                       },
-        { "spekernel_ext", "spe_clip_2d",           {}                                                       },
+        { "spekernel",     "spe_clip_2d",           {}                                                       },
     };
     for (const auto & [ns, fn, extra] : non_dtype_cases) {
         auto attrs              = extra;
@@ -683,9 +543,9 @@ TEST(KernelAbiTemplateTest, ReadTemplateContextValidationAndErrorOrdering) {
     {
         const ir::Expr bad_out_and_dtype =
             MakeRawCall("spe_clip_2d", {
-                                           { "spe.name_space", std::string("spekernel_ext") },
-                                           { "spe.dtype",      std::string("bad_dtype")     },
-                                           { "spe.out_dtype",  42                           }
+                                           { "spe.name_space", std::string("spekernel") },
+                                           { "spe.dtype",      std::string("bad_dtype") },
+                                           { "spe.out_dtype",  42                       }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(bad_out_and_dtype.As<ir::Call>()); },
                                "SPE attr spe.out_dtype must be string");
@@ -706,8 +566,8 @@ TEST(KernelAbiTemplateTest, ReadTemplateContextValidationAndErrorOrdering) {
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(bad_bit.As<ir::Call>()); }, "unsupported SPE bitwise op");
         const ir::Expr bad_red = MakeRawCall("spe_reduce_nc", {
-                                                                  { "spe.name_space", std::string("spekernel_ext") },
-                                                                  { "spe.semantic",   std::string("pd_op.relu")    }
+                                                                  { "spe.name_space", std::string("spekernel")  },
+                                                                  { "spe.semantic",   std::string("pd_op.relu") }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(bad_red.As<ir::Call>()); }, "unsupported SPE reduce op");
     }
@@ -732,21 +592,21 @@ TEST(KernelAbiTemplateTest, EmptyTemplateAsymmetry) {
                            "unsupported SPE dtype");
     ExpectThrowsContaining([&] { (void) MakeTemplate(memcpy_bad.As<ir::Call>()); }, "unsupported SPE dtype");
 
-    // 2. spekernel_ext::spe_conv2d_transpose_finalize_quantize keeps template_maker == nullptr,
+    // 2. spekernel::spe_conv2d_transpose_finalize_quantize keeps template_maker == nullptr,
     //    so direct/EmitSpeKernel skips template_maker while MakeTemplate falls through and validates context.
-    const KernelAbi * tfq_abi = GetKernelAbi("spekernel_ext", "spe_conv2d_transpose_finalize_quantize");
+    const KernelAbi * tfq_abi = GetKernelAbi("spekernel", "spe_conv2d_transpose_finalize_quantize");
     ASSERT_NE(tfq_abi, nullptr);
     EXPECT_EQ(tfq_abi->template_maker, nullptr);
     const ir::Expr tfq_ok =
         MakeRawCall("spe_conv2d_transpose_finalize_quantize", {
-                                                                  { "spe.name_space", std::string("spekernel_ext") }
+                                                                  { "spe.name_space", std::string("spekernel") }
     });
     EXPECT_EQ(MakeTemplate(tfq_ok.As<ir::Call>()), "");
-    const ir::Expr tfq_bad = MakeRawCall(
-        "spe_conv2d_transpose_finalize_quantize",
-        {
-            { "spe.name_space", std::string("spekernel_ext") },
-            { "spe.dtype",      std::string("bad_dtype")     }
+    const ir::Expr tfq_bad =
+        MakeRawCall("spe_conv2d_transpose_finalize_quantize",
+                    {
+                        { "spe.name_space", std::string("spekernel") },
+                        { "spe.dtype",      std::string("bad_dtype") }
     });
     ExpectThrowsContaining([&] { (void) MakeTemplate(tfq_bad.As<ir::Call>()); }, "unsupported SPE dtype");
 }
@@ -754,10 +614,10 @@ TEST(KernelAbiTemplateTest, EmptyTemplateAsymmetry) {
 TEST(KernelAbiTemplateTest, MakeTemplateCompatibilityFallbackAndErrorPrecedence) {
     // Absent spe.name_space falls back by op->name.
     {
-        const ir::Expr call = MakeRawCall("spe_cast", {
-                                                          { "spe.dtype", std::string("int8_t") }
+        const ir::Expr call = MakeRawCall("spe_cast_2d", {
+                                                             { "spe.dtype", std::string("int8_t") }
         });
-        EXPECT_EQ(MakeTemplate(call.As<ir::Call>()), "int8_t, float");
+        EXPECT_EQ(MakeTemplate(call.As<ir::Call>()), "int8_t, int8_t");
     }
     // Empty spe.name_space with spe.func_name overriding op->name.
     {
@@ -770,12 +630,11 @@ TEST(KernelAbiTemplateTest, MakeTemplateCompatibilityFallbackAndErrorPrecedence)
     }
     // Mismatched / unknown spe.name_space still resolves registered func_name via compatibility fallback.
     {
-        const ir::Expr call = MakeRawCall(
-            "spe_cast", {
-                            { "spe.name_space", std::string("unknown_ns") },
-                            { "spe.dtype",      std::string("int8_t")     }
+        const ir::Expr call = MakeRawCall("spe_cast_2d", {
+                                                             { "spe.name_space", std::string("unknown_ns") },
+                                                             { "spe.dtype",      std::string("int8_t")     }
         });
-        EXPECT_EQ(MakeTemplate(call.As<ir::Call>()), "int8_t, float");
+        EXPECT_EQ(MakeTemplate(call.As<ir::Call>()), "int8_t, int8_t");
     }
     // Unregistered func_name returns "" on valid dtype and throws on invalid dtype.
     {
@@ -803,23 +662,23 @@ TEST(KernelAbiTemplateTest, MakeTemplateCompatibilityFallbackAndErrorPrecedence)
     }
     // Non-string spe.name_space throws.
     {
-        const ir::Expr call = MakeRawCall("spe_cast", {
-                                                          { "spe.name_space", 7 }
+        const ir::Expr call = MakeRawCall("spe_cast_2d", {
+                                                             { "spe.name_space", 7 }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(call.As<ir::Call>()); },
                                "SPE attr spe.name_space must be string");
     }
     // Non-string spe.func_name throws both with absent/empty scope and with non-empty scope.
     {
-        const ir::Expr no_scope = MakeRawCall("spe_cast", {
-                                                              { "spe.func_name", 7 }
+        const ir::Expr no_scope = MakeRawCall("spe_cast_2d", {
+                                                                 { "spe.func_name", 7 }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(no_scope.As<ir::Call>()); },
                                "SPE attr spe.func_name must be string");
         const ir::Expr with_scope =
-            MakeRawCall("spe_cast", {
-                                        { "spe.name_space", std::string("spekernel") },
-                                        { "spe.func_name",  7                        }
+            MakeRawCall("spe_cast_2d", {
+                                           { "spe.name_space", std::string("spekernel") },
+                                           { "spe.func_name",  7                        }
         });
         ExpectThrowsContaining([&] { (void) MakeTemplate(with_scope.As<ir::Call>()); },
                                "SPE attr spe.func_name must be string");
@@ -837,13 +696,15 @@ TEST(KernelAbiTemplateTest, MakeTemplateCompatibilityFallbackAndErrorPrecedence)
 }
 
 TEST(KernelAbiTemplateTest, CodeGenCSpineEmitsTemplatesAndPreservesEmptyTemplateAsymmetry) {
-    // Parameterized templates: spe_cast (with "float" out_dtype default), spe_mmt4d, spe_resize2d_nearest_nc.
+    // Core pointwise, matrix and resize calls.
     {
-        const std::string src = EmitSingleCallForwardSource("spekernel", "spe_cast",
-                                                            {
-                                                                { "spe.dtype", std::string("int8_t") }
+        const std::string src = EmitSingleCallForwardSource(
+            "spekernel", "spe_cast_2d",
+            {
+                { "spe.dtype",     std::string("int8_t") },
+                { "spe.out_dtype", std::string("float")  }
         });
-        EXPECT_NE(src.find("mlir::speir::spekernel::scalar::spe_cast<int8_t, float>("), std::string::npos) << src;
+        EXPECT_NE(src.find("mlir::speir::spekernel::scalar::spe_cast_2d<int8_t, float>("), std::string::npos) << src;
     }
     {
         const std::string src = EmitSingleCallForwardSource(
@@ -863,43 +724,43 @@ TEST(KernelAbiTemplateTest, CodeGenCSpineEmitsTemplatesAndPreservesEmptyTemplate
             << src;
     }
     {
-        const std::string src = EmitSingleCallForwardSource("spekernel_ext", "spe_resize2d_nearest_nc",
+        const std::string src = EmitSingleCallForwardSource("spekernel", "spe_resize2d_nearest_nc",
                                                             {
                                                                 { "spe.dtype",           std::string("float") },
                                                                 { "spe.nb",              32                   },
                                                                 { "spe.coordinate_mode", 1                    },
                                                                 { "spe.nearest_mode",    1                    }
         });
-        EXPECT_NE(src.find("mlir::speir::spekernel_ext::scalar::spe_resize2d_nearest_nc<float, 32, "
+        EXPECT_NE(src.find("mlir::speir::spekernel::scalar::spe_resize2d_nearest_nc<float, 32, "
                            "mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_HALF_PIXEL, "
-                           "mlir::speir::spekernel_ext::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>("),
+                           "mlir::speir::spekernel::spe_resize2d_nearest_mode::NEAREST_MODE_ROUND_PREFER_FLOOR>("),
                   std::string::npos)
             << src;
     }
 
-    // Same-name cross-namespace codegen: spe_softmax_nc in spekernel vs spekernel_ext.
+    // Softmax comes from the core declarations, LogSoftmax stays in ext.
     {
         const std::string core_src = EmitSingleCallForwardSource("spekernel", "spe_softmax_nc",
                                                                  {
                                                                      { "spe.dtype", std::string("float") }
         });
-        const std::string ext_src  = EmitSingleCallForwardSource("spekernel_ext", "spe_softmax_nc",
+        const std::string ext_src  = EmitSingleCallForwardSource("spekernel_ext", "spe_log_softmax_nc",
                                                                  {
                                                                     { "spe.dtype", std::string("float") }
         });
         EXPECT_NE(core_src.find("mlir::speir::spekernel::scalar::spe_softmax_nc<float>("), std::string::npos)
             << core_src;
-        EXPECT_NE(ext_src.find("mlir::speir::spekernel_ext::scalar::spe_softmax_nc<float>("), std::string::npos)
+        EXPECT_NE(ext_src.find("mlir::speir::spekernel_ext::scalar::spe_log_softmax_nc<float>("), std::string::npos)
             << ext_src;
     }
     {
         const std::string src = EmitSingleCallForwardSource(
-            "spekernel", "spe_unary",
+            "spekernel", "spe_unary_2d",
             {
                 { "spe.dtype",    std::string("float")      },
                 { "spe.semantic", std::string("pd_op.relu") }
         });
-        EXPECT_NE(src.find("mlir::speir::spekernel::scalar::spe_unary<float, float, spe_unary_op::Relu>("),
+        EXPECT_NE(src.find("mlir::speir::spekernel::scalar::spe_unary_2d<float, float, spe_unary_op::Relu>("),
                   std::string::npos)
             << src;
     }
@@ -925,17 +786,16 @@ TEST(KernelAbiTemplateTest, CodeGenCSpineEmitsTemplatesAndPreservesEmptyTemplate
     // - spe_conv2d_transpose_finalize_quantize has template_maker == nullptr: emits no <> even with invalid spe.dtype.
     {
         const std::string src_ok =
-            EmitSingleCallForwardSource("spekernel_ext", "spe_conv2d_transpose_finalize_quantize", {});
-        const std::string src_bad =
-            EmitSingleCallForwardSource("spekernel_ext", "spe_conv2d_transpose_finalize_quantize",
-                                        {
-                                            { "spe.dtype", std::string("bad_dtype") }
+            EmitSingleCallForwardSource("spekernel", "spe_conv2d_transpose_finalize_quantize", {});
+        const std::string src_bad = EmitSingleCallForwardSource("spekernel", "spe_conv2d_transpose_finalize_quantize",
+                                                                {
+                                                                    { "spe.dtype", std::string("bad_dtype") }
         });
-        EXPECT_NE(src_ok.find("mlir::speir::spekernel_ext::scalar::spe_conv2d_transpose_finalize_quantize("),
+        EXPECT_NE(src_ok.find("mlir::speir::spekernel::scalar::spe_conv2d_transpose_finalize_quantize("),
                   std::string::npos)
             << src_ok;
         EXPECT_EQ(src_ok.find("spe_conv2d_transpose_finalize_quantize<"), std::string::npos) << src_ok;
-        EXPECT_NE(src_bad.find("mlir::speir::spekernel_ext::scalar::spe_conv2d_transpose_finalize_quantize("),
+        EXPECT_NE(src_bad.find("mlir::speir::spekernel::scalar::spe_conv2d_transpose_finalize_quantize("),
                   std::string::npos)
             << src_bad;
         EXPECT_EQ(src_bad.find("spe_conv2d_transpose_finalize_quantize<"), std::string::npos) << src_bad;
@@ -945,7 +805,7 @@ TEST(KernelAbiTemplateTest, CodeGenCSpineEmitsTemplatesAndPreservesEmptyTemplate
 TEST(KernelAbiTemplateTest, DirectTemplateMakerUsesResolvedEntryWithoutFuncNameRedispatch) {
     // Structural dispatch proof: a resolved KernelAbi::template_maker must render its bound kernel's template
     // without re-dispatching on op->name or spe.func_name.
-    const KernelAbi * cast_abi = GetKernelAbi("spekernel", "spe_cast");
+    const KernelAbi * cast_abi = GetKernelAbi("spekernel", "spe_cast_2d");
     ASSERT_NE(cast_abi, nullptr);
     ASSERT_NE(cast_abi->template_maker, nullptr);
     const ir::Expr call = MakeRawCall("spe_fill_n", {
@@ -953,7 +813,7 @@ TEST(KernelAbiTemplateTest, DirectTemplateMakerUsesResolvedEntryWithoutFuncNameR
                                                         { "spe.dtype",         std::string("int8_t")     },
                                                         { "spe.element_bytes", 8                         }
     });
-    EXPECT_EQ(cast_abi->template_maker(call.As<ir::Call>()), "int8_t, float");
+    EXPECT_EQ(cast_abi->template_maker(call.As<ir::Call>()), "int8_t, int8_t");
     // MakeTemplate still dispatches on spe.func_name when called as the legacy entry point.
     EXPECT_EQ(MakeTemplate(call.As<ir::Call>()), "8");
 }

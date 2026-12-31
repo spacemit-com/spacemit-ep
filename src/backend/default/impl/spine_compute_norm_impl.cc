@@ -7,6 +7,7 @@
 
 namespace spacemit::operator_impl {
 namespace {
+namespace sk        = mlir::speir::spekernel;
 namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
 
@@ -79,31 +80,31 @@ template <NormKind kind, typename I, typename O, bool input_precision, bool rvv>
     if constexpr (kind == NormKind::kLayer) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if constexpr (rvv) {
-            return ext::rvv::spe_layernorm_nc<I>;
+            return sk::rvv::spe_layernorm_nc<I>;
         }
 #endif
-        return ext::scalar::spe_layernorm_nc<I>;
+        return sk::scalar::spe_layernorm_nc<I>;
     } else if constexpr (kind == NormKind::kRms) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if constexpr (rvv) {
-            return ext::rvv::spe_rms_norm_nc<I, O>;
+            return sk::rvv::spe_rms_norm_nc<I, O>;
         }
 #endif
-        return ext::scalar::spe_rms_norm_nc<I, O>;
+        return sk::scalar::spe_rms_norm_nc<I, O>;
     } else if constexpr (kind == NormKind::kSimplified) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if constexpr (rvv) {
-            return ext::rvv::spe_simplified_layer_norm_nc<I, O>;
+            return sk::rvv::spe_simplified_layer_norm_nc<I, O>;
         }
 #endif
-        return ext::scalar::spe_simplified_layer_norm_nc<I, O>;
+        return sk::scalar::spe_simplified_layer_norm_nc<I, O>;
     } else if constexpr (kind == NormKind::kSkipSimplified) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if constexpr (rvv) {
-            return ext::rvv::spe_skip_simplified_layer_norm_nc<I, O>;
+            return sk::rvv::spe_skip_simplified_layer_norm_nc<I, O>;
         }
 #endif
-        return ext::scalar::spe_skip_simplified_layer_norm_nc<I, O>;
+        return sk::scalar::spe_skip_simplified_layer_norm_nc<I, O>;
     } else if constexpr (kind == NormKind::kInstance) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
         if constexpr (rvv) {

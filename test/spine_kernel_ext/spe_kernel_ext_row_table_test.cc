@@ -30,9 +30,10 @@
 #endif
 
 namespace {
+namespace sk = mlir::speir::spekernel;
 
 namespace ext = mlir::speir::spekernel_ext;
-using mlir::speir::spekernel::spe_epilogue_params_t;
+using sk::spe_epilogue_params_t;
 
 template <typename Fn> void ForEachBackend(Fn fn) {
     {
@@ -312,10 +313,10 @@ void RunAvg(const RowTable<T> &        table,
             const std::vector<float> & expected,
             double                     tol) {
     std::vector<T> out(static_cast<std::size_t>(oh * ow * c.cin));
-    auto           kernel = &ext::scalar::spe_pool2d_avg_nc<T, kNb, 3, 3, 1, 1, 1, 1, epilogue>;
+    auto           kernel = &sk::scalar::spe_pool2d_avg_nc<T, kNb, 3, 3, 1, 1, 1, 1, epilogue>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        kernel = &ext::rvv::spe_pool2d_avg_nc<T, kNb, 3, 3, 1, 1, 1, 1, epilogue>;
+        kernel = &sk::rvv::spe_pool2d_avg_nc<T, kNb, 3, 3, 1, 1, 1, 1, epilogue>;
     }
 #endif
     kernel(table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride,
@@ -331,10 +332,10 @@ void RunMax(const RowTable<T> &        table,
             const std::vector<float> & expected,
             double                     tol) {
     std::vector<T> out(static_cast<std::size_t>(oh * ow * c.cin));
-    auto           kernel = &ext::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    auto           kernel = &sk::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        kernel = &ext::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        kernel = &sk::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
     }
 #endif
     kernel(table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride,
@@ -389,10 +390,10 @@ void RunDw(const RowTable<T> &        table,
             pad_typed[static_cast<std::size_t>(ch)] = static_cast<T>((*pad)[ch]);
         }
     }
-    auto kernel = &ext::scalar::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+    auto kernel = &sk::scalar::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        kernel = &ext::rvv::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+        kernel = &sk::rvv::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
     }
 #endif
     RunOnWorker<UseRvv>([&] {
@@ -476,10 +477,10 @@ template <typename T, bool UseRvv> void AvgInteriorOrderedFp32AndChannelTails(co
         input[i] = T(values[(i * 13 + i / pitch) % 7]);
     }
     const T * rows[3] = { input.data(), input.data() + width * pitch, input.data() + 2 * width * pitch };
-    auto      kernel  = &ext::scalar::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    auto      kernel  = &sk::scalar::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        kernel = &ext::rvv::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        kernel = &sk::rvv::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
     }
 #endif
     for (int64_t cin : { 5, 31, 32 }) {
@@ -564,10 +565,10 @@ template <typename T, bool UseRvv> void MaxNonfiniteAndSignedZero(const RowTable
         }
     }
     const T * rows[3] = { image.data(), image.data() + width * channels, image.data() + 2 * width * channels };
-    auto      kernel  = &ext::scalar::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    auto      kernel  = &sk::scalar::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        kernel = &ext::rvv::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        kernel = &sk::rvv::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
     }
 #endif
     for (int64_t live : { 5, 32 }) {
@@ -633,10 +634,10 @@ template <typename T, bool UseRvv> void ChannelTail(const RowTableDtypeParam & p
     const auto     expected = NaiveMax(c, 2, ow);
     const auto     table    = BuildRows<T>(c, 2, RequiredW(ow, c.g), RowLayout::kDense);
     std::vector<T> out(static_cast<std::size_t>(2 * ow * 5), ToT<T>(12345.0f));
-    auto           kernel = &ext::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    auto           kernel = &sk::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        kernel = &ext::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        kernel = &sk::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
     }
 #endif
     kernel(table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, 5,
@@ -790,13 +791,13 @@ TEST(RowTableKernelAbiTest, DwRejectsOversizedBlockWithSingleChannelTail) {
                          std::invalid_argument);
         };
         if (vlen == 32) {
-            expect_invalid(ext::rvv::spe_conv2d_dw_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+            expect_invalid(sk::rvv::spe_conv2d_dw_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
             expect_invalid(
-                ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 64, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+                sk::rvv::spe_conv2d_dw_nc<_spe_fp16_, 64, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
             expect_invalid(
-                ext::rvv::spe_conv2d_dw_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+                sk::rvv::spe_conv2d_dw_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
         } else {
-            expect_invalid(ext::rvv::spe_conv2d_dw_nc<float, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+            expect_invalid(sk::rvv::spe_conv2d_dw_nc<float, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
         }
     });
     ASSERT_TRUE(future.valid());
@@ -820,12 +821,12 @@ template <typename T, bool UseRvv> void StridedAndDilatedGeometryFor(const RowTa
         bool    dilated;
     };
 
-    auto strided_fn = &ext::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>;
-    auto dilated_fn = &ext::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>;
+    auto strided_fn = &sk::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>;
+    auto dilated_fn = &sk::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        strided_fn = &ext::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>;
-        dilated_fn = &ext::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>;
+        strided_fn = &sk::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>;
+        dilated_fn = &sk::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>;
     }
 #endif
     const std::vector<Variant> variants = {
@@ -875,10 +876,10 @@ template <typename T, bool UseRvv> void Max5x5S1For(const RowTableDtypeParam & p
     g.kh = 5;
     g.kw = 5;
 
-    auto max5_fn = &ext::scalar::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    auto max5_fn = &sk::scalar::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        max5_fn = &ext::rvv::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        max5_fn = &sk::rvv::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
     }
 #endif
     // Edge window: left/top padding in play, right/bottom inside.
@@ -915,12 +916,12 @@ TEST(RowTableKernelAbiTest, AvgEpilogueUsesOrderedReluWithoutImplicitUpperBound)
     // negative subnormal to -0, observable only if ReLU uses an ordered <.
     ForEachBackend([](auto rvv_tag) {
         constexpr bool UseRvv  = decltype(rvv_tag)::value;
-        auto           none_fn = &ext::scalar::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
-        auto           clip_fn = &ext::scalar::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>;
+        auto           none_fn = &sk::scalar::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        auto           clip_fn = &sk::scalar::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            none_fn = &ext::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
-            clip_fn = &ext::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>;
+            none_fn = &sk::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+            clip_fn = &sk::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>;
         }
 #endif
         float  image[3][12]{};
@@ -960,10 +961,10 @@ TEST(RowTableKernelAbiTest, OhGreaterThanOneCall) {
     ASSERT_GE(table.row_count, RequiredRows(g, oh));  // the table covers the oh=2 call
     ForEachBackend([&](auto rvv_tag) {
         constexpr bool UseRvv = decltype(rvv_tag)::value;
-        auto           max_fn = &ext::scalar::spe_pool2d_max_nc<float, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        auto           max_fn = &sk::scalar::spe_pool2d_max_nc<float, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            max_fn = &ext::rvv::spe_pool2d_max_nc<float, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+            max_fn = &sk::rvv::spe_pool2d_max_nc<float, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
         }
 #endif
         std::vector<float> out(static_cast<std::size_t>(oh * ow * 32), 0.0f);
@@ -1129,10 +1130,10 @@ void CheckSignedMaxWindow(int64_t cin, SignedMaxBoundary boundary, bool all_mini
     }
     ForEachBackend([&](auto rvv_tag) {
         constexpr bool UseRvv = decltype(rvv_tag)::value;
-        auto           max_fn = &ext::scalar::spe_pool2d_max_nc<int8_t, nb, kh, kw, sh, sw, dh, dw, EPILOGUE_TYPE_NONE>;
+        auto           max_fn = &sk::scalar::spe_pool2d_max_nc<int8_t, nb, kh, kw, sh, sw, dh, dw, EPILOGUE_TYPE_NONE>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            max_fn = &ext::rvv::spe_pool2d_max_nc<int8_t, nb, kh, kw, sh, sw, dh, dw, EPILOGUE_TYPE_NONE>;
+            max_fn = &sk::rvv::spe_pool2d_max_nc<int8_t, nb, kh, kw, sh, sw, dh, dw, EPILOGUE_TYPE_NONE>;
         }
 #endif
         std::vector<int8_t> actual(2 * guard + oh * oh_stride, 77);
@@ -1189,10 +1190,10 @@ TEST(RowTableKernelAbiTest, SignedInt8MaxDoesNotReadOrWritePastTailAllocation) {
     const int8_t * rows[] = { nullptr, input, nullptr };
     ForEachBackend([&](auto rvv_tag) {
         constexpr bool UseRvv = decltype(rvv_tag)::value;
-        auto           max_fn = &ext::scalar::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        auto           max_fn = &sk::scalar::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            max_fn = &ext::rvv::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+            max_fn = &sk::rvv::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
         }
 #endif
         for (int64_t c = 0; c < 31; ++c) {
@@ -1255,7 +1256,7 @@ void CheckDwConvCommonCase(int64_t kh,
         bias[c]    = 0.15f * static_cast<float>((c % 7) - 3);
     }
 
-    mlir::speir::spekernel::spe_epilogue_params_t<float> epi{};
+    sk::spe_epilogue_params_t<float> epi{};
     epi.parameters.AddBias.bias           = bias.data();
     epi.parameters.MinMaxClip.f_min_value = -2.5f;
     epi.parameters.MinMaxClip.f_max_value = 2.5f;
@@ -1263,13 +1264,13 @@ void CheckDwConvCommonCase(int64_t kh,
     std::vector<T> actual(static_cast<size_t>(oh * oh_stride), static_cast<T>(0));
     std::vector<T> expected(actual.size(), static_cast<T>(0));
 
-    auto kernel = &ext::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+    auto kernel = &sk::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        kernel = &ext::rvv::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+        kernel = &sk::rvv::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
     }
 #endif
-    ext::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+    sk::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
         rows.data(), weights.data(), expected.data(), row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow,
         oh_stride, ow_stride, kh, kw, sh, sw, dh, dw, &epi, with_pad ? pad_vec.data() : nullptr);
     kernel(rows.data(), weights.data(), actual.data(), row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow,
@@ -1387,10 +1388,10 @@ TEST(RowTableKernelAbiTest, DwConvCommonStrip1xKDoesNotReadPastRowAllocation) {
         RunOnWorker<UseRvv>([&]() {
             constexpr size_t  kNb  = 32;
             constexpr int64_t kCin = 32;
-            auto kernel = &ext::scalar::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+            auto kernel = &sk::scalar::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             if constexpr (UseRvv) {
-                kernel = &ext::rvv::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+                kernel = &sk::rvv::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
             }
 #endif
             for (int64_t kw : { int64_t{ 1 }, int64_t{ 7 }, int64_t{ 8 }, int64_t{ 11 }, int64_t{ 21 } }) {
@@ -1406,7 +1407,7 @@ TEST(RowTableKernelAbiTest, DwConvCommonStrip1xKDoesNotReadPastRowAllocation) {
                     std::vector<_spe_fp16_> expected(static_cast<size_t>(ow * kCin), static_cast<_spe_fp16_>(0));
                     const _spe_fp16_ *      rows[1] = { input };
 
-                    ext::scalar::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                    sk::scalar::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
                         rows, weights.data(), expected.data(), 1, pad_l, pad_l + iw, kCin, kCin, 1, ow, ow * kCin, kCin,
                         1, kw, 1, 1, 1, 1, nullptr, nullptr);
                     kernel(rows, weights.data(), actual.data(), 1, pad_l, pad_l + iw, kCin, kCin, 1, ow, ow * kCin,
@@ -1557,10 +1558,10 @@ void CheckDw7x7PadAndWidthMatrix(const RowTableDtypeParam & p, const std::vector
 
         const T        sentinel = ToT<T>(-77.5f);
         std::vector<T> actual(static_cast<size_t>(oh_s * oh_stride + 2), sentinel);
-        auto kernel = &ext::scalar::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+        auto kernel = &sk::scalar::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (UseRvv) {
-            kernel = &ext::rvv::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+            kernel = &sk::rvv::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
         }
 #endif
         RunOnWorker<UseRvv>([&] {
@@ -1664,13 +1665,13 @@ void RunDwGuardPageCheck(char * page_end, int64_t cin, int64_t ow, int64_t pad_w
     std::vector<T> actual(static_cast<size_t>(ow * cin), static_cast<T>(0));
     std::vector<T> expected(static_cast<size_t>(ow * cin), static_cast<T>(0));
 
-    auto kernel = &ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+    auto kernel = &sk::scalar::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (UseRvv) {
-        kernel = &ext::rvv::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+        kernel = &sk::rvv::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
     }
 #endif
-    ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+    sk::scalar::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
         rows, weights.data(), expected.data(), static_cast<int64_t>(K), pad_w, pad_w + iw, cin, cin, 1, ow, ow * cin,
         cin, nullptr, nullptr);
     kernel(rows, weights.data(), actual.data(), static_cast<int64_t>(K), pad_w, pad_w + iw, cin, cin, 1, ow, ow * cin,

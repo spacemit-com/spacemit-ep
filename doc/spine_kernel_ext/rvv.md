@@ -1,5 +1,7 @@
 # RVV 扩展内核
 
+二维逐元素运算、归约、窗口计算和分 K 等 RVV 实例由 [spine-kernel](../../thirdparty/spine-kernel/doc/operators/INDEX.md) 提供。EP 根据目标能力和可用实例选择 RVV 或标量实现，并保留 LogSoftmax 等专用扩展。
+
 在采用 GNU ELF 的 Linux RISC-V 构建中，SPE 归档库代码段单独对齐，排在扩展代码段之后。
 共享的 16 KiB 虚拟 PC 周期取自受支持 K1/K3 中最大的指令缓存容量与路数之比，详见 [INDEX.md](../okf-helper/references/INDEX.md) 的运行时打包约定。
 该布局不保证物理缓存着色，也不固定扩展函数地址。
@@ -56,7 +58,7 @@ NC 预留开头 `c` 个槽，随后放置 `[n,c]` 分块。CN 使用含 `n` 个�
   NC 交替使用成对的加载寄存器，每个有符号 I16 lane 最多累加 256 个输入字节，两条累加链扩宽后合并。
   CN 每次处理两个输出行，每个 lane 同样最多 256 项，水平求和时扩宽。仅有一个连续列且可向量化的 NC 调用使用 CN 单行尾部路径。
   I32 总和只计入一次输入零点校正。内维不连续或不满足 `255*n <= INT32_MAX` 时沿用 I64 标量回退。I8 结果先按最近偶数舍入，再加输出零点。
-  CN 钳位后显式执行 RNE 转换。参见[扩展归约](../okf-helper/references/nn.md#extension-reductions)。
+  CN 钳位后显式执行 RNE 转换。参见[二维归约](../okf-helper/references/nn.md#extension-reductions)。
 - `spe_pool2d_avg_quantize_nc` 支持 i8 NB32/NB128、NONE 和原有 MINMAXCLIP（实数域 ReLU）。
   实数零映射到输出零点。各通道共享有效采样点指针，按有效点数准备缩放和补偿。缺失采样点（包括填充）均视为实数零。
 - `spe_pool2d_max_nc` 的 f32/f16/i8 共用逐行划分内部与边缘的逻辑。即使整宽调用两端有填充，有效连续列仍成对加载向量。缺行窗口走边缘路径。
@@ -178,7 +180,7 @@ FP16 `POW` 将非零有限底数的幅值分解为 `2ⁿ·(1+r)`，使尾数位�
 `asm/` 下的查表实现仍受精度模式与 VLEN 限制。
 有符号 INT8 再量化先精确减去输入零点，所有行使用相同的 FP16 融合乘加，分块和行数不影响舍入。更新核心库后，舍入边界处的输出可能与原 FP32 路径不同。
 LUT 跨行保留。u8 再量化与二元浮点回退覆盖所有 VL 迭代，遵守 PReLU 斜率偏移。
-混合数据类型 MUL vv 和量化 PReLU sv 的扩展标量回退见相关说明。
+混合数据类型 MUL vv 和量化 PReLU sv 的主库标量回退见相关说明。
 `spe_binary_2d` 新增同类型 FP32/FP16 的 `GegluErf`、`GegluTanh` 与 `Swiglu` 零溢出 2D RVV 内联汇编实例（仅 `vv` 同形，拒绝广播）：常量表放 `.rodata` 且在 2D 外层行循环之前一次性加载；FP32 `GegluErf` 使用 `e32m4`（8 组满载、无常量预广播），FP32 `GegluTanh` 使用 `e32m2`、GeGLU FP16 均使用 `e16m1` 扩宽至 `e32m2` 并在外层行循环前预广播多项式常量，`Swiglu` FP32/FP16 分别使用 `e32m4` 与 `e16m2` 扩宽至 `e32m4`（11 个 `SpeSigmoidConstants` 常量全部常驻 `ft0..ft10`），均在 FP32 域完成激活与门控乘法后仅窄化写回一次；`GegluTanh` 先算 `0.5 * (1 + tanh(t))` 再乘 `x` 避免 FP32 大值提前溢出，仅对 Padé 自变量钳位至 `[-9, 9]`，不对最终输出截断；`Swiglu` FP16 直接使用 `vfncvt` 窄化以保留 `NaN`/`±Inf`。
 此外，`spe_unary_2d` 新增 `Round`/`Mish`/`ThresholdedRelu`（FP32/FP16）与 `Sign`/`Shrink`（10 种类型）的 RVV 向量实现（`Round` 显式使用 `__RISCV_FRM_RNE`，`Mish` 使用单次 `exp(-|x|)` 有理形式）；`spe_binary_2d` 新增 8 种整数 `ModFloor`/`ModTrunc`（前置向量零除数检测与 `vrem`/`vremu`）；`spe_bitwise_binary_2d` 新增 4 种无符号整数 `ShiftLeft`/`ShiftRight`（区分 `vv`/`vx`/`xv` 且对 `shift >= bitwidth` 掩码归零）；新增 `spe_nary_2d.cc` 提供 `Sum`/`Mean`（FP32/FP16，FP16 扩宽 FP32 累加）与 `Max`/`Min`（10 种类型，浮点通过 `vmfne` 显式 PropagateNaN）。
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/impl/native_kernel_utils.h"
 #include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/impl/spine_reduce_kernels.h"
 #include "backend/default/operator_item.h"
 
 namespace spacemit::operator_impl {
@@ -16,7 +17,10 @@ class ArgReductionDispatch final : public ComputeDispatch {
         axis_(item.GetIntAttribute("axis", 0)),
         keep_(item.GetBoolAttribute("keepdims", false)),
         last_(item.GetBoolAttribute("select_last_index", false)),
-        kernel_(SelectKernel(item, inputs.at(0).dtype, options.arch)),
+        kernel_(detail::SelectExtrema(
+            options.arch,
+            inputs.at(0).dtype,
+            item.OpType() == "pd_op.argmax" ? sk::spe_reduce_op::ArgMax : sk::spe_reduce_op::ArgMin)),
         copy_(sk::get_spe_memcpy_function(options.arch)) {
         SPINE_EXPECT(kernel_ && copy_, "Arg reduction kernels unavailable");
     }
@@ -94,7 +98,8 @@ class ArgReductionDispatch final : public ComputeDispatch {
                 offset = 0;
             }
             int64_t result;
-            kernel_(source, offset, input_.element_bytes, &result, 0, sizeof(result), extent_);
+            kernel_(source, offset, { input_.element_bytes, input_.element_bytes }, &result, 0,
+                    { sizeof(result), sizeof(result) }, 1, extent_);
             if (last_) {
                 result = extent_ - 1 - result;
             }
@@ -103,20 +108,9 @@ class ArgReductionDispatch final : public ComputeDispatch {
     }
 
   private:
-    static sk::spe_reduce_function_def SelectKernel(const OperatorItem & item, DLDataType dtype, uint64_t arch) {
-        const auto kind = item.OpType() == "pd_op.argmax" ? sk::spe_reduce_op::ArgMax : sk::spe_reduce_op::ArgMin;
-        SPINE_EXPECT(dtype == core::dtype::kFloat32 || dtype == core::dtype::kFloat16 || dtype == core::dtype::kInt8,
-                     "Arg reduction requires F32/F16/I8 input");
-        const auto & type = dtype == core::dtype::kInt8 ? typeid(int8_t) : detail::FloatingType(dtype);
-        // The half RVV implementation seeds finite extrema, which loses
-        // first ties for all-infinite input. Preserve semantics with its
-        // existing scalar tuple until that kernel is independently repaired.
-        return sk::get_spe_reduce_function(dtype == core::dtype::kFloat16 ? 0 : arch, type, typeid(int64_t), kind);
-    }
-
     const int64_t                     axis_;
     const bool                        keep_, last_;
-    const sk::spe_reduce_function_def kernel_;
+    const detail::ReduceFunction      kernel_;
     const sk::spe_memcpy_function_def copy_;
 
     TensorLayout input_, output_;

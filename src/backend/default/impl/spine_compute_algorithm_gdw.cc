@@ -23,16 +23,16 @@ template <typename T> constexpr int GdwEpilogue() {
     return ext::DepthwiseEpilogue(std::is_same_v<T, int8_t>);
 }
 
-template <typename T> using GdwKernel = decltype(&ext::scalar::spe_conv2d_gdw_nc<T, 16, 2, GdwEpilogue<T>()>);
+template <typename T> using GdwKernel = decltype(&sk::scalar::spe_conv2d_gdw_nc<T, 16, 2, GdwEpilogue<T>()>);
 
 template <typename T, size_t NB, size_t Mult> GdwKernel<T> GdwArtifact(artifacts::SpeKernelArch arch) {
 #ifdef __riscv_v
     if (arch == artifacts::SpeKernelArch::kRvv) {
-        return ext::rvv::spe_conv2d_gdw_nc<T, NB, Mult, GdwEpilogue<T>()>;
+        return sk::rvv::spe_conv2d_gdw_nc<T, NB, Mult, GdwEpilogue<T>()>;
     }
 #endif
     SPINE_EXPECT(arch == artifacts::SpeKernelArch::kScalar, "grouped depthwise artifact unavailable");
-    return ext::scalar::spe_conv2d_gdw_nc<T, NB, Mult, GdwEpilogue<T>()>;
+    return sk::scalar::spe_conv2d_gdw_nc<T, NB, Mult, GdwEpilogue<T>()>;
 }
 
 template <typename T, size_t NB> GdwKernel<T> SelectGdwMult(artifacts::SpeKernelArch arch, int64_t mult) {

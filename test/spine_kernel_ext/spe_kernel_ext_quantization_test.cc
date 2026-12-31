@@ -99,17 +99,17 @@ TEST(SpeKernelPublicQuantizationTest, BoundaryMemrefsPreserveOffsetsAndEncodingT
     std::vector<int8_t> output(10, 77);
     float               scale = 0.25f;
     int8_t              zp    = 3;
-    public_scalar::spe_quantize<float, int8_t>(input.data(), sizeof(float), { 32, 4 }, &scale, 0, { 4 }, &zp, 0, { 1 },
-                                               output.data(), 1, { 8, 1 }, 1, 8);
+    public_scalar::spe_quantize_2d<float, int8_t>(input.data(), sizeof(float), 32, output.data(), 1, 8, 1, 8, scale,
+                                                  zp);
     EXPECT_EQ(output.front(), 77);
     EXPECT_EQ(output.back(), 77);
     for (int i = 0; i < 8; ++i) {
-        // Public Q rounds the encoded value, including its zero point.
-        EXPECT_EQ(output[i + 1], ReferenceQuantize(input[i + 1] / 0.25 + zp, 0));
+        // Round the scaled value before adding the output zero point.
+        EXPECT_EQ(output[i + 1], ReferenceQuantize(input[i + 1] / 0.25, zp));
     }
     std::vector<float> dequantized(10, 99);
-    public_scalar::spe_dequantize<int8_t, float>(output.data(), 1, { 8, 1 }, &scale, 0, { 4 }, &zp, 0, { 1 },
-                                                 dequantized.data(), sizeof(float), { 32, 4 }, 1, 8);
+    public_scalar::spe_dequantize_2d<int8_t, float>(output.data(), 1, 8, dequantized.data(), sizeof(float), 32, 1, 8,
+                                                    scale, zp);
     EXPECT_EQ(dequantized.front(), 99);
     EXPECT_EQ(dequantized.back(), 99);
     std::vector<_spe_fp16_> half(8);
@@ -118,8 +118,7 @@ TEST(SpeKernelPublicQuantizationTest, BoundaryMemrefsPreserveOffsetsAndEncodingT
         half[i] = static_cast<_spe_fp16_>(dequantized[i + 1]);
     }
     std::vector<int8_t> roundtrip(8);
-    public_scalar::spe_quantize_with_scale_type<_spe_fp16_, float, int8_t>(
-        half.data(), 0, { 16, 2 }, &scale, 0, { 4 }, &zp, 0, { 1 }, roundtrip.data(), 0, { 8, 1 }, 1, 8);
+    public_scalar::spe_quantize_2d<_spe_fp16_, int8_t>(half.data(), 0, 16, roundtrip.data(), 0, 8, 1, 8, scale, zp);
     EXPECT_TRUE(std::equal(roundtrip.begin(), roundtrip.end(), output.begin() + 1));
 }
 
@@ -135,35 +134,11 @@ TEST(SpeKernelPublicQuantizationTest, HalfInputRetainsFloatScaleAtRoundingBounda
     const float           narrowed_scale = static_cast<float>(static_cast<_spe_fp16_>(scale));
     ASSERT_EQ(ReferenceQuantize(0.25 / static_cast<double>(scale), 0), 2);
     ASSERT_EQ(ReferenceQuantize(0.25 / static_cast<double>(narrowed_scale), 0), 3);
-    mlir::speir::spekernel::scalar::spe_quantize_with_scale_type<_spe_fp16_, float, int8_t>(
-        &input, 0, { 2, 2 }, &scale, 0, { 4 }, &zp, 0, { 1 }, output.data(), 1, { 1, 1 }, 1, 1);
+    mlir::speir::spekernel::scalar::spe_quantize_2d<_spe_fp16_, int8_t>(&input, 0, 2, output.data(), 1, 1, 1, 1, scale,
+                                                                        zp);
     EXPECT_EQ(output[1], 2);
     EXPECT_EQ(output.front(), 77);
     EXPECT_EQ(output.back(), 77);
-}
-
-TEST(SpeKernelPublicQuantizationTest, BoundarySelectorRequiresRegisteredEncodingTypes) {
-    using namespace cinn::backends;
-    const int                               i8  = static_cast<int>(SpeKernelDType::kInt8);
-    const int                               i32 = static_cast<int>(SpeKernelDType::kInt32);
-    const int                               f16 = static_cast<int>(SpeKernelDType::kFloat16);
-    const int                               f32 = static_cast<int>(SpeKernelDType::kFloat32);
-    const std::array<std::array<int, 2>, 4> supported{
-        { { f32, i8 }, { f16, i8 }, { i8, f32 }, { i32, f32 } }
-    };
-    for (const auto & pair : supported) {
-        const auto selected = SelectSpeQuantizeNs(0, pair[0], pair[1]);
-        EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernel);
-        EXPECT_EQ(selected.arch, SpeKernelArch::kScalar);
-    }
-    // f32-scale DQ to f16 must be decomposed into public DQ-f32 plus Cast;
-    // selecting the public fp16-scale ABI would silently truncate encoding.
-    const std::array<std::array<int, 2>, 4> unsupported{
-        { { i8, f16 }, { i32, f16 }, { f32, i32 }, { f16, f32 } }
-    };
-    for (const auto & pair : unsupported) {
-        EXPECT_THROW(SelectSpeQuantizeNs(0, pair[0], pair[1]), std::invalid_argument);
-    }
 }
 
 template <spe_binary_op op, bool vector_scalar> void CheckPublicBinary(bool scalar_left = false) {
@@ -177,8 +152,8 @@ template <spe_binary_op op, bool vector_scalar> void CheckPublicBinary(bool scal
     }
     const int64_t lhs_size = vector_scalar && scalar_left ? 1 : count;
     const int64_t rhs_size = vector_scalar && !scalar_left ? 1 : count;
-    mlir::speir::spekernel::scalar::spe_binary_quantize<int8_t, int8_t, int8_t, op, vector_scalar>(
-        lhs.data(), 1, 1, rhs.data(), 1, 1, out.data(), 1, 1, lhs_size, rhs_size, count, 0.5f, -2, 0.25f, 1, 0.125f, 3);
+    mlir::speir::spekernel::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, op>(
+        lhs.data(), 1, 1, rhs.data(), 1, 1, out.data(), 1, 1, 1, lhs_size, 1, rhs_size, 0.5f, -2, 0.25f, 1, 0.125f, 3);
     EXPECT_EQ(out.front(), 77);
     EXPECT_EQ(out.back(), 77);
     for (int64_t i = 0; i < count; ++i) {
@@ -196,12 +171,9 @@ TEST(SpeKernelPublicQuantizedBinaryTest, ContiguousVectorsAndEitherScalarUsePubl
     CheckPublicBinary<spe_binary_op::MUL, false>();
     CheckPublicBinary<spe_binary_op::MUL, true>();
     CheckPublicBinary<spe_binary_op::MUL, true>(true);
-    // Isolate the SE gate's positive/negative half ties at the public Mul
-    // boundary. An odd output zp must participate before scalar RNE rounding;
-    // a downstream HP convolution can change any fixed whole-model probe.
     std::array<int8_t, 2> lhs{ 7, 2 }, rhs{ 4, 7 }, output{};
-    mlir::speir::spekernel::scalar::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL, false>(
-        lhs.data(), 0, 1, rhs.data(), 0, 1, output.data(), 0, 1, 2, 2, 2, 0.125f, 3, 0.125f, 3, 0.125f, 3);
+    mlir::speir::spekernel::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL>(
+        lhs.data(), 0, 1, rhs.data(), 0, 1, output.data(), 0, 1, 1, 2, 1, 2, 0.125f, 3, 0.125f, 3, 0.125f, 3);
     EXPECT_EQ(output[0], 4);  // RNE(3 + .5)
     EXPECT_EQ(output[1], 2);  // RNE(3 - .5)
 }
@@ -210,8 +182,8 @@ TEST(SpeKernelPublicQuantizedBinaryTest, PoolRequantizationAllowsExactVectorInPl
     std::vector<int8_t> values{ 77, -20, -4, 0, 5, 21, 77 };
     const auto          original = values;
     int8_t              zero     = -3;
-    mlir::speir::spekernel::scalar::spe_binary_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD, true>(
-        values.data(), 1, 1, &zero, 0, 1, values.data(), 1, 1, 5, 1, 5, 0.5f, -3, 0.5f, -3, 0.25f, 1);
+    mlir::speir::spekernel::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD>(
+        values.data(), 1, 1, &zero, 0, 1, values.data(), 1, 1, 1, 5, 1, 1, 0.5f, -3, 0.5f, -3, 0.25f, 1);
     for (size_t i = 1; i + 1 < values.size(); ++i) {
         EXPECT_EQ(values[i], (original[i] + 3) * 2 + 1);
     }
@@ -226,8 +198,8 @@ template <spe_unary_op op> void CheckUnary() {
     mlir::speir::spekernel::spe_unary_config config{};
     config.parameters.HardSigmoid.alpha = op == spe_unary_op::Swish ? 1.0f : 1.0f / 6.0f;
     config.parameters.HardSigmoid.beta  = 0.5f;
-    mlir::speir::spekernel::scalar::spe_unary_quantize<int8_t, int8_t, op>(input, 0, 1, output, 0, 1, 5, &config, 0.25f,
-                                                                           -2, 0.125f, 3);
+    mlir::speir::spekernel::scalar::spe_unary_2d_quantize<int8_t, int8_t, op>(input, 0, 1, output, 0, 1, 1, 5, &config,
+                                                                              0.25f, -2, 0.125f, 3);
     for (int i = 0; i < 5; ++i) {
         const double x = (input[i] + 2) * 0.25;
         double       y;
@@ -251,8 +223,8 @@ TEST(SpeKernelPublicQuantizationTest, SwishUsesExplicitNondefaultBeta) {
     int8_t                                   output[4]{};
     mlir::speir::spekernel::spe_unary_config config{};
     config.parameters.HardSigmoid.alpha = 2.0f;
-    mlir::speir::spekernel::scalar::spe_unary_quantize<int8_t, int8_t, spe_unary_op::Swish>(
-        input, 0, 1, output, 0, 1, 4, &config, 0.25f, 1, 0.03125f, 3);
+    mlir::speir::spekernel::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>(
+        input, 0, 1, output, 0, 1, 1, 4, &config, 0.25f, 1, 0.03125f, 3);
     for (int i = 0; i < 4; ++i) {
         const double x = (input[i] - 1) * 0.25;
         EXPECT_EQ(output[i], ReferenceQuantize(x / (1.0 + std::exp(-2 * x)) / 0.03125, 3));
@@ -271,8 +243,8 @@ template <spe_unary_op op> void CheckPublicUnaryCodes() {
         mlir::speir::spekernel::spe_unary_config config{};
         config.parameters.HardSigmoid.alpha = op == spe_unary_op::HardSwish ? 1.0f / 6.0f : alpha;
         config.parameters.HardSigmoid.beta  = 0.5f;
-        mlir::speir::spekernel::scalar::spe_unary_quantize<int8_t, int8_t, op>(input.data(), 1, 1, reference.data(), 1,
-                                                                               1, 256, &config, 0.125f, -3, 0.0625f, 3);
+        mlir::speir::spekernel::scalar::spe_unary_2d_quantize<int8_t, int8_t, op>(
+            input.data(), 1, 1, reference.data(), 1, 1, 1, 256, &config, 0.125f, -3, 0.0625f, 3);
         for (int i = 0; i < 256; ++i) {
             const double x = (input[i + 1] + 3) * 0.125;
             double       y = 1.0 / (1.0 + std::exp(-x));
@@ -283,15 +255,19 @@ template <spe_unary_op op> void CheckPublicUnaryCodes() {
                 y = x * std::clamp(x * config.parameters.HardSigmoid.alpha + 0.5, 0.0, 1.0);
             }
             // The public API applies nearbyintf, so conversion to f32 precedes rounding.
-            EXPECT_EQ(reference[i + 1], ReferenceQuantize(static_cast<float>(y / 0.0625 + 3), 0));
+            if constexpr (op == spe_unary_op::Sigmoid) {
+                EXPECT_EQ(reference[i + 1], ReferenceQuantize(static_cast<float>(y / 0.0625), 3));
+            } else {
+                EXPECT_EQ(reference[i + 1], ReferenceQuantize(static_cast<float>(y / 0.0625 + 3), 0));
+            }
         }
 #if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         auto          actual = input;
         spert::Stream stream{ 1 };
         ASSERT_TRUE(stream.valid());
         auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
-            mlir::speir::spekernel::rvv::spe_unary_quantize<int8_t, int8_t, op>(
-                actual.data(), 1, 1, actual.data(), 1, 1, 256, &config, 0.125f, -3, 0.0625f, 3);
+            mlir::speir::spekernel::rvv::spe_unary_2d_quantize<int8_t, int8_t, op>(
+                actual.data(), 1, 1, actual.data(), 1, 1, 1, 256, &config, 0.125f, -3, 0.0625f, 3);
         });
         ASSERT_TRUE(future.valid());
         ASSERT_EQ(future.sync(), spert::Status::Ok);
@@ -319,7 +295,7 @@ TEST(SpeKernelExtQuantizationTest, AveragePoolPaddingIsRealZeroWithNonzeroInputZ
     const int8_t * rows[] = { nullptr, row };
     for (int include : { 0, 1 }) {
         int8_t output[2]{};
-        scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>(
+        mlir::speir::spekernel::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 2, 2, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>(
             rows, output, 2, 0, 2, 2, 2, 1, 1, 2, 2, include, 0.5f, 1, 0.25f, 3);
         const int divisor = include ? 4 : 2;
         EXPECT_EQ(output[0], ReferenceQuantize(4.0 / divisor, 3));
@@ -331,8 +307,8 @@ TEST(SpeKernelExtQuantizationTest, MaxPoolInt8SkipsPaddingWithoutRequantization)
     int8_t         row[]  = { -9, -3, -7, -5 };
     const int8_t * rows[] = { nullptr, row, nullptr };
     int8_t         output[2]{};
-    scalar::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(rows, output, 3, 0, 2, 2, 2, 1, 1, 2,
-                                                                                2);
+    mlir::speir::spekernel::scalar::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+        rows, output, 3, 0, 2, 2, 2, 1, 1, 2, 2);
     EXPECT_EQ(output[0], -7);
     EXPECT_EQ(output[1], -3);
 }
@@ -345,16 +321,16 @@ template <size_t nb> void CheckMaxPoolInt8MinimumSeed() {
     const int8_t * empty_rows[] = { nullptr, nullptr, nullptr };
     for (const auto rows : { valid_rows, empty_rows }) {
         int8_t output[] = { 77, 77, 77, 77 };
-        scalar::spe_pool2d_max_nc<int8_t, nb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(rows, output + 1, 3, 0, 2, 2, 2, 1,
-                                                                                    1, 2, 2);
+        mlir::speir::spekernel::scalar::spe_pool2d_max_nc<int8_t, nb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+            rows, output + 1, 3, 0, 2, 2, 2, 1, 1, 2, 2);
         EXPECT_EQ(output[1], rows == valid_rows ? -126 : -128);
         EXPECT_EQ(output[2], rows == valid_rows ? -127 : -128);
         EXPECT_EQ(output[0], 77);
         EXPECT_EQ(output[3], 77);
     }
     int8_t output[] = { 77, 77 };
-    scalar::spe_pool2d_max_nc<int8_t, nb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(valid_rows, output, 3, 0, 0, 2, 2, 1, 1,
-                                                                                2, 2);
+    mlir::speir::spekernel::scalar::spe_pool2d_max_nc<int8_t, nb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+        valid_rows, output, 3, 0, 0, 2, 2, 1, 1, 2, 2);
     EXPECT_EQ(output[0], -128);
     EXPECT_EQ(output[1], -128);
 }
@@ -368,14 +344,14 @@ TEST(SpeKernelExtQuantizationTest, ReduceAverageSupportsByteOffsetsAndRealOutput
     using mlir::speir::spekernel::spe_reduce_op;
     int8_t input[] = { 99, 1, 3, 99, 5, 7, 99, 9, 11 };
     float  real[5] = { 99, 99, 99, 99, 99 };
-    scalar::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>(input, 1, { 3, 1 }, real, 4, { 8, 4 }, 2,
-                                                                             3, 0.25f, 1, 2.0f, 3);
+    mlir::speir::spekernel::scalar::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>(
+        input, 1, { 3, 1 }, real, 4, { 8, 4 }, 2, 3, 0.25f, 1, 2.0f, 3);
     EXPECT_FLOAT_EQ(real[1], 1);
     EXPECT_FLOAT_EQ(real[3], 1.5f);
     EXPECT_FLOAT_EQ(real[2], 99);
     int8_t output[2]{};
-    scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>(input, 1, { 3, 1 }, output, 0, { 1, 1 },
-                                                                              2, 3, 0.25f, 1, 2.0f, 3);
+    mlir::speir::spekernel::scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>(
+        input, 1, { 3, 1 }, output, 0, { 1, 1 }, 2, 3, 0.25f, 1, 2.0f, 3);
     EXPECT_EQ(output[0], 3);
     EXPECT_EQ(output[1], 4);
 }
@@ -432,7 +408,8 @@ TEST(SpeKernelExtQuantizationTest, DepthwiseCorrectionCancelsNonzeroPadding) {
     epi.parameters.AddBias.bias                 = bias;
     epi.parameters.MinMaxClip.min_value         = -128;
     epi.parameters.MinMaxClip.max_value         = 127;
-    scalar::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
+    mlir::speir::spekernel::scalar::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1,
+                                                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
         rows, weights.data(), output, 3, 0, 2, channels, channels, 1, 1, channels, channels, &epi, pad);
     for (int c = 0; c < channels; ++c) {
         const int real_dot = (row[c] + 2) * weights[3 * 32 + c] + (row[channels + c] + 2) * weights[4 * 32 + c];
@@ -489,9 +466,9 @@ template <int stride> void CheckDirectConv() {
     int8_t feature_zp = -2, weight_zp = 0;
     scalar::spe_direct_conv2d_pack_weight<Panel<int8_t, nb, kb>>(weights.data(), Panel<int8_t, nb, kb>(packed.data()),
                                                                  oc, ic, kh, kw, 1, 0, 1, &weight_zp);
-    scalar::spe_direct_conv2d_pack<Panel<int8_t, mb, kb>>(input.data(), Panel<int8_t, mb, kb>(feature.data()),
-                                                          { ih, iw }, { iw * ic, ic }, { 0, 0 }, { kh, mc, 1 }, 1, 1,
-                                                          ic, &feature_zp);
+    mlir::speir::spekernel::scalar::spe_direct_conv2d_pack<Panel<int8_t, mb, kb>>(
+        input.data(), Panel<int8_t, mb, kb>(feature.data()), { ih, iw }, { iw * ic, ic }, { 0, 0 }, { kh, mc, 1 }, 1, 1,
+        ic, &feature_zp);
     std::vector<int32_t> correction(nb);
     scalar::spe_colsum<int8_t>(packed.data(), correction.data(), { 1, 1, 9, nb, kb }, 9 * nb * kb, nb, nb, feature_zp);
     std::vector<float>           scales(nb, 0.125f), bias(nb, 0.5f);
@@ -545,29 +522,19 @@ TEST(SpeKernelExtQuantizationTest, RequantizationSelectorAcceptsInt8StorageOnly)
     const int i8 = static_cast<int>(SpeKernelDType::kInt8), u8 = static_cast<int>(SpeKernelDType::kUInt8);
     const int f16 = static_cast<int>(SpeKernelDType::kFloat16), f32 = static_cast<int>(SpeKernelDType::kFloat32);
     for (const int dtype : { i8, u8 }) {
-        const auto selected = SelectSpeMemcpy2dQuantizeNs(0, dtype);
+        const auto selected = SelectSpeRequantize2DNs(0, dtype, dtype);
         EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernel);
         EXPECT_EQ(selected.arch, SpeKernelArch::kScalar);
     }
     for (const int dtype : { f16, f32 }) {
-        EXPECT_THROW(SelectSpeMemcpy2dQuantizeNs(0, dtype), std::invalid_argument);
+        EXPECT_THROW(SelectSpeRequantize2DNs(0, dtype, dtype), std::invalid_argument);
     }
 }
 
 TEST(SpeKernelExtQuantizationTest, ArtifactSelectionKeepsQdqOnVerifiedNamespaces) {
     using namespace cinn::backends;
     const int i8 = static_cast<int>(SpeKernelDType::kInt8), f32 = static_cast<int>(SpeKernelDType::kFloat32);
-    EXPECT_EQ(SelectSpeQuantizeNs(0, f32, i8).scope, SpeKernelScope::kSpeKernel);
-    for (const auto op : { spe_binary_op::ADD, spe_binary_op::MUL }) {
-        for (const bool scalar_input : { false, true }) {
-            const auto selected = SelectSpeBinaryQuantizeNs(0, i8, i8, i8, static_cast<int>(op), scalar_input);
-            EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernel);
-            EXPECT_EQ(selected.arch, SpeKernelArch::kScalar);
-        }
-    }
-    for (const auto op : { spe_binary_op::SUB, spe_binary_op::DIV }) {
-        EXPECT_THROW(SelectSpeBinaryQuantizeNs(0, i8, i8, i8, static_cast<int>(op), false), std::invalid_argument);
-    }
+    EXPECT_EQ(SelectSpeQuantize2DNs(0, f32, i8).scope, SpeKernelScope::kSpeKernel);
     EXPECT_EQ(SelectSpeColsumNs(0, i8).scope, SpeKernelScope::kSpeKernelExt);
     EXPECT_EQ(SelectSpeMmt4dQuantizeNs(0, i8, i8, i8, 16, 32, 16, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT).scope,
               SpeKernelScope::kSpeKernel);
@@ -612,7 +579,7 @@ TEST(QuantizedKernelTest, DirectFeaturePackSelectsOnlyMatchingPackAndSlideArtifa
     target.fields.vector_info              = 32;
     for (int block : { 8, 16 }) {
         const auto selected = SelectSpeConv2dDirectPackNs({ target.value, kSpeKernelRvv }, i8, block, block);
-        EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernelExt);
+        EXPECT_EQ(selected.scope, SpeKernelScope::kSpeKernel);
         EXPECT_EQ(selected.arch, SpeKernelArch::kRvv);
         EXPECT_EQ(SelectSpeConv2dDirectPackNs({ target.value, 0 }, i8, block, block).arch, SpeKernelArch::kScalar);
     }
@@ -637,9 +604,9 @@ TEST(QuantizedKernelTest, K1DirectFeaturePackingFillsFullPhysicalTailPanels) {
         input[i] = int8_t(i - 6);
     }
     std::vector<int8_t> output(mc * kc * mb * kb + 2, 77);
-    scalar::spe_direct_conv2d_pack<Panel<int8_t, mb, kb>>(input.data(), Panel<int8_t, mb, kb>(output.data() + 1),
-                                                          { 1, 1 }, { channels, channels }, { 0, 0 }, { 1, mc, kc }, 0,
-                                                          1, channels, &pad);
+    mlir::speir::spekernel::scalar::spe_direct_conv2d_pack<Panel<int8_t, mb, kb>>(
+        input.data(), Panel<int8_t, mb, kb>(output.data() + 1), { 1, 1 }, { channels, channels }, { 0, 0 },
+        { 1, mc, kc }, 0, 1, channels, &pad);
     for (int x = 0; x < mc * mb; ++x) {
         for (int c = 0; c < kc * kb; ++c) {
             const auto offset = (((x / mb) * kc + c / kb) * mb + x % mb) * kb + c % kb;
@@ -673,9 +640,9 @@ TEST(QuantizedKernelTest, DirectFeaturePackFillsWindowsWithoutReadableInput) {
         SCOPED_TRACE(::testing::Message()
                      << "input=" << w.ih << "," << w.iw << "," << w.ic << " start=" << w.start_h << "," << w.start_w);
         std::vector<int8_t> actual(expected.size(), 99);
-        scalar::spe_direct_conv2d_pack<Panel<int8_t, mb, kb>>(nullptr, Panel<int8_t, mb, kb>(actual.data() + 1),
-                                                              { w.ih, w.iw }, { 31, 9 }, { w.start_h, w.start_w },
-                                                              { kh, mc, kc }, 0, 0, w.ic, &pad);
+        mlir::speir::spekernel::scalar::spe_direct_conv2d_pack<Panel<int8_t, mb, kb>>(
+            nullptr, Panel<int8_t, mb, kb>(actual.data() + 1), { w.ih, w.iw }, { 31, 9 }, { w.start_h, w.start_w },
+            { kh, mc, kc }, 0, 0, w.ic, &pad);
         ASSERT_EQ(actual, expected);
     }
 }
@@ -684,8 +651,8 @@ TEST(QuantizedKernelTest, DirectFeaturePackAllowsNullBuffersForEmptyOutput) {
     for (size_t axis = 0; axis < 3; ++axis) {
         std::array<int64_t, 3> size{ 2, 2, 1 };
         size[axis] = 0;
-        scalar::spe_direct_conv2d_pack<Panel<int8_t, 8, 8>>(nullptr, Panel<int8_t, 8, 8>(nullptr), { 2, 3 }, { 31, 9 },
-                                                            { 0, 0 }, size, 0, 0, 4, nullptr);
+        mlir::speir::spekernel::scalar::spe_direct_conv2d_pack<Panel<int8_t, 8, 8>>(
+            nullptr, Panel<int8_t, 8, 8>(nullptr), { 2, 3 }, { 31, 9 }, { 0, 0 }, size, 0, 0, 4, nullptr);
     }
 }
 

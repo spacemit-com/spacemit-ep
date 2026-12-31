@@ -9,21 +9,22 @@
 
 namespace spacemit::operator_impl {
 namespace {
+namespace sk        = mlir::speir::spekernel;
 namespace ext       = mlir::speir::spekernel_ext;
 namespace artifacts = cinn::backends;
-using SoftmaxKernel = decltype(&ext::scalar::spe_softmax_cn<float>);
+using SoftmaxKernel = decltype(&sk::scalar::spe_softmax_cn<float>);
 
 template <typename T> SoftmaxKernel SelectSoftmax(artifacts::SpeKernelNs ns, bool logarithmic, bool nc) {
 #ifdef SPINE_OPERATOR_IMPL_HAS_RVV
     if (ns.arch == artifacts::SpeKernelArch::kRvv) {
         return logarithmic ? (nc ? ext::rvv::spe_log_softmax_nc<T> : ext::rvv::spe_log_softmax_cn<T>) :
-                             (nc ? ext::rvv::spe_softmax_nc<T> : ext::rvv::spe_softmax_cn<T>);
+                             (nc ? sk::rvv::spe_softmax_nc<T> : sk::rvv::spe_softmax_cn<T>);
     }
 #else
     UNUSED_PARAMETER(ns);
 #endif
     return logarithmic ? (nc ? ext::scalar::spe_log_softmax_nc<T> : ext::scalar::spe_log_softmax_cn<T>) :
-                         (nc ? ext::scalar::spe_softmax_nc<T> : ext::scalar::spe_softmax_cn<T>);
+                         (nc ? sk::scalar::spe_softmax_nc<T> : sk::scalar::spe_softmax_cn<T>);
 }
 
 class SpineSoftmaxDispatch final : public ComputeDispatch {
@@ -37,9 +38,10 @@ class SpineSoftmaxDispatch final : public ComputeDispatch {
         bytes_(core::DTypeBytes(output.dtype)) {
         const auto fp32         = output.dtype == core::dtype::kFloat32;
         const auto kernel_dtype = fp32 ? artifacts::SpeKernelDType::kFloat32 : artifacts::SpeKernelDType::kFloat16;
-        const auto ns           = artifacts::SelectSpeSoftmaxExtNs(options.arch, int(kernel_dtype));
-        kernel_                 = fp32 ? SelectSoftmax<float>(ns, logarithmic_, nc_mode_) :
-                                         SelectSoftmax<_spe_fp16_>(ns, logarithmic_, nc_mode_);
+        const auto ns           = (logarithmic_ ? artifacts::SelectSpeLogSoftmaxCnNs : artifacts::SelectSpeSoftmaxCnNs)(
+            options.arch, int(kernel_dtype));
+        kernel_ = fp32 ? SelectSoftmax<float>(ns, logarithmic_, nc_mode_) :
+                         SelectSoftmax<_spe_fp16_>(ns, logarithmic_, nc_mode_);
     }
 
     std::string_view Name() const override { return logarithmic_ ? "log_softmax" : "softmax"; }
@@ -83,13 +85,13 @@ class SpineSoftmaxDispatch final : public ComputeDispatch {
         if (nc_mode_) {
             SPINE_EXPECT(options.shared_mem_bytes <= size_t(INT64_MAX), "Softmax shared-memory capacity overflow");
             const auto column_bytes =
-                detail::Multiply(ext::SoftmaxWorkspaceElements(true, 1, reduction_), sizeof(float));
+                detail::Multiply(sk::SoftmaxWorkspaceElements(true, 1, reduction_), sizeof(float));
             const int64_t budget = (int64_t(options.shared_mem_bytes) / SPINE_CACHE_LINE) * SPINE_CACHE_LINE;
             columns_             = std::min(
                 { inner_, detail::CeilDivide(distributions_, workers_), std::max<int64_t>(1, budget / column_bytes) });
         }
         worker_bytes_ = detail::Align(
-            detail::Multiply(ext::SoftmaxWorkspaceElements(nc_mode_, columns_, reduction_), sizeof(float)));
+            detail::Multiply(sk::SoftmaxWorkspaceElements(nc_mode_, columns_, reduction_), sizeof(float)));
     }
 
     void Run(const std::vector<DLTensor *> & inputs,

@@ -217,12 +217,6 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
     const auto &      in         = input.tensor->tensor;
     const bool        typed_clip = op->name() == "pd_op.clip" && !quantized;
     const int64_t     out_bytes  = out->type().bytes();
-    std::string kernel =
-        boundary  ? (quantize ? (in->type().is_float16() ? "spe_quantize_with_scale_type" : "spe_quantize") :
-                                "spe_dequantize") :
-        quantized ? (binary ? "spe_binary_quantize" : "spe_unary_quantize") :
-                    (binary ? "spe_binary" : "spe_unary");
-
     int64_t parameter_axis = -1;
     if (boundary || quantized) {
         const uint32_t first        = descriptor->data_arity;
@@ -323,27 +317,30 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
             }
         }
     }
-    const bool use_2d = !boundary || parameter_axis < 0;
+    // A per-axis encoding is constant only within one span. Keep the
+    // axis loop and pass each span as one row of the same 2D kernel.
+    const bool use_rectangle = parameter_axis < 0;
     auto loop = MakePointwiseLoopNest(output, views, "tile_axis_", parameter_axis);
     Pointwise2DLoopNest rectangle;
-    if (use_2d) {
+    if (use_rectangle) {
         rectangle = MakePointwise2DLoopNest(output, views, "tile_axis_");
         loop = rectangle.loop;
-        kernel = logical        ? (binary ? "spe_logical_binary_2d" : "spe_logical_unary_2d") :
+    }
+    const std::string kernel =
+                 logical        ? (binary ? "spe_logical_binary_2d" : "spe_logical_unary_2d") :
                  bitwise        ? (binary ? "spe_bitwise_binary_2d" : "spe_bitwise_unary_2d") :
                  typed_clip     ? "spe_clip_2d" :
                  boundary       ? (quantize ? "spe_quantize_2d" : "spe_dequantize_2d") :
                  quantized      ? (binary ? "spe_binary_2d_quantize" : "spe_unary_2d_quantize") :
                                   (binary ? "spe_binary_2d" : "spe_unary_2d");
-    }
-    const auto column_begin = use_2d ? rectangle.column_begin : loop.vector_begin;
+    const auto column_begin = use_rectangle ? rectangle.column_begin : loop.vector_begin;
     const auto out_span = NormalizePointwiseOutput(output, loop.output_block, column_begin);
     std::vector<NormalizedPointwiseSpan> spans;
     for (uint32_t slot = 0; slot < views.size(); ++slot) {
         auto span = NormalizePointwiseSpan(*views[slot].storage, *views[slot].access, loop.output_block, column_begin);
-        span.required_guard = use_2d ? rectangle.inputs[slot].required_guard :
+        span.required_guard = use_rectangle ? rectangle.inputs[slot].required_guard :
             Fold(ir::And::Make(span.required_guard, out_span.required_guard));
-        VerifyPointwiseAccess(invocation, slot, slot, use_2d ? rectangle.covered_block : loop.output_block, span);
+        VerifyPointwiseAccess(invocation, slot, slot, use_rectangle ? rectangle.covered_block : loop.output_block, span);
         spans.push_back(std::move(span));
     }
     const auto parameter_index = parameter_axis >= 0 ? loop.output_block.axes[parameter_axis].begin : E(0);
@@ -355,24 +352,24 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
     };
     const auto            in_offset  = Fold(ir::Mul::Make(spans[0].element_offset, E(in->type().bytes())));
     const auto            out_offset = Fold(ir::Mul::Make(out_span.element_offset, E(out_bytes)));
-    const auto            size       = use_2d ? rectangle.output.cols : loop.vector_count;
+    const auto            size       = use_rectangle ? rectangle.output.cols : loop.vector_count;
     std::vector<ir::Expr> reads;
     if (!binary) {
-        reads = { ir::Expr(in), in_offset, E(in->type().bytes()), ir::Expr(out), out_offset, E(out_bytes), size };
-        if (use_2d) {
-            reads = { ir::Expr(in), in_offset,
-                      Fold(ir::Mul::Make(rectangle.inputs[0].row_stride_elements, E(in->type().bytes()))),
-                      ir::Expr(out), out_offset,
-                      Fold(ir::Mul::Make(rectangle.output.row_stride_elements, E(out_bytes))),
-                      rectangle.output.rows, rectangle.output.cols };
-        }
+        const auto input_pitch = use_rectangle ? rectangle.inputs[0].row_stride_elements : size;
+        const auto output_pitch = use_rectangle ? rectangle.output.row_stride_elements : size;
+        reads = { ir::Expr(in), in_offset, Fold(ir::Mul::Make(input_pitch, E(in->type().bytes()))),
+                  ir::Expr(out), out_offset, Fold(ir::Mul::Make(output_pitch, E(out_bytes))),
+                  use_rectangle ? rectangle.output.rows : E(1), size };
         // An int8 site may ask for the table implementation of its op; a
         // floating-point site may not, because the flag means something else
         // there. Kinds whose kernel has no table ignore the request, so the
         // rule stays "quantized sites take the table" rather than a list of
         // kinds that must be kept in step with the library.
         const int64_t unary_precision_mode = quantized ? kSpeUnaryTableMode : 0;
-        if (logical || bitwise) {
+        if (boundary) {
+            reads.push_back(parameter_value(1, true));
+            reads.push_back(parameter_value(2, false));
+        } else if (logical || bitwise) {
             // Logical and bitwise 2D unary kernels take the 8-arg view ABI with no config.
         } else if (typed_clip) {
             reads.push_back(ReadTypedClipBound(invocation, 1, in->type(), /*is_min=*/true));
@@ -432,30 +429,7 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
         } else {
             reads.push_back(E(0));
         }
-        if (boundary && use_2d) {
-            reads.resize(8);  // Q/DQ has scalar encoding, never unary config.
-            reads.push_back(parameter_value(1, true));
-            reads.push_back(parameter_value(2, false));
-        } else if (boundary) {
-            const auto & scale       = *RequireTensorOperand(invocation, 1).tensor;
-            const auto & zp          = *RequireTensorOperand(invocation, 2).tensor;
-            const auto   input_bytes = in->type().bytes();
-            const auto   zp_bytes    = zp.tensor->type().bytes();
-            reads                    = { ir::Expr(in),
-                                         in_offset,
-                                         MakeSpeArray({ Fold(ir::Mul::Make(size, E(input_bytes))), E(input_bytes) }),
-                                         ir::Expr(scale.tensor),
-                                         Fold(ir::Mul::Make(ParameterOffset(invocation, 1, parameter_index), E(4))),
-                                         MakeSpeArray({ E(4) }),
-                                         ir::Expr(zp.tensor),
-                                         Fold(ir::Mul::Make(ParameterOffset(invocation, 2, parameter_index), E(zp_bytes))),
-                                         MakeSpeArray({ E(zp_bytes) }),
-                                         ir::Expr(out),
-                                         out_offset,
-                                         MakeSpeArray({ Fold(ir::Mul::Make(size, E(out_bytes))), E(out_bytes) }),
-                                         E(1),
-                                         size };
-        } else if (quantized) {
+        if (!boundary && quantized) {
             for (uint32_t slot = 1; slot < 5; ++slot) {
                 reads.push_back(parameter_value(slot, slot % 2 == 1));
             }
@@ -508,7 +482,7 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
         }
     }
     std::map<std::string, ir::attr_t> attrs = {
-        {"spe.name_space", use_2d ? "spekernel_ext" : "spekernel" },
+        {"spe.name_space", (logical || bitwise) ? "spekernel_ext" : "spekernel" },
         { "spe.dtype",     SpeDtypeName(in->type()) },
         { "spe.out_dtype", SpeDtypeName(out->type()) },
         { "spe.semantic",  std::move(semantic)      }
@@ -550,7 +524,7 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
 // DQ->Q pair materialized an f32 tensor between the two boundaries; this kernel
 // reads and writes integer bytes only, so the intermediate never exists.
 //
-// The ext kernel offsets and row strides are byte counts. The row count is how many uniform outer rows the pointwise nest
+// The kernel offsets and row strides are byte counts. The row count is how many uniform outer rows the pointwise nest
 // folds; the kernel's own row stride carries them, so a band of W*C rows costs
 // one call instead of one per pixel. An un-foldable nest keeps rows at one,
 // which reproduces the single contiguous call. See
@@ -601,14 +575,13 @@ ir::stmt::BlockRef LowerRequantizeLinear(const OpTileInvocation & invocation, co
         Fold(ir::Mul::Make(ir::Select::Make(ir::EQ::Make(fold.rows, E(1)), size, fold.output_row_stride), E(out->type().bytes()))),
         fold.rows, size, parameter_value(1, true), parameter_value(2, false),
         parameter_value(3, true), parameter_value(4, false) };
-    std::map<std::string, ir::attr_t> attrs = { { "spe.name_space", "spekernel_ext" },
+    std::map<std::string, ir::attr_t> attrs = { { "spe.name_space", "spekernel" },
         { "spe.dtype", SpeDtypeName(in->type()) }, { "spe.out_dtype", SpeDtypeName(out->type()) },
         { "spe.semantic", op->name() } };
     const auto call = MakeSpeCall("spe_requantize_2d", reads, { ir::Expr(out), out_offset }, std::move(attrs));
     loop.vector_count = Fold(ir::Mul::Make(size, fold.rows));
     return WrapPointwiseLoopNest(loop, ir::stmt::BlockRef({ ir::stmt::Evaluate(call) }));
 }
-
 
 // A worker owns complete reductions and only partitions independent output
 // coordinates. Flatten only the explicitly contiguous reduction span; all
@@ -701,7 +674,7 @@ ir::stmt::BlockRef LowerMean(const OpTileInvocation & invocation, const TileLowe
           ir::Expr(out.tensor), output_offset, MakeSpeArray({ E(bytes), E(bytes) }),
           channels, E(count) },
         { ir::Expr(out.tensor), output_offset },
-        { { "spe.name_space", "spekernel_ext" },
+        { { "spe.name_space", "spekernel" },
           { "spe.semantic", semantic },
           { "spe.dtype", SpeDtypeName(out.tensor->type()) } });
     auto body = ir::stmt::BlockRef({ ir::stmt::Evaluate(call) });

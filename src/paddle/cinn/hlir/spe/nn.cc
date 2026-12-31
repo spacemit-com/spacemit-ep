@@ -503,7 +503,7 @@ ir::stmt::BlockRef LowerConv2dTransposeMmt4d(const OpTileInvocation & invocation
     }
     const std::string dtype = SpeDtypeName(input.tensor->type());
     const std::map<std::string, ir::attr_t> attrs{
-        {"spe.name_space", "spekernel_ext"}, {"spe.dtype", dtype}, {"spe.mb", int(mb)},
+        {"spe.name_space", "spekernel"}, {"spe.dtype", dtype}, {"spe.mb", int(mb)},
         {"spe.nb", int(nb)}, {"spe.kb", int(kb)}, {"spe.perm_inner", conv.perm_inner() ? 1 : 0}
     };
     const auto minimum = ResolveEpilogueBound(invocation, 3), maximum = ResolveEpilogueBound(invocation, 4);
@@ -1052,7 +1052,7 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
                       window.valid_h_begin, window.valid_w_begin, ir::Expr(ic), ir::Expr(ic),
                       PadFillArgument(padf) },
                     { ir::Expr(temp_im2col) },
-                    { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype },
+                    { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype },
                       { "spe.kh", static_cast<int>(kh) }, { "spe.kw", static_cast<int>(kw) },
                       { "spe.sh", static_cast<int>(sh) }, { "spe.sw", static_cast<int>(sw) } });
             } else {
@@ -1066,7 +1066,7 @@ ir::stmt::BlockRef LowerConv2dIm2colMmt4d(const OpTileInvocation & invocation, c
                       window.valid_h_begin, window.valid_w_begin, ir::Expr(ic), ir::Expr(ic),
                       PadFillArgument(padf) },
                     { ir::Expr(temp_im2col) },
-                    { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype } });
+                    { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype } });
             }
             pack_call = MakeSpeCall(
                 "spe_pack_v2",
@@ -1891,7 +1891,7 @@ ir::stmt::BlockRef LowerConv2dDirect(const OpTileInvocation & invocation, const 
                                         MakeSpeArray({ window.stride_h_elements, window.stride_w_elements }), MakeSpeArray({ window.start_h, window.start_w }),
                                         MakeSpeArray({ ir::Expr(pack_rows), ir::Expr(mc), ir::Expr(kc) }), ir::Expr(int64_t(0)), ir::Expr(int64_t(0)), ir::Expr(ic), PadFillArgument(padf) },
             { ir::Expr(pack_tcm) },
-            { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype },
+            { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype },
               { "spe.mb", static_cast<int>(mb) }, { "spe.kb", static_cast<int>(kb) } });
 
         // --- compute: spe_direct_conv2d_v2(pack_tcm, weight_tcm -> out) ---
@@ -2645,8 +2645,6 @@ ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLo
                                                /*staged_constant_bytes=*/0, weight_prepared,
                                                /*feature_in_tcm=*/input_view.residency == Residency::kTcmScratch);
 
-
-
     const auto n = ScheduledAxis(schedule_decl.direct_problem, "n");
     const auto oh = ScheduledAxis(schedule_decl.direct_problem, "oh");
     const auto wi = ScheduledAxis(schedule_decl.direct_problem, "wi");
@@ -2809,7 +2807,7 @@ ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLo
                     row_table.valid_w_begin, row_table.valid_w_end, row_table.iw_stride, c_count, h_count, w_count,
                     oh_stride, ow_stride, epilogue_update, PadFillArgument(padf) },
                   { ir::Expr(out), out_base },
-                  { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.nb", static_cast<int>(nb) },
+                  { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype }, { "spe.nb", static_cast<int>(nb) },
                     { "spe.kh", static_cast<int>(kh) }, { "spe.kw", static_cast<int>(kw) },
                     { "spe.sh", static_cast<int>(sh) }, { "spe.sw", static_cast<int>(sw) },
                     { "spe.dh", static_cast<int>(dil_h) }, { "spe.dw", static_cast<int>(dil_w) },
@@ -2821,7 +2819,7 @@ ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLo
                     oh_stride, ow_stride, ir::Expr(kh), ir::Expr(kw), ir::Expr(sh), ir::Expr(sw), ir::Expr(dil_h),
                     ir::Expr(dil_w), epilogue_update, PadFillArgument(padf) },
                   { ir::Expr(out), out_base },
-                  { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.nb", static_cast<int>(nb) },
+                  { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype }, { "spe.nb", static_cast<int>(nb) },
                     { "spe.epilogue_type", static_cast<int>(epilogue) } });
 
     // Attach the real kernel calls to the problem's facts by id — deps / writes
@@ -3025,7 +3023,7 @@ ir::stmt::BlockRef LowerGdwConv(const OpTileInvocation & invocation, const TileL
           ir::Expr(kh), ir::Expr(kw), ir::Expr(sh), ir::Expr(sw), ir::Expr(dil_h), ir::Expr(dil_w),
           epilogue_update, PadFillArgument(padf) },
         { ir::Expr(out), out_base },
-        { { "spe.name_space", "spekernel_ext" },
+        { { "spe.name_space", "spekernel" },
           { "spe.dtype", dtype },
           { "spe.nb", static_cast<int>(nb) },
           { "spe.mult", static_cast<int>(mult) },
@@ -3113,8 +3111,6 @@ static ir::stmt::BlockRef LowerWindowPool(bool                            is_avg
         DeclareWindowPoolSchedule(mb, nb, kernel_size, strides, paddings, dilations, data_format, extent, elem_bytes,
                                   ctx.TcmCapacity());
 
-
-
     const auto n = ScheduledAxis(schedule_decl.direct_problem, "n");
     const auto h = ScheduledAxis(schedule_decl.direct_problem, "h");
     const auto wi = ScheduledAxis(schedule_decl.direct_problem, "wi");
@@ -3195,7 +3191,7 @@ static ir::stmt::BlockRef LowerWindowPool(bool                            is_avg
         pool_kernel,
         pool_reads,
         { ir::Expr(out), out_base },
-        { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.nb", static_cast<int>(nb) }, { "spe.kh", static_cast<int>(kh) },
+        { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype }, { "spe.nb", static_cast<int>(nb) }, { "spe.kh", static_cast<int>(kh) },
           { "spe.kw", static_cast<int>(kw) }, { "spe.sh", static_cast<int>(sh) }, { "spe.sw", static_cast<int>(sw) },
           { "spe.dh", static_cast<int>(dil_h) }, { "spe.dw", static_cast<int>(dil_w) },
           { "spe.epilogue_type", epilogue } });
@@ -3276,7 +3272,7 @@ ir::Expr MakePoolReduction(bool average, ReductionAxis axis,
         reads.insert(reads.end(), encoding.begin(), encoding.end());
     }
     return MakeSpeCall(kernel, std::move(reads), { ir::Expr(output.tensor), output.offset_bytes },
-        { { "spe.name_space", "spekernel_ext" }, { "spe.semantic", semantic },
+        { { "spe.name_space", "spekernel" }, { "spe.semantic", semantic },
           { "spe.dtype", SpeDtypeName(input_type) }, { "spe.out_dtype", SpeDtypeName(output_type) } });
 }
 
@@ -3440,7 +3436,7 @@ ir::stmt::BlockRef LowerLayerNormalization(const OpTileInvocation & invocation, 
     args.push_back(workspace);
     const auto call = MakeSpeCall(quantized ? "spe_layernorm_quantize_nc" : "spe_layernorm_nc", args,
         {ir::Expr(out.tensor), output_offset},
-        {{"spe.name_space", "spekernel_ext"}, {"spe.dtype", SpeDtypeName(input.tensor->type())}});
+        {{"spe.name_space", quantized ? "spekernel_ext" : "spekernel"}, {"spe.dtype", SpeDtypeName(input.tensor->type())}});
     ir::stmt::BlockRef body({ir::stmt::Evaluate(call)});
     for (auto it = loops.rbegin(); it != loops.rend(); ++it) {
         body = ir::stmt::BlockRef({ir::stmt::For(it->second, e(0), rows_region.axes[it->first].size,
@@ -3523,7 +3519,7 @@ ir::stmt::BlockRef LowerSoftmax(const OpTileInvocation & invocation, const TileL
                                      : (batch_axis < 0 ? n : view.strides_elements[batch_axis]);
         return MakeSpeArray({ fold(ir::Mul::Make(row_elements, bytes)), bytes });
     };
-    const int64_t workspace_elements = mlir::speir::spekernel_ext::SoftmaxWorkspaceElements(
+    const int64_t workspace_elements = mlir::speir::spekernel::SoftmaxWorkspaceElements(
         nc, column_tile, n.as_int64());
     PADDLE_ENFORCE_LE(workspace_elements, std::numeric_limits<int64_t>::max() / sizeof(float),
                       ::common::errors::InvalidArgument("softmax workspace byte size overflows"));
@@ -3534,7 +3530,7 @@ ir::stmt::BlockRef LowerSoftmax(const OpTileInvocation & invocation, const TileL
                                              : (nc ? "spe_softmax_nc" : "spe_softmax_cn"),
         { ir::Expr(input.tensor), input_offset, strides(input), ir::Expr(out.tensor), output_offset,
           strides(out), c, n, workspace }, { ir::Expr(out.tensor), output_offset },
-        { { "spe.name_space", "spekernel_ext" },
+        { { "spe.name_space", logarithmic ? "spekernel_ext" : "spekernel" },
           { "spe.dtype", SpeDtypeName(out.tensor->type()) } });
     ir::stmt::BlockRef body({ ir::stmt::Evaluate(call) });
     if (nc) {
@@ -3554,14 +3550,14 @@ ir::stmt::BlockRef LowerSoftmax(const OpTileInvocation & invocation, const TileL
 // the final mul iterates the (tiled) spatial plane.
 //
 //   worker_prepare, for b in owned batches:
-//     spekernel_ext::spe_reduce_nc<..., ReduceMean>(x[b], -> scale[C]) # GAP
+//     spekernel::spe_reduce_nc<..., ReduceMean>(x[b], -> scale[C]) # GAP
 //     spe_mv_v2(scale, W0, B0, -> hidden[c0])          # FC1
-//     spe_unary(swish, hidden -> hidden)
+//     spe_unary_2d(swish, hidden -> hidden)
 //     spe_mv_v2(hidden, W1, B1, -> scale[c1])          # FC2
-//     spe_unary(sigmoid, scale -> scale)
+//     spe_unary_2d(sigmoid, scale -> scale)
 //     persist scale in attention[b - worker_batch_begin]
 //   tile_inner, for b, h, w in tile:
-//     spe_binary(mul, attention row, x[b,h,w], -> y[b,h,w])
+//     spe_binary_2d(mul, attention row, x[b,h,w], -> y[b,h,w])
 //
 // The input `x` must be a group boundary tensor (full [N,H,W,C] shape): the GAP
 // reads the WHOLE spatial plane regardless of the output tile, while the mul
@@ -3727,7 +3723,7 @@ ir::stmt::BlockRef LowerSEModule(const OpTileInvocation & invocation, const Tile
               ir::Expr(int64_t(1)), ir::Expr(channels),
               kind == "swish" ? MakeSpeUnaryConfig("swish", {}, 0) : ir::Expr(int64_t(0)) },
             { vector, ir::Expr(int64_t(0)) },
-            { { "spe.name_space", std::string("spekernel_ext") }, { "spe.dtype", dtype },
+            { { "spe.name_space", std::string("spekernel") }, { "spe.dtype", dtype },
               { "spe.out_dtype", dtype }, { "spe.semantic", "pd_op." + kind } });
     };
     const ir::Expr activation0 = activate(ir::Expr(temp_h), c0, op.activation0());
@@ -3768,7 +3764,7 @@ ir::stmt::BlockRef LowerSEModule(const OpTileInvocation & invocation, const Tile
     const auto gate_dtype = SpeDtypeName(out->type());
     const auto mul_call = MakeSpeCall(quantized ? "spe_binary_2d_quantize" : "spe_binary_2d", gate_reads,
         { ir::Expr(out), out_off },
-        { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", gate_dtype },
+        { { "spe.name_space", "spekernel" }, { "spe.dtype", gate_dtype },
           { "spe.lhs_dtype", gate_dtype }, { "spe.rhs_dtype", gate_dtype }, { "spe.out_dtype", gate_dtype },
           { "spe.semantic", std::string("pd_op.multiply") } });
 
@@ -3785,7 +3781,7 @@ ir::stmt::BlockRef LowerSEModule(const OpTileInvocation & invocation, const Tile
               ir::Expr(attention), attention_row, ir::Expr(C), ir::Expr(int64_t(1)), ir::Expr(C),
               parameter_value(7, true), parameter_value(8, false) },
             { ir::Expr(attention), attention_row },
-            { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", dtype }, { "spe.out_dtype", std::string("int8_t") } })));
+            { { "spe.name_space", "spekernel" }, { "spe.dtype", dtype }, { "spe.out_dtype", std::string("int8_t") } })));
     }
     ctx.worker_prepare->push_back(ir::stmt::For(prepare_batch, batches.begin, batches.end,
         ir::ForType::Serial, ir::DeviceAPI::Host, ir::stmt::BlockRef(std::move(batch_stmts))));
@@ -3836,7 +3832,7 @@ ir::stmt::BlockRef LowerResize2d(const OpTileInvocation & invocation, const Tile
           MakeSpeArray({ h_block.logical_begin, region.axes[2].begin }),
           MakeSpeArray({ h_block.active_count, region.axes[2].size }), strides(input), strides(out) },
         { ir::Expr(out.tensor), output_offset },
-        { { "spe.name_space", "spekernel_ext" }, { "spe.dtype", SpeDtypeName(input.tensor->type()) }, { "spe.nb", int(nb) },
+        { { "spe.name_space", "spekernel" }, { "spe.dtype", SpeDtypeName(input.tensor->type()) }, { "spe.nb", int(nb) },
           { "spe.coordinate_mode", coord == "half_pixel" ? 1 : 0 }, { "spe.nearest_mode", nearest == "floor" ? 0 : 1 } });
     auto body = ir::stmt::BlockRef({ ir::stmt::Evaluate(call) });
     body = ir::stmt::BlockRef({ ir::stmt::For(c, ir::Expr(int64_t(0)), CeilDivExpr(region.axes[3].size, nb),
